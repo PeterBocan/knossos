@@ -1,0 +1,375 @@
+{
+  "derivation": [
+    {
+      "epoch": 0,
+      "key_id": "4bab96e60efac01f6a33cd1923e045ba",
+      "public_key": "4da6c78e8d15e6395bcc9a12e2290015185e148fa2c6421befcdba38286a4eb7",
+      "root": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "rp_id": "example.com",
+      "site_seed": "eb9b1feddc3998c9dd3644f521e869dce69a5befe03551685f792739ad04cb4b"
+    },
+    {
+      "epoch": 1,
+      "key_id": "8fe34c7b61610656446fc5f2036b464e",
+      "public_key": "c0f80340a8bc299a99f47854b1f48862e6633d776996d507fa5d086e2e65f652",
+      "root": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "rp_id": "example.com",
+      "site_seed": "f2859b293369842a07a7a5ef103c6f24c5dca158bbbb146633f5fac995fdfb74"
+    },
+    {
+      "epoch": 0,
+      "key_id": "0b6ea946a306766a02ba547b4cf4b4d4",
+      "public_key": "9aedf7b0657d4c2593ad8749447ebcc6f359941d05de4023c37c9b9bcfe41256",
+      "root": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "rp_id": "app.example.com",
+      "site_seed": "804a3acab34f114081a6e96ca340c84d726300e53ce6c5fb0f1aef2e1474f3d6"
+    },
+    {
+      "epoch": 0,
+      "key_id": "265806decbd1d5d4f81770aacda7d538",
+      "public_key": "c20e564485eae88ab9b1897257b191deecb4eb5c140c62e8d1865cc44c54237e",
+      "root": "101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f",
+      "rp_id": "example.com",
+      "site_seed": "e361ed3fee4cf11d5ccfd93a22a7ce05ad0826c7c6632f92e408ac2dfed73e0f"
+    },
+    {
+      "epoch": 0,
+      "key_id": "53557427bee25f28c2b5c3268fc5ec6c",
+      "public_key": "4555b1c01fad945ddf872e7683a4aed909724beb3964324ddbbde190b7caa8fe",
+      "root": "101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f",
+      "rp_id": "localhost",
+      "site_seed": "b798f2ac1a85673974e080e7b15eb39eb49f1c86f09811ea88b135bfd25e3de1"
+    },
+    {
+      "epoch": 7,
+      "key_id": "8b40f40db10fabc6ce0fc1c14b741abf",
+      "public_key": "6122e9ce5bbd686ce46721ba7b448192d29dbda482aee9cf30e029d08b3848e0",
+      "root": "101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f",
+      "rp_id": "xn--bcher-kva.example",
+      "site_seed": "b60fb8ace0f329f00bf99c2e98d2084fc5b18ff6458289d42f72de45221b8b58"
+    }
+  ],
+  "invalid_metadata": [
+    {
+      "description": "empty map; empty metadata is zero bytes",
+      "metadata_hex": "a0"
+    },
+    {
+      "description": "keys out of order",
+      "metadata_hex": "a202637765620160"
+    },
+    {
+      "description": "non-shortest integer",
+      "metadata_hex": "a1180263776562"
+    },
+    {
+      "description": "unknown key 9",
+      "metadata_hex": "a10960"
+    },
+    {
+      "description": "indefinite-length map",
+      "metadata_hex": "bf0160ff"
+    },
+    {
+      "description": "ext keys in string order instead of encoded order",
+      "metadata_hex": "a108a262616160616260"
+    }
+  ],
+  "invalid_proofs": [
+    {
+      "context_hex": "",
+      "description": "verifier's rp_id differs",
+      "envelope_hex": "0102265806decbd1d5d4f81770aacda7d5380000019ace6f6c00030303030303030303030303030303030068a6017768747470733a2f2f6170702e6578616d706c652e636f6d026377656203503031323334353637383961626364656604706b6e6f6e6f732d7765622f302e312e30074b696e766974652d3766336108a266726567696f6e6265756674656e616e746461636d657c1a7d41d36669fb078eb6512f8f189a35621c09a2fb7eef60b58054b9e7aae934872ddfd07ebf052e74d7427e160ac5a7807ffdee854fa0ae15b089a4830e04",
+      "expect": "invalid_proof",
+      "kind": "authenticate",
+      "max_skew_ms": 30000,
+      "now_ms": 1764400000000,
+      "public_key": "c20e564485eae88ab9b1897257b191deecb4eb5c140c62e8d1865cc44c54237e",
+      "rp_id": "example.net"
+    },
+    {
+      "context_hex": "",
+      "description": "timestamp 30001 ms in the past",
+      "envelope_hex": "0102265806decbd1d5d4f81770aacda7d5380000019ace6f6c00030303030303030303030303030303030068a6017768747470733a2f2f6170702e6578616d706c652e636f6d026377656203503031323334353637383961626364656604706b6e6f6e6f732d7765622f302e312e30074b696e766974652d3766336108a266726567696f6e6265756674656e616e746461636d657c1a7d41d36669fb078eb6512f8f189a35621c09a2fb7eef60b58054b9e7aae934872ddfd07ebf052e74d7427e160ac5a7807ffdee854fa0ae15b089a4830e04",
+      "expect": "clock_skew",
+      "kind": "authenticate",
+      "max_skew_ms": 30000,
+      "now_ms": 1764400030001,
+      "public_key": "c20e564485eae88ab9b1897257b191deecb4eb5c140c62e8d1865cc44c54237e",
+      "rp_id": "example.com"
+    },
+    {
+      "context_hex": "",
+      "description": "timestamp 30001 ms in the future",
+      "envelope_hex": "0102265806decbd1d5d4f81770aacda7d5380000019ace6f6c00030303030303030303030303030303030068a6017768747470733a2f2f6170702e6578616d706c652e636f6d026377656203503031323334353637383961626364656604706b6e6f6e6f732d7765622f302e312e30074b696e766974652d3766336108a266726567696f6e6265756674656e616e746461636d657c1a7d41d36669fb078eb6512f8f189a35621c09a2fb7eef60b58054b9e7aae934872ddfd07ebf052e74d7427e160ac5a7807ffdee854fa0ae15b089a4830e04",
+      "expect": "clock_skew",
+      "kind": "authenticate",
+      "max_skew_ms": 30000,
+      "now_ms": 1764399969999,
+      "public_key": "c20e564485eae88ab9b1897257b191deecb4eb5c140c62e8d1865cc44c54237e",
+      "rp_id": "example.com"
+    },
+    {
+      "context_hex": "",
+      "description": "timestamp exactly at the window edge",
+      "envelope_hex": "0102265806decbd1d5d4f81770aacda7d5380000019ace6f6c00030303030303030303030303030303030068a6017768747470733a2f2f6170702e6578616d706c652e636f6d026377656203503031323334353637383961626364656604706b6e6f6e6f732d7765622f302e312e30074b696e766974652d3766336108a266726567696f6e6265756674656e616e746461636d657c1a7d41d36669fb078eb6512f8f189a35621c09a2fb7eef60b58054b9e7aae934872ddfd07ebf052e74d7427e160ac5a7807ffdee854fa0ae15b089a4830e04",
+      "expect": "ok",
+      "kind": "authenticate",
+      "max_skew_ms": 30000,
+      "now_ms": 1764400030000,
+      "public_key": "c20e564485eae88ab9b1897257b191deecb4eb5c140c62e8d1865cc44c54237e",
+      "rp_id": "example.com"
+    },
+    {
+      "context_hex": "",
+      "description": "endpoint expects a request proof",
+      "envelope_hex": "0102265806decbd1d5d4f81770aacda7d5380000019ace6f6c00030303030303030303030303030303030068a6017768747470733a2f2f6170702e6578616d706c652e636f6d026377656203503031323334353637383961626364656604706b6e6f6e6f732d7765622f302e312e30074b696e766974652d3766336108a266726567696f6e6265756674656e616e746461636d657c1a7d41d36669fb078eb6512f8f189a35621c09a2fb7eef60b58054b9e7aae934872ddfd07ebf052e74d7427e160ac5a7807ffdee854fa0ae15b089a4830e04",
+      "expect": "unexpected_type",
+      "kind": "request",
+      "max_skew_ms": 30000,
+      "now_ms": 1764400000000,
+      "public_key": "c20e564485eae88ab9b1897257b191deecb4eb5c140c62e8d1865cc44c54237e",
+      "rp_id": "example.com"
+    },
+    {
+      "context_hex": "",
+      "description": "metadata origin replaced, proof kept",
+      "envelope_hex": "0102265806decbd1d5d4f81770aacda7d5380000019ace6f6c00030303030303030303030303030303030065a6017468747470733a2f2f6576696c2e6578616d706c65026377656203503031323334353637383961626364656604706b6e6f6e6f732d7765622f302e312e30074b696e766974652d3766336108a266726567696f6e6265756674656e616e746461636d657c1a7d41d36669fb078eb6512f8f189a35621c09a2fb7eef60b58054b9e7aae934872ddfd07ebf052e74d7427e160ac5a7807ffdee854fa0ae15b089a4830e04",
+      "expect": "invalid_proof",
+      "kind": "authenticate",
+      "max_skew_ms": 30000,
+      "now_ms": 1764400000000,
+      "public_key": "c20e564485eae88ab9b1897257b191deecb4eb5c140c62e8d1865cc44c54237e",
+      "rp_id": "example.com"
+    },
+    {
+      "context_hex": "",
+      "description": "non-canonical s (s + l)",
+      "envelope_hex": "0102265806decbd1d5d4f81770aacda7d5380000019ace6f6c00030303030303030303030303030303030068a6017768747470733a2f2f6170702e6578616d706c652e636f6d026377656203503031323334353637383961626364656604706b6e6f6e6f732d7765622f302e312e30074b696e766974652d3766336108a266726567696f6e6265756674656e616e746461636d657c1a7d41d36669fb078eb6512f8f189a35621c09a2fb7eef60b58054b9e7aae9215b233cebe1d15d0411cfe55c10e9d9a7807ffdee854fa0ae15b089a4830e14",
+      "expect": "invalid_proof",
+      "kind": "authenticate",
+      "max_skew_ms": 30000,
+      "now_ms": 1764400000000,
+      "public_key": "c20e564485eae88ab9b1897257b191deecb4eb5c140c62e8d1865cc44c54237e",
+      "rp_id": "example.com"
+    },
+    {
+      "context_hex": "",
+      "description": "nonce altered",
+      "envelope_hex": "0102265806decbd1d5d4f81770aacda7d5380000019ace6f6c00020303030303030303030303030303030068a6017768747470733a2f2f6170702e6578616d706c652e636f6d026377656203503031323334353637383961626364656604706b6e6f6e6f732d7765622f302e312e30074b696e766974652d3766336108a266726567696f6e6265756674656e616e746461636d657c1a7d41d36669fb078eb6512f8f189a35621c09a2fb7eef60b58054b9e7aae934872ddfd07ebf052e74d7427e160ac5a7807ffdee854fa0ae15b089a4830e04",
+      "expect": "invalid_proof",
+      "kind": "authenticate",
+      "max_skew_ms": 30000,
+      "now_ms": 1764400000000,
+      "public_key": "c20e564485eae88ab9b1897257b191deecb4eb5c140c62e8d1865cc44c54237e",
+      "rp_id": "example.com"
+    },
+    {
+      "context_hex": "",
+      "description": "stored public key belongs to someone else",
+      "envelope_hex": "0102265806decbd1d5d4f81770aacda7d5380000019ace6f6c00030303030303030303030303030303030068a6017768747470733a2f2f6170702e6578616d706c652e636f6d026377656203503031323334353637383961626364656604706b6e6f6e6f732d7765622f302e312e30074b696e766974652d3766336108a266726567696f6e6265756674656e616e746461636d657c1a7d41d36669fb078eb6512f8f189a35621c09a2fb7eef60b58054b9e7aae934872ddfd07ebf052e74d7427e160ac5a7807ffdee854fa0ae15b089a4830e04",
+      "expect": "key_id_mismatch",
+      "kind": "authenticate",
+      "max_skew_ms": 30000,
+      "now_ms": 1764400000000,
+      "public_key": "17faaea90c3bf7f11baac5f4b63db312187aeaf6ec0a03e65ef2ed0da5e26668",
+      "rp_id": "example.com"
+    },
+    {
+      "context_hex": "",
+      "description": "truncated by one byte",
+      "envelope_hex": "0102265806decbd1d5d4f81770aacda7d5380000019ace6f6c00030303030303030303030303030303030068a6017768747470733a2f2f6170702e6578616d706c652e636f6d026377656203503031323334353637383961626364656604706b6e6f6e6f732d7765622f302e312e30074b696e766974652d3766336108a266726567696f6e6265756674656e616e746461636d657c1a7d41d36669fb078eb6512f8f189a35621c09a2fb7eef60b58054b9e7aae934872ddfd07ebf052e74d7427e160ac5a7807ffdee854fa0ae15b089a4830e",
+      "expect": "truncated",
+      "kind": "authenticate",
+      "max_skew_ms": 30000,
+      "now_ms": 1764400000000,
+      "public_key": "c20e564485eae88ab9b1897257b191deecb4eb5c140c62e8d1865cc44c54237e",
+      "rp_id": "example.com"
+    },
+    {
+      "context_hex": "",
+      "description": "one trailing byte",
+      "envelope_hex": "0102265806decbd1d5d4f81770aacda7d5380000019ace6f6c00030303030303030303030303030303030068a6017768747470733a2f2f6170702e6578616d706c652e636f6d026377656203503031323334353637383961626364656604706b6e6f6e6f732d7765622f302e312e30074b696e766974652d3766336108a266726567696f6e6265756674656e616e746461636d657c1a7d41d36669fb078eb6512f8f189a35621c09a2fb7eef60b58054b9e7aae934872ddfd07ebf052e74d7427e160ac5a7807ffdee854fa0ae15b089a4830e0400",
+      "expect": "trailing_bytes",
+      "kind": "authenticate",
+      "max_skew_ms": 30000,
+      "now_ms": 1764400000000,
+      "public_key": "c20e564485eae88ab9b1897257b191deecb4eb5c140c62e8d1865cc44c54237e",
+      "rp_id": "example.com"
+    },
+    {
+      "context_hex": "",
+      "description": "unknown suite 0x02",
+      "envelope_hex": "0202265806decbd1d5d4f81770aacda7d5380000019ace6f6c00030303030303030303030303030303030068a6017768747470733a2f2f6170702e6578616d706c652e636f6d026377656203503031323334353637383961626364656604706b6e6f6e6f732d7765622f302e312e30074b696e766974652d3766336108a266726567696f6e6265756674656e616e746461636d657c1a7d41d36669fb078eb6512f8f189a35621c09a2fb7eef60b58054b9e7aae934872ddfd07ebf052e74d7427e160ac5a7807ffdee854fa0ae15b089a4830e04",
+      "expect": "unsupported_suite",
+      "kind": "authenticate",
+      "max_skew_ms": 30000,
+      "now_ms": 1764400000000,
+      "public_key": "c20e564485eae88ab9b1897257b191deecb4eb5c140c62e8d1865cc44c54237e",
+      "rp_id": "example.com"
+    },
+    {
+      "context_hex": "",
+      "description": "unknown type 0x05",
+      "envelope_hex": "0105265806decbd1d5d4f81770aacda7d5380000019ace6f6c00030303030303030303030303030303030068a6017768747470733a2f2f6170702e6578616d706c652e636f6d026377656203503031323334353637383961626364656604706b6e6f6e6f732d7765622f302e312e30074b696e766974652d3766336108a266726567696f6e6265756674656e616e746461636d657c1a7d41d36669fb078eb6512f8f189a35621c09a2fb7eef60b58054b9e7aae934872ddfd07ebf052e74d7427e160ac5a7807ffdee854fa0ae15b089a4830e04",
+      "expect": "unsupported_type",
+      "kind": "authenticate",
+      "max_skew_ms": 30000,
+      "now_ms": 1764400000000,
+      "public_key": "c20e564485eae88ab9b1897257b191deecb4eb5c140c62e8d1865cc44c54237e",
+      "rp_id": "example.com"
+    },
+    {
+      "context_hex": "",
+      "description": "stored public key is the identity point",
+      "envelope_hex": "0102265806decbd1d5d4f81770aacda7d5380000019ace6f6c00030303030303030303030303030303030068a6017768747470733a2f2f6170702e6578616d706c652e636f6d026377656203503031323334353637383961626364656604706b6e6f6e6f732d7765622f302e312e30074b696e766974652d3766336108a266726567696f6e6265756674656e616e746461636d657c1a7d41d36669fb078eb6512f8f189a35621c09a2fb7eef60b58054b9e7aae934872ddfd07ebf052e74d7427e160ac5a7807ffdee854fa0ae15b089a4830e04",
+      "expect": "weak_public_key",
+      "kind": "authenticate",
+      "max_skew_ms": 30000,
+      "now_ms": 1764400000000,
+      "public_key": "0100000000000000000000000000000000000000000000000000000000000000",
+      "rp_id": "example.com"
+    }
+  ],
+  "notes": "Generated by crates/knonos-core/tests/vectors.rs. Signatures use deterministic Ed25519 (RFC 8032) so envelopes are reproducible; production signers hedge the nonce, which changes R and s but not validity.",
+  "proofs": [
+    {
+      "context_hex": "",
+      "description": "register, no metadata",
+      "envelope_hex": "0101265806decbd1d5d4f81770aacda7d5380000019ace6f6c00010101010101010101010101010101010000c7a4e1949f66763f2562a636924b6d47f492a999264feeb8ac244af5d05982e933bc4ba67633dfb24e47478438130cdb41721b8cd7f2ebcc9f3fe2bcef15a704",
+      "epoch": 0,
+      "kind": "register",
+      "metadata": {},
+      "metadata_hex": "",
+      "nonce": "01010101010101010101010101010101",
+      "public_key": "c20e564485eae88ab9b1897257b191deecb4eb5c140c62e8d1865cc44c54237e",
+      "registration_hex": "c20e564485eae88ab9b1897257b191deecb4eb5c140c62e8d1865cc44c54237e0101265806decbd1d5d4f81770aacda7d5380000019ace6f6c00010101010101010101010101010101010000c7a4e1949f66763f2562a636924b6d47f492a999264feeb8ac244af5d05982e933bc4ba67633dfb24e47478438130cdb41721b8cd7f2ebcc9f3fe2bcef15a704",
+      "root": "101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f",
+      "rp_id": "example.com",
+      "timestamp_ms": 1764400000000,
+      "transcript_hex": "6b6e6f6e6f732f76312f70726f6f66000101000b6578616d706c652e636f6dc20e564485eae88ab9b1897257b191deecb4eb5c140c62e8d1865cc44c54237e0000019ace6f6c000101010101010101010101010101010100000000"
+    },
+    {
+      "context_hex": "",
+      "description": "authenticate, no metadata",
+      "envelope_hex": "0102265806decbd1d5d4f81770aacda7d5380000019ace6f6c000202020202020202020202020202020200007eb0297fae6bd282b7d741a351a8553ab27685bdf72ec6625dcddc60420157937aee83a88c425f04a885624bda2c9004f92d5e1ad512c9db1e434e4853b61e08",
+      "epoch": 0,
+      "kind": "authenticate",
+      "metadata": {},
+      "metadata_hex": "",
+      "nonce": "02020202020202020202020202020202",
+      "public_key": "c20e564485eae88ab9b1897257b191deecb4eb5c140c62e8d1865cc44c54237e",
+      "root": "101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f",
+      "rp_id": "example.com",
+      "timestamp_ms": 1764400000000,
+      "transcript_hex": "6b6e6f6e6f732f76312f70726f6f66000102000b6578616d706c652e636f6dc20e564485eae88ab9b1897257b191deecb4eb5c140c62e8d1865cc44c54237e0000019ace6f6c000202020202020202020202020202020200000000"
+    },
+    {
+      "context_hex": "",
+      "description": "authenticate, with metadata",
+      "envelope_hex": "0102265806decbd1d5d4f81770aacda7d5380000019ace6f6c00030303030303030303030303030303030068a6017768747470733a2f2f6170702e6578616d706c652e636f6d026377656203503031323334353637383961626364656604706b6e6f6e6f732d7765622f302e312e30074b696e766974652d3766336108a266726567696f6e6265756674656e616e746461636d657c1a7d41d36669fb078eb6512f8f189a35621c09a2fb7eef60b58054b9e7aae934872ddfd07ebf052e74d7427e160ac5a7807ffdee854fa0ae15b089a4830e04",
+      "epoch": 0,
+      "kind": "authenticate",
+      "metadata": {
+        "client_version": "knonos-web/0.1.0",
+        "device_id": "30313233343536373839616263646566",
+        "ext": {
+          "region": "eu",
+          "tenant": "acme"
+        },
+        "origin": "https://app.example.com",
+        "platform": "web",
+        "site_token": "696e766974652d37663361"
+      },
+      "metadata_hex": "a6017768747470733a2f2f6170702e6578616d706c652e636f6d026377656203503031323334353637383961626364656604706b6e6f6e6f732d7765622f302e312e30074b696e766974652d3766336108a266726567696f6e6265756674656e616e746461636d65",
+      "nonce": "03030303030303030303030303030303",
+      "public_key": "c20e564485eae88ab9b1897257b191deecb4eb5c140c62e8d1865cc44c54237e",
+      "root": "101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f",
+      "rp_id": "example.com",
+      "timestamp_ms": 1764400000000,
+      "transcript_hex": "6b6e6f6e6f732f76312f70726f6f66000102000b6578616d706c652e636f6dc20e564485eae88ab9b1897257b191deecb4eb5c140c62e8d1865cc44c54237e0000019ace6f6c00030303030303030303030303030303030068a6017768747470733a2f2f6170702e6578616d706c652e636f6d026377656203503031323334353637383961626364656604706b6e6f6e6f732d7765622f302e312e30074b696e766974652d3766336108a266726567696f6e6265756674656e616e746461636d650000"
+    },
+    {
+      "context_hex": "8749ad951c2c21d6939e5aff850424da8d325351ed3774d2572878a9c73f4cd7",
+      "description": "request proof for POST /v1/payments?dry_run=1",
+      "envelope_hex": "0103265806decbd1d5d4f81770aacda7d5380000019ace6f6c0004040404040404040404040404040404000aa10267736572766963653bc1c0050662ceb75f1caed1be67eaa76f53cc146a11a26741b1105dc90ff2ee41a4286d6ef85898457d9689401630111b511191717c93dd8b28d8c676db8801",
+      "epoch": 0,
+      "kind": "request",
+      "metadata": {
+        "platform": "service"
+      },
+      "metadata_hex": "a1026773657276696365",
+      "nonce": "04040404040404040404040404040404",
+      "public_key": "c20e564485eae88ab9b1897257b191deecb4eb5c140c62e8d1865cc44c54237e",
+      "root": "101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f",
+      "rp_id": "example.com",
+      "timestamp_ms": 1764400000000,
+      "transcript_hex": "6b6e6f6e6f732f76312f70726f6f66000103000b6578616d706c652e636f6dc20e564485eae88ab9b1897257b191deecb4eb5c140c62e8d1865cc44c54237e0000019ace6f6c0004040404040404040404040404040404000aa102677365727669636500208749ad951c2c21d6939e5aff850424da8d325351ed3774d2572878a9c73f4cd7"
+    },
+    {
+      "context_hex": "6b6e6f6e6f732f76312f726f7461746500ecb9544f71fdbc39926251858e596beb1a891f68b353532ba1a6f9aa194ba9b200000001",
+      "description": "rotate from epoch 0 to epoch 1, challenge mode",
+      "envelope_hex": "0104265806decbd1d5d4f81770aacda7d5380000019ace6f6c00050505050505050505050505050505050024a1055820cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc16bc8ac73bb69d068683e0889b5155cff6c116b62613068b5d5d24fdd6bad1a623858b5e74e9ba7be1df8c810d65e041ca166d4ae8c13e97a427c2562b87ac09",
+      "epoch": 0,
+      "kind": "rotate",
+      "metadata": {
+        "challenge": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+      },
+      "metadata_hex": "a1055820cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "nonce": "05050505050505050505050505050505",
+      "public_key": "c20e564485eae88ab9b1897257b191deecb4eb5c140c62e8d1865cc44c54237e",
+      "root": "101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f",
+      "rp_id": "example.com",
+      "timestamp_ms": 1764400000000,
+      "transcript_hex": "6b6e6f6e6f732f76312f70726f6f66000104000b6578616d706c652e636f6dc20e564485eae88ab9b1897257b191deecb4eb5c140c62e8d1865cc44c54237e0000019ace6f6c00050505050505050505050505050505050024a1055820cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc00356b6e6f6e6f732f76312f726f7461746500ecb9544f71fdbc39926251858e596beb1a891f68b353532ba1a6f9aa194ba9b200000001"
+    },
+    {
+      "context_hex": "",
+      "description": "authenticate to a different site with the same root",
+      "envelope_hex": "0102e344fd44f8a12f441e2dcc88be04d2eb0000019ace6f6c00060606060606060606060606060606060000993e8b15fedf8d7d5c5865404a9b8fb2401c13994a48d9959793459be26ded79be1f4edbadce29b882d5a6a63f302a8eef36126f30330306a368b2a8da468e02",
+      "epoch": 0,
+      "kind": "authenticate",
+      "metadata": {},
+      "metadata_hex": "",
+      "nonce": "06060606060606060606060606060606",
+      "public_key": "8e6f3a7ae7098e1f08ca3d656a18152246bd6eea282bbdb48c54fbf8b6d31e43",
+      "root": "101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f",
+      "rp_id": "login.example.org",
+      "timestamp_ms": 1764400000000,
+      "transcript_hex": "6b6e6f6e6f732f76312f70726f6f6600010200116c6f67696e2e6578616d706c652e6f72678e6f3a7ae7098e1f08ca3d656a18152246bd6eea282bbdb48c54fbf8b6d31e430000019ace6f6c000606060606060606060606060606060600000000"
+    }
+  ],
+  "protocol": "knonos/v1",
+  "request_contexts": [
+    {
+      "body_hex": "",
+      "context": "759d610e438dd21002321f5b6d2c7d84dc9c0557a3ada0fc0099f90b14036ece",
+      "method": "GET",
+      "target": "/"
+    },
+    {
+      "body_hex": "",
+      "context": "5723a4b4d9c7bd697b79995c7c9ea1d3a3a87f182f24c4183f8d5f0627d9024d",
+      "method": "GET",
+      "target": "/a"
+    },
+    {
+      "body_hex": "",
+      "context": "e1b8fec8c16725fd3dc41f15129ac8a0251074ffd718742a94a2bb98255aafb8",
+      "method": "GET",
+      "target": "/a?"
+    },
+    {
+      "body_hex": "7b22616d6f756e74223a31307d",
+      "context": "8749ad951c2c21d6939e5aff850424da8d325351ed3774d2572878a9c73f4cd7",
+      "method": "POST",
+      "target": "/v1/payments?dry_run=1"
+    },
+    {
+      "body_hex": "",
+      "context": "d8ea9246d32470644da4a9a42f3acad60f32730eb79ea4408ae4f74773bd98ca",
+      "method": "DELETE",
+      "target": "/v1/sessions/42"
+    }
+  ]
+}
