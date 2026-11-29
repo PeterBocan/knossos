@@ -97,8 +97,17 @@ register.
 
 The envelope (or registration request) is base64url-encoded without padding,
 and carried either as the form field `knonos=<value>` or the header
-`Authorization: Knonos <value>`. Request proofs MUST use the header. A
-request carrying both MUST be rejected.
+`Authorization: Knonos <value>` (scheme name case-insensitive). Request
+proofs MUST use the header. A request carrying both, more than one `knonos`
+field, or more than one `Authorization` header MUST be rejected. Decoders
+MUST reject padding and non-zero trailing bits.
+
+For a request proof the verifier computes `method` and `target` from the
+request line: the method exactly as received (clients SHOULD send it in upper
+case; browsers normalise only the common methods), and the path and query
+exactly as received, including a bare `?`, excluding any fragment. Behind a
+proxy or router that rewrites the path, the verifier MUST use the path the
+client sent.
 
 ## 6. Proofs
 
@@ -169,8 +178,17 @@ pass:
    - `X` is not a canonical encoding, or is of small order;
    - the encoding of `[s]B - [k]X` differs from the bytes of `R`, where
      `k = SHA-512(R || X || M) mod l` (cofactorless equation).
-7. Atomically insert `(key_id, nonce)` into a replay cache that holds entries
-   for at least `2 * max_skew`, and reject if the pair is already present.
+7. Atomically insert `(key_id, nonce)` into a replay cache, and reject if the
+   pair is already present. An entry MUST be kept until the proof can pass
+   neither step 3 nor a challenge check: until `timestamp + max_skew`, or, if
+   the proof carries a challenge, until the later of that and the
+   challenge's expiry. This holds whichever mode accepted the proof, because
+   one cache usually serves endpoints in both modes. If the cache cannot
+   answer, reject.
+
+On a lookup miss at step 4 a verifier SHOULD still perform step 6 against a
+fixed dummy key, so that response time does not reveal which keys are
+registered.
 
 For a registration request a verifier MUST use `X` from the request in place
 of step 4's lookup, and after steps 1 to 6 MUST also reject an `X` that is not
@@ -179,7 +197,31 @@ in the prime-order subgroup. Keys that reach the verifier by any other route
 verification of stored keys checks only for small order.
 
 Responses MUST NOT reveal which step failed, except that a step 3 failure MAY
-return `clock_skew` with the server's time.
+return `clock_skew` with the server's time. Step 3 precedes the lookup so that
+this reply says nothing about which keys are registered.
+
+### 6.4 Challenge mode
+
+A verifier MAY issue challenges for clients without a reliable clock and for
+high-value actions. A challenge is 24 bytes:
+
+```
+challenge = u64(expiry_ms) || HMAC-SHA-256(K, "knonos/v1/challenge" || 0x00
+                                           || u16(len(rp_id)) || rp_id
+                                           || u64(expiry_ms))[0..16]
+```
+
+`K` is a 32-byte server secret shared by all servers of the relying party.
+Issuing stores nothing. The client places the challenge in metadata key 5,
+which the transcript covers.
+
+When a proof carries a challenge the verifier MUST check the tag in constant
+time, and MUST reject it if `expiry_ms <= now` or `expiry_ms - now` exceeds
+the verifier's challenge lifetime (default 60 000 ms). An endpoint that
+requires challenge mode replaces step 3 with this check. Which mode an
+endpoint uses is server policy; a client MUST NOT be able to select it, or a
+challenge-mode endpoint could be downgraded. An endpoint in timestamp mode still performs step 3,
+and still rejects a proof carrying an invalid challenge.
 
 ## 7. Domain-separation tags
 
@@ -191,10 +233,10 @@ return `clock_skew` with the server's time.
 | `knonos/v1/request` | request context, section 6.1 |
 | `knonos/v1/rotate` | rotate context, section 6.1 |
 | `knonos/v1/hedge` | nonce hedging, section 6.2 |
+| `knonos/v1/challenge` | challenge MAC, section 6.4 |
 
 ## 8. Not yet specified
 
-- Challenge mode: challenge format, the HMAC construction and expiry (P0-5).
 - Rotation request layout on the wire, and the new key's own proof of
   possession (P3-8).
 - Recovery phrase and backup file formats (P3-7).

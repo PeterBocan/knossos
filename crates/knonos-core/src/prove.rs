@@ -1,11 +1,14 @@
 //! Producing proofs.
 
+use alloc::vec::Vec;
+
 use crate::{
     Error, Signer,
     envelope::{Envelope, ProofType, Registration, Suite},
-    identity::RpId,
+    identity::{PublicKey, RpId},
     metadata::Metadata,
     transcript::{self, TranscriptFields},
+    verify,
 };
 
 /// Everything a proof commits to besides the key.
@@ -39,14 +42,30 @@ pub fn prove<S: Signer + ?Sized>(signer: &S, input: &ProofInput<'_>) -> Result<E
 
 /// Like [`prove`], with signing supplied as a function.
 pub(crate) fn prove_with(
-    public_key: &crate::identity::PublicKey,
+    public_key: &PublicKey,
     input: &ProofInput<'_>,
     sign: impl FnOnce(&[u8]) -> Result<[u8; 64], Error>,
 ) -> Result<Envelope, Error> {
+    let prepared = prepare(public_key, input)?;
+    let proof = sign(&prepared.transcript)?;
+    Ok(prepared.into_envelope(proof))
+}
+
+/// Builds the transcript for a proof without signing it.
+///
+/// For signers that cannot be called synchronously, such as `WebCrypto` or a
+/// remote keystore: sign [`Prepared::transcript`] with plain Ed25519, then
+/// pass the signature to [`Prepared::finish`].
+///
+/// # Errors
+///
+/// [`Error::InvalidContext`] if the context does not suit the proof type, or
+/// [`Error::MetadataTooLong`] for oversized metadata.
+pub fn prepare(public_key: &PublicKey, input: &ProofInput<'_>) -> Result<Prepared, Error> {
     transcript::check_context(input.kind, input.context)?;
     let metadata_bytes = input.metadata.encode()?;
     let suite = Suite::Ed25519;
-    let m = transcript::build(&TranscriptFields {
+    let transcript = transcript::build(&TranscriptFields {
         suite,
         kind: input.kind,
         rp_id: input.rp_id,
@@ -56,17 +75,87 @@ pub(crate) fn prove_with(
         metadata: &metadata_bytes,
         context: input.context,
     })?;
-    let proof = sign(&m)?;
-    Ok(Envelope {
+    Ok(Prepared {
+        public_key: public_key.clone(),
         suite,
         kind: input.kind,
-        key_id: public_key.key_id(),
         timestamp_ms: input.timestamp_ms,
         nonce: input.nonce,
         metadata_bytes,
         metadata: input.metadata.clone(),
-        proof,
+        transcript,
     })
+}
+
+/// A proof whose transcript is built but not yet signed. See [`prepare`].
+#[derive(Debug, Clone)]
+pub struct Prepared {
+    public_key: PublicKey,
+    suite: Suite,
+    kind: ProofType,
+    timestamp_ms: u64,
+    nonce: [u8; 16],
+    metadata_bytes: Vec<u8>,
+    metadata: Metadata,
+    transcript: Vec<u8>,
+}
+
+impl Prepared {
+    /// The bytes to sign with Ed25519 (RFC 8032, no prehash, no context).
+    #[must_use]
+    pub fn transcript(&self) -> &[u8] {
+        &self.transcript
+    }
+
+    /// What the proof is for.
+    #[must_use]
+    pub fn kind(&self) -> ProofType {
+        self.kind
+    }
+
+    /// Attaches an externally produced signature.
+    ///
+    /// The signature is checked under the same strict rules a verifier
+    /// applies, so a faulty signer cannot produce an envelope that servers
+    /// would reject, or one that leaks information about the key.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidProof`] if the signature does not verify.
+    pub fn finish(self, proof: [u8; 64]) -> Result<Envelope, Error> {
+        verify::check_signature(&self.public_key, &self.transcript, &proof)?;
+        Ok(self.into_envelope(proof))
+    }
+
+    /// Like [`Prepared::finish`], for registration: attaches the public key.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::UnexpectedType`] unless the proof type is
+    /// [`ProofType::Register`], or [`Error::InvalidProof`].
+    pub fn finish_registration(self, proof: [u8; 64]) -> Result<Registration, Error> {
+        if self.kind != ProofType::Register {
+            return Err(Error::UnexpectedType);
+        }
+        let public_key = self.public_key.clone();
+        Ok(Registration {
+            public_key,
+            envelope: self.finish(proof)?,
+        })
+    }
+
+    fn into_envelope(self, proof: [u8; 64]) -> Envelope {
+        Envelope {
+            suite: self.suite,
+            kind: self.kind,
+            key_id: self.public_key.key_id(),
+            timestamp_ms: self.timestamp_ms,
+            nonce: self.nonce,
+            metadata_bytes: self.metadata_bytes,
+            metadata: self.metadata,
+            proof,
+        }
+    }
 }
 
 /// Produces a registration request for `signer`'s key.

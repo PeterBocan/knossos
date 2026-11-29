@@ -1,0 +1,27 @@
+[package]
+name = "knonos-server"
+description = "Knonos verifier pipeline, replay cache and HTTP integration"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+axum = { version = "0.8.9", default-features = false, optional = true }
+base64 = "0.23.1"
+getrandom = "0.4"
+hmac = "0.13"
+knonos-core = { path = "../knonos-core" }
+serde_json = { version = "1.0.154", optional = true }
+sha2 = "0.11"
+zeroize = "1.9"
+
+[lints]
+workspace = true
+
+[features]
+default = ["axum"]
+axum = ["dep:axum", "dep:serde_json"]
+
+[dev-dependencies]
+tokio = { version = "1.54.1", features = ["macros", "rt"] }

@@ -24,7 +24,7 @@ These block the specification freeze.
     - [x] Draft covering derivation, metadata, envelope, transcript, request and rotate contexts, hedging, verification order
     - [ ] Review and freeze after D-1 to D-4
 - [x] P0-4 Specify the request digest (`context`) and the form-field and header carriers
-- [ ] P0-5 Specify challenge mode
+- [x] P0-5 Specify challenge mode (spec section 6.4)
 - [ ] P0-6 Confirm the proof-system comparison figures against primary sources
 - [ ] P0-7 Build the Ed25519 keystore support matrix (WebCrypto, Android Keystore)
 - [ ] P0-8 Set up the Rust workspace, continuous integration and licence
@@ -58,16 +58,30 @@ Core functions done in `crates/knonos-core`.
 
 ## Phase 2: Web and server
 
-- [ ] P2-1 `knonos-wasm` build under 150 kB compressed
+- [x] P2-1 `knonos-wasm` build under 150 kB compressed (88 kB)
 - [ ] P2-2 TypeScript SDK: `register()`, `authenticate()`, `signRequest()`
-- [ ] P2-3 WebCrypto signer with non-extractable key in IndexedDB
+  - [x] `KnonosClient` with `submit()`, `fetch()`, `requestHeader()`, clock-skew retry
+  - [ ] npm packaging and published type declarations
+  - [ ] Unit tests outside the browser
+- [x] P2-3 WebCrypto signer with non-extractable key in IndexedDB
 - [ ] P2-4 Worker-held WASM fallback signer
-- [ ] P2-5 `knonos-server` verifier pipeline
+  - [x] WASM fallback signer (main thread; seed stored as raw bytes)
+  - [ ] Move it into a dedicated worker
+- [x] P2-5 `knonos-server` verifier pipeline
 - [ ] P2-6 Replay cache: in-memory and Redis backends
+  - [ ] Per-key quotas before insert. Any registrant can fill a shared cache with valid proofs (fresh nonces, timestamps 30 s ahead, or one challenge reused) and lock everyone out while it fails closed
+  - [x] Trait and in-memory backend (bounded, fails closed)
+  - [ ] Redis backend (`SET key 1 NX PXAT expiry`)
 - [ ] P2-7 HTTP middleware: both carriers, uniform errors, `clock_skew`
-- [ ] P2-8 Challenge mode and request proofs end to end
-- [ ] P2-9 Demo site
+  - [x] Carrier parsing and uniform 401 responses for axum
+  - [ ] A tower layer or extractor that wraps them
+- [x] P2-8 Challenge mode and request proofs end to end
+- [x] P2-9 Demo site (`examples/demo`)
+- [ ] Demo hardening: bounded account and session stores, rate limits, `Secure` cookies off localhost, private event log
+- [ ] SDK: bound clock correction policy agreed (currently 10 minutes, kept only after a successful retry)
 - [ ] P2-10 Browser tests in Chrome, Firefox, Safari; phone timing measurement
+  - [x] Playwright flow in Chrome (`examples/demo/e2e`), wired into CI but not yet run there
+  - [ ] Firefox, Safari, phones
 - [ ] Gate: one-round-trip login in three browsers
 
 ## Phase 3: Native and agent

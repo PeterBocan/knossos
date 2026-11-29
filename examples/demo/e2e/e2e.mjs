@@ -1,0 +1,165 @@
+// Drives the demo in Chrome: both signers, challenge mode, replay and
+// tampering, clock-skew recovery and proving time. Start the demo first.
+//
+//   cd examples/demo/e2e && npm install && node e2e.mjs
+//
+// Set CHROME to the browser binary and BASE to the demo URL if needed.
+import { chromium } from "playwright-core";
+import assert from "node:assert/strict";
+
+const BASE = process.env.BASE ?? "http://localhost:8080";
+const browser = await chromium.launch({
+  executablePath: process.env.CHROME ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+  headless: true,
+});
+const results = [];
+const errors = [];
+
+async function page(ctx, query = "") {
+  const p = await ctx.newPage();
+  p.on("console", (m) => m.type() === "error" && errors.push(m.text()));
+  p.on("pageerror", (e) => errors.push(String(e)));
+  await p.goto(`${BASE}/${query}`);
+  await p.waitForFunction(() => document.body.dataset.ready);
+  assert.equal(await p.evaluate(() => document.body.dataset.ready), "true");
+  return p;
+}
+const text = (p, sel) => p.locator(sel).innerText();
+
+async function flow(label, query, initScript) {
+  const ctx = await browser.newContext({ viewport: { width: 1280, height: 1400 } });
+  if (initScript) await ctx.addInitScript(initScript);
+  const p = await page(ctx, query);
+  await p.click("#create-key");
+  await p.waitForSelector("#key-facts:not([hidden])");
+  const storage = await text(p, "#key-storage");
+  await p.fill("#name", "Ada");
+  await p.click("#register");
+  await p.waitForSelector("#signed-in:not([hidden])");
+  assert.equal(await text(p, "#acct-name"), "Ada");
+  const regSize = await text(p, "#m-size");
+  // Sign out and back in, in both freshness modes.
+  await p.click("#logout");
+  await p.waitForSelector("#signed-out:not([hidden])");
+  await p.click("#login");
+  await p.waitForSelector("#signed-in:not([hidden])");
+  const loginSize = await text(p, "#m-size");
+  const proveMs = await p.evaluate(() => window.knonos.lastProof.proveMs);
+  await p.click("#logout");
+  await p.check("#challenge-mode");
+  await p.click("#login");
+  await p.waitForSelector("#signed-in:not([hidden])");
+  assert.match(await text(p, "#proof-facts"), /server challenge/);
+  // Signed transfer, then a replay and a tampered copy.
+  await p.click("#send");
+  await p.waitForFunction(() => /Sent 25 to Grace/.test(document.querySelector("#request-status").textContent));
+  await p.click("#replay");
+  await p.waitForFunction(() => /cannot be used twice: 401 invalid_proof/.test(document.querySelector("#request-status").textContent));
+  await p.click("#tamper");
+  await p.waitForFunction(() => /broke the proof: 401 invalid_proof/.test(document.querySelector("#request-status").textContent));
+  await p.waitForTimeout(300);
+  const log = await text(p, "#log");
+  assert.match(log, /replay: this \(key_id, nonce\) was already accepted/);
+  assert.match(log, /proof check failed/);
+  // The key survives a reload and still signs in.
+  await p.reload();
+  await p.waitForFunction(() => document.body.dataset.ready === "true");
+  await p.click("#logout").catch(() => {});
+  await p.uncheck("#challenge-mode");
+  await p.click("#login");
+  await p.waitForSelector("#signed-in:not([hidden])");
+  await p.screenshot({ path: new URL(`./${label}.png`, import.meta.url).pathname, fullPage: true });
+  results.push({ label, storage, regSize, loginSize, proveMs: proveMs.toFixed(2), log: log.split("\n").length });
+  await ctx.close();
+}
+
+await flow("webcrypto", "");
+await flow("wasm", "?signer=wasm");
+// A client clock five minutes fast: the SDK must recover from clock_skew.
+await flow("skewed-clock", "", () => {
+  const real = Date.now;
+  Date.now = () => real() + 300_000;
+});
+
+// Unregistered key: uniform rejection.
+{
+  const ctx = await browser.newContext();
+  const p = await page(ctx);
+  await p.click("#create-key");
+  await p.waitForSelector("#key-facts:not([hidden])");
+  await p.click("#login");
+  await p.waitForFunction(() => /401 invalid_proof/.test(document.querySelector("#account-status").textContent));
+  results.push({ label: "unregistered", status: await text(p, "#account-status") });
+  await ctx.close();
+}
+
+// Two tabs with no key: the second createKey must not overwrite the first.
+{
+  const ctx = await browser.newContext();
+  const a = await page(ctx);
+  const b = await page(ctx);
+  const first = await a.evaluate(async () => (await window.knonos.createKey()).publicKey.join());
+  const second = await b.evaluate(async () => {
+    try {
+      await window.knonos.createKey();
+      return "overwrote";
+    } catch (e) {
+      return window.knonos.key.publicKey.join();
+    }
+  });
+  assert.equal(second, first, "second tab must load, not replace, the stored key");
+  await b.reload();
+  await b.waitForFunction(() => document.body.dataset.ready === "true");
+  assert.equal(await b.evaluate(() => window.knonos.key.publicKey.join()), first);
+  results.push({ label: "two tabs", status: "second tab kept the first key" });
+  await ctx.close();
+}
+
+// A clock a day off is beyond the bounded correction: no silent retry.
+{
+  const ctx = await browser.newContext();
+  await ctx.addInitScript(() => {
+    const real = Date.now;
+    Date.now = () => real() + 86_400_000;
+  });
+  const p = await page(ctx);
+  await p.click("#create-key");
+  await p.waitForSelector("#key-facts:not([hidden])");
+  await p.click("#register");
+  await p.waitForFunction(() => /401/.test(document.querySelector("#account-status").textContent));
+  assert.equal(await p.evaluate(() => window.knonos.clockOffsetMs), 0);
+  // Challenge mode needs no clock, so it still works.
+  await p.check("#challenge-mode");
+  await p.click("#register");
+  await p.waitForSelector("#signed-in:not([hidden])");
+  results.push({ label: "clock a day off", status: "timestamp mode refused, challenge mode ok" });
+  await ctx.close();
+}
+
+// Proving time over many proofs, both signers.
+for (const q of ["", "?signer=wasm"]) {
+  const ctx = await browser.newContext();
+  const p = await page(ctx, q);
+  await p.click("#create-key");
+  await p.waitForSelector("#key-facts:not([hidden])");
+  const t = await p.evaluate(async () => {
+    const xs = [];
+    for (let i = 0; i < 300; i++) {
+      await window.knonos.prove("authenticate");
+      xs.push(window.knonos.lastProof.proveMs);
+    }
+    xs.sort((a, b) => a - b);
+    return { median: xs[150], p99: xs[296], storage: window.knonos.key.storage };
+  });
+  results.push({ label: `prove x300 ${t.storage}`, median_ms: t.median.toFixed(3), p99_ms: t.p99.toFixed(3) });
+  await ctx.close();
+}
+
+await browser.close();
+console.table(results);
+const unexpected = errors.filter((e) => !/401 \(Unauthorized\)|409 \(Conflict\)/.test(e));
+if (unexpected.length) {
+  console.error("page errors:", unexpected);
+  process.exit(1);
+}
+console.log("all browser flows passed");

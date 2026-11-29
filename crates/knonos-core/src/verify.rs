@@ -7,7 +7,7 @@
 //! cache and reject the request if the pair was already present. Inserting
 //! only after verification stops forged proofs from filling the cache.
 
-use curve25519_dalek::Scalar;
+use curve25519_dalek::{Scalar, constants::ED25519_BASEPOINT_COMPRESSED};
 use ed25519_dalek::Signature;
 
 use crate::{
@@ -82,6 +82,26 @@ impl Verified {
     }
 }
 
+/// Strict Ed25519 verification of `proof` over `message`.
+pub(crate) fn check_signature(
+    public_key: &PublicKey,
+    message: &[u8],
+    proof: &[u8; 64],
+) -> Result<(), Error> {
+    // ed25519-dalek also rejects s >= l, but only while no crate in the
+    // build enables its `legacy_compatibility` feature. Check it here so the
+    // guarantee does not depend on feature unification.
+    let mut s = [0u8; 32];
+    s.copy_from_slice(&proof[32..]);
+    if bool::from(Scalar::from_canonical_bytes(s).is_none()) {
+        return Err(Error::InvalidProof);
+    }
+    public_key
+        .verifying_key()
+        .verify_strict(message, &Signature::from_bytes(proof))
+        .map_err(|_| Error::InvalidProof)
+}
+
 /// Verifies `envelope` against the stored `public_key`.
 ///
 /// Checks, in order: the proof type, that the verifier's context suits the
@@ -110,14 +130,6 @@ pub fn verify(
     if envelope.key_id != public_key.key_id() {
         return Err(Error::KeyIdMismatch);
     }
-    // ed25519-dalek also rejects s >= l, but only while no crate in the
-    // build enables its `legacy_compatibility` feature. Check it here so the
-    // guarantee does not depend on feature unification.
-    let mut s = [0u8; 32];
-    s.copy_from_slice(&envelope.proof[32..]);
-    if bool::from(Scalar::from_canonical_bytes(s).is_none()) {
-        return Err(Error::InvalidProof);
-    }
     let m = transcript::build(&TranscriptFields {
         suite: envelope.suite,
         kind: envelope.kind,
@@ -128,11 +140,7 @@ pub fn verify(
         metadata: &envelope.metadata_bytes,
         context: input.context,
     })?;
-    let signature = Signature::from_bytes(&envelope.proof);
-    public_key
-        .verifying_key()
-        .verify_strict(&m, &signature)
-        .map_err(|_| Error::InvalidProof)?;
+    check_signature(public_key, &m, &envelope.proof)?;
     Ok(Verified {
         key_id: envelope.key_id,
         nonce: envelope.nonce,
@@ -157,4 +165,28 @@ pub fn verify_registration(
     let verified = verify(&registration.envelope, &registration.public_key, input)?;
     registration.public_key.check_prime_order()?;
     Ok(verified)
+}
+
+/// Does the work of [`verify`] for an envelope whose `key_id` has no record,
+/// then fails. Call it on a lookup miss so the response time does not reveal
+/// whether a key is registered.
+///
+/// Always returns [`Error::InvalidProof`].
+pub fn verify_unknown_key(envelope: &Envelope, input: &VerifyInput<'_>) -> Error {
+    // The base point: a valid, canonical, prime-order key nobody signs with.
+    let dummy = PublicKey::from_bytes(&ED25519_BASEPOINT_COMPRESSED.to_bytes())
+        .expect("the base point is a valid public key");
+    if let Ok(m) = transcript::build(&TranscriptFields {
+        suite: envelope.suite,
+        kind: envelope.kind,
+        rp_id: input.rp_id,
+        public_key: &dummy,
+        timestamp_ms: envelope.timestamp_ms,
+        nonce: &envelope.nonce,
+        metadata: &envelope.metadata_bytes,
+        context: input.context,
+    }) {
+        let _ = core::hint::black_box(check_signature(&dummy, &m, &envelope.proof));
+    }
+    Error::InvalidProof
 }

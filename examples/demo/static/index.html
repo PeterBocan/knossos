@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Knonos demo</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 16 16%22%3E%3Ccircle cx=%228%22 cy=%228%22 r=%227%22 fill=%22%233b5bdb%22/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="style.css">
+  <script type="module" src="app.js"></script>
+</head>
+<body>
+  <header class="top">
+    <div class="wrap">
+      <h1>Knonos <span class="tag">demo</span></h1>
+      <p class="lede">Sign in with no password. This browser proves it holds a key, in one request of about 200 bytes.</p>
+    </div>
+  </header>
+
+  <main class="wrap grid">
+    <section class="card" id="identity-card" aria-labelledby="identity-h">
+      <h2 id="identity-h"><span class="step">1</span> This browser's identity</h2>
+      <p class="muted">A key for <code id="rp-id">…</code> only. It never leaves this browser, and other sites get nothing they can link.</p>
+      <dl class="facts" id="key-facts" hidden>
+        <dt>Stored in</dt><dd id="key-storage"></dd>
+        <dt>Key ID</dt><dd><code id="key-id"></code></dd>
+        <dt>Public key</dt><dd><code id="key-pub" class="wrapcode"></code></dd>
+        <dt>Device ID</dt><dd><code id="key-device"></code></dd>
+      </dl>
+      <p id="no-key" class="empty">No identity yet.</p>
+      <div class="row">
+        <button id="create-key" class="primary">Create identity</button>
+        <label class="check"><input type="checkbox" id="prefer-wasm"> Use the WebAssembly signer</label>
+        <button id="forget-key" class="danger" hidden>Forget identity</button>
+      </div>
+    </section>
+
+    <section class="card" id="account-card" aria-labelledby="account-h">
+      <h2 id="account-h"><span class="step">2</span> Account</h2>
+      <div id="signed-out">
+        <label class="field">Display name <span class="muted">(signed into the proof's metadata)</span>
+          <input id="name" maxlength="40" placeholder="Ada" autocomplete="off">
+        </label>
+        <label class="check"><input type="checkbox" id="challenge-mode"> Challenge mode: fetch a server challenge first (2 round trips, no clock needed)</label>
+        <div class="row">
+          <button id="register" class="primary" disabled>Register</button>
+          <button id="login" disabled>Sign in</button>
+        </div>
+      </div>
+      <div id="signed-in" hidden>
+        <p class="welcome">Signed in as <strong id="acct-name"></strong></p>
+        <dl class="facts">
+          <dt>Balance</dt><dd id="acct-balance"></dd>
+          <dt>User ID</dt><dd><code id="acct-user"></code></dd>
+        </dl>
+        <details>
+          <summary>What the server stores for you (<span id="acct-bytes"></span> bytes)</summary>
+          <pre id="acct-record" class="record"></pre>
+        </details>
+        <div class="row"><button id="logout">Sign out</button></div>
+      </div>
+      <p class="status" id="account-status" role="status" aria-live="polite"></p>
+    </section>
+
+    <section class="card" id="request-card" aria-labelledby="request-h">
+      <h2 id="request-h"><span class="step">3</span> Signed request</h2>
+      <p class="muted">A transfer sent with no session cookie, authorised only by a proof bound to its method, path and body.</p>
+      <div class="row">
+        <label class="field grow">To <input id="to" value="Grace" maxlength="40" autocomplete="off"></label>
+        <label class="field narrow">Amount <input id="amount" type="number" value="25" min="1"></label>
+      </div>
+      <div class="row">
+        <button id="send" class="primary" disabled>Send signed transfer</button>
+        <button id="replay" disabled title="Send the exact same request again">Replay it</button>
+        <button id="tamper" disabled title="Same proof, amount changed to 900">Tamper with amount</button>
+      </div>
+      <p class="status" id="request-status" role="status" aria-live="polite"></p>
+    </section>
+
+    <section class="card wide" id="proof-card" aria-labelledby="proof-h">
+      <h2 id="proof-h">Last proof</h2>
+      <p id="no-proof" class="empty">Register or sign in to see a proof.</p>
+      <div id="proof" hidden>
+        <div class="metrics">
+          <div><span class="num" id="m-size"></span><span class="lbl">bytes sent</span></div>
+          <div><span class="num" id="m-prove"></span><span class="lbl">proving in the browser</span></div>
+          <div><span class="num" id="m-verify"></span><span class="lbl">verifying on the server</span></div>
+          <div><span class="num" id="m-rtt"></span><span class="lbl">whole round trip</span></div>
+        </div>
+        <div class="hexdump" id="hexdump" aria-label="Envelope bytes by field"></div>
+        <ul class="legend" id="legend"></ul>
+        <h3>What the server read</h3>
+        <dl class="facts" id="proof-facts"></dl>
+      </div>
+    </section>
+
+    <section class="card wide" id="log-card" aria-labelledby="log-h">
+      <h2 id="log-h">Server log</h2>
+      <p class="muted">Clients only ever see <code>invalid_proof</code> or <code>clock_skew</code>. The reasons below are for the operator; the demo shows them so you can see what happened.</p>
+      <p class="muted" id="server-stats"></p>
+      <ol class="log" id="log"></ol>
+    </section>
+  </main>
+
+  <footer class="wrap foot">
+    <p>Knonos v1 draft: a Schnorr proof of knowledge (Ed25519-compatible) made non-interactive with Fiat–Shamir. Keys are in memory on the server and in IndexedDB in this browser.</p>
+  </footer>
+</body>
+</html>

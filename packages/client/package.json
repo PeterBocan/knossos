@@ -1,0 +1,16 @@
+{
+  "name": "@knonos/client",
+  "version": "0.1.0",
+  "description": "Browser SDK for Knonos passwordless authentication",
+  "private": true,
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "files": ["dist"],
+  "scripts": {
+    "build": "tsc -p ."
+  },
+  "devDependencies": {
+    "typescript": "^5.9.0"
+  }
+}

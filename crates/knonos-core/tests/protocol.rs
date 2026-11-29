@@ -321,3 +321,43 @@ fn rp_id_validation() {
         assert_eq!(RpId::new(bad), Err(Error::InvalidRpId), "{bad:?}");
     }
 }
+
+#[test]
+fn external_signer_matches_prove() {
+    use knonos_core::prove::prepare;
+    let signer = key();
+    let rp_id = rp();
+    let md = sample_metadata();
+    let inp = input(&rp_id, ProofType::Authenticate, &md, &[]);
+    let prepared = prepare(signer.public_key(), &inp).unwrap();
+    let sig = signer.0.sign_deterministic(prepared.transcript());
+    let env = prepared.finish(sig).unwrap();
+    assert_eq!(env, prove(&signer, &inp).unwrap());
+
+    let reg_input = input(&rp_id, ProofType::Register, &md, &[]);
+    let prepared = prepare(signer.public_key(), &reg_input).unwrap();
+    let sig = signer.0.sign_deterministic(prepared.transcript());
+    let reg = prepared.finish_registration(sig).unwrap();
+    assert_eq!(reg, register(&signer, &reg_input).unwrap());
+}
+
+#[test]
+fn external_signer_output_is_checked() {
+    use knonos_core::prove::prepare;
+    let signer = key();
+    let rp_id = rp();
+    let md = Metadata::default();
+    let inp = input(&rp_id, ProofType::Authenticate, &md, &[]);
+    let prepared = prepare(signer.public_key(), &inp).unwrap();
+    let mut sig = signer.0.sign_deterministic(prepared.transcript());
+    sig[0] ^= 1;
+    assert_eq!(prepared.clone().finish(sig), Err(Error::InvalidProof));
+    let other = RootSecret::from_bytes([0x43; 32]).derive_site_key(&rp_id, 0);
+    let foreign = other.sign_deterministic(prepared.transcript());
+    assert_eq!(prepared.clone().finish(foreign), Err(Error::InvalidProof));
+    let good = signer.0.sign_deterministic(prepared.transcript());
+    assert_eq!(
+        prepared.finish_registration(good).map(|_| ()),
+        Err(Error::UnexpectedType)
+    );
+}

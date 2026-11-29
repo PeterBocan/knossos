@@ -37,9 +37,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.85
-      - run: cargo build -p knonos-core
+      - run: cargo build -p knonos-core -p knonos-server -p knonos-demo
 
-  wasm:
+  web:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -47,6 +47,24 @@ jobs:
         with:
           targets: wasm32-unknown-unknown
       - run: cargo build -p knonos-core --release --target wasm32-unknown-unknown --no-default-features
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install wasm-bindgen-cli
+        run: |
+          version=$(grep -A1 'name = "wasm-bindgen"$' Cargo.lock | sed -n 's/version = "\(.*\)"/\1/p')
+          cargo install wasm-bindgen-cli --version "$version" --locked --root target/tools
+      - name: Build the browser SDK
+        run: scripts/build-web.sh
+      - name: Check module size (budget 150 kB gzipped)
+        run: test "$(gzip -9c examples/demo/static/vendor/wasm/knonos_wasm_bg.wasm | wc -c)" -lt 153600
+      - name: Browser tests against the demo
+        run: |
+          cargo build --release -p knonos-demo
+          target/release/knonos-demo &
+          for i in $(seq 30); do curl -sf localhost:8080/api/config && break; sleep 1; done
+          cd examples/demo/e2e && npm install --no-audit --no-fund
+          CHROME=$(which google-chrome) node e2e.mjs
 
   bench-smoke:
     runs-on: ubuntu-latest
