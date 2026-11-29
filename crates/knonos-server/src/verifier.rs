@@ -11,7 +11,7 @@ use knonos_core::{
 
 use crate::{
     challenge::{ChallengeKey, DEFAULT_CHALLENGE_TTL_MS},
-    replay::ReplayCache,
+    replay::{Insert, ReplayCache},
 };
 
 /// How a proof shows it is fresh. This is server policy, fixed per
@@ -60,6 +60,8 @@ pub enum Reason {
     Challenge,
     /// The proof was seen before.
     Replay,
+    /// The key has too many live replay-cache entries.
+    OverQuota,
     /// The replay cache could not answer.
     CacheUnavailable,
 }
@@ -235,26 +237,26 @@ impl<C: ReplayCache> Verifier<C> {
             ),
             None => None,
         };
-        // A proof stays usable until both its timestamp and its challenge,
-        // if any, have expired, so its replay entry must last that long:
-        // otherwise a proof accepted in timestamp mode could be replayed
-        // later at an endpoint in challenge mode.
+        // How long the replay entry must last. A proof carrying a challenge
+        // is re-checked against that challenge in both modes, so it cannot
+        // be accepted after the challenge expires: the entry lasts until
+        // then, whatever the client-chosen timestamp says. Without a
+        // challenge, the proof stops passing the window at timestamp + skew.
+        // Either way an entry lives at most max(2 * skew, challenge TTL).
         let timestamp_expiry = env
             .timestamp_ms()
             .saturating_add(self.max_skew_ms)
             .saturating_add(1);
         match (freshness, challenge_expiry) {
             (Freshness::Challenge, None) => Err(reject(Reason::Challenge)),
-            (Freshness::Challenge, Some(expiry)) => {
-                Ok((u64::MAX, true, expiry.max(timestamp_expiry)))
-            }
+            (Freshness::Challenge, Some(expiry)) => Ok((u64::MAX, true, expiry)),
             (Freshness::Timestamp, challenge) => {
                 if env.timestamp_ms().abs_diff(now_ms) > self.max_skew_ms {
                     return Err(Rejection::ClockSkew {
                         server_time_ms: now_ms,
                     });
                 }
-                let expiry = challenge.map_or(timestamp_expiry, |c| c.max(timestamp_expiry));
+                let expiry = challenge.unwrap_or(timestamp_expiry);
                 Ok((self.max_skew_ms, challenge.is_some(), expiry))
             }
         }
@@ -271,8 +273,9 @@ impl<C: ReplayCache> Verifier<C> {
             .insert_if_absent(verified.replay_key(), expires_at_ms, now_ms)
             .await
         {
-            Ok(true) => Ok(()),
-            Ok(false) => Err(reject(Reason::Replay)),
+            Ok(Insert::New) => Ok(()),
+            Ok(Insert::Seen) => Err(reject(Reason::Replay)),
+            Ok(Insert::OverQuota) => Err(reject(Reason::OverQuota)),
             Err(_) => Err(reject(Reason::CacheUnavailable)),
         }
     }

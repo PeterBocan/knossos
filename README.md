@@ -17,11 +17,11 @@ protect real accounts.
 | Component | State |
 | --- | --- |
 | `crates/knonos-core` | Key derivation, metadata codec, envelope, transcript, prove (including a two-step API for external signers), strict verify |
-| `crates/knonos-server` | Verifier pipeline, in-memory replay cache, stateless challenges, HTTP carriers for axum |
+| `crates/knonos-server` | Verifier pipeline, replay cache with per-key quotas (in memory, or Redis with the `redis` feature), stateless challenges, axum extractors |
 | `crates/knonos-wasm` | wasm-bindgen bindings for the browser |
-| `packages/client` | TypeScript SDK: WebCrypto non-extractable key, WebAssembly fallback signer, request proofs, clock-skew retry |
+| `packages/client` | TypeScript SDK: WebCrypto non-extractable key, WebAssembly fallback signer in a worker, request proofs, bounded clock-skew retry |
 | `examples/demo` | Demo site: registration, login, challenge mode, signed requests, replay and tamper attempts |
-| Redis replay cache, `knonos-ffi`, `knonos-agent` | Not started |
+| `knonos-ffi`, `knonos-agent` | Not started |
 
 ## Demo
 
@@ -42,7 +42,17 @@ WebCrypto.
 Browser tests, with the demo running:
 
 ```sh
-cd examples/demo/e2e && npm install && node e2e.mjs
+cd examples/demo/e2e && npm install
+node e2e.mjs                                    # installed Chrome
+npx playwright-core install firefox webkit
+BROWSER=firefox node e2e.mjs
+BROWSER=webkit node e2e.mjs
+```
+
+Redis replay-cache tests need a disposable Redis:
+
+```sh
+KNONOS_REDIS_URL=redis://127.0.0.1:6379/ cargo test -p knonos-server --features redis
 ```
 
 ## Build and test
@@ -70,7 +80,7 @@ Apple Silicon laptop, release builds.
 
 | Operation | Native | Browser (Chrome 158) | Threshold |
 | --- | --- | --- | --- |
-| Prove | 14 µs | about 0.1 ms median, 0.3 ms p99, both signers | p99 under 5 ms on a phone |
+| Prove | 14 µs | under 1 ms median in Chrome 158, Firefox 159 and WebKit 27.2; p99 0.3 ms (Chrome) to 2 ms | p99 under 5 ms on a phone |
 | Parse key and envelope, verify | 43 µs (p99 51 µs) | | p99 under 1 ms |
 | Server pipeline per request: parse, lookup, verify, replay cache | 55 to 125 µs | | |
 | Verifications per second per core | about 23,400 | | at least 10,000 |
@@ -78,5 +88,7 @@ Apple Silicon laptop, release builds.
 | Registration request | 216 bytes | | |
 | WASM module, gzip | | 88 kB | under 150 kB |
 
-Browser timings are limited by Chrome's 0.1 ms timer resolution. Phone
-measurements, Firefox and Safari are still to do (P2-10).
+Browser timers resolve to 0.1 ms (Chrome) or 1 ms (Firefox, WebKit). With
+the WebAssembly signer, a proof started from a click can wait one frame
+(about 16 ms in Chrome) for the worker's reply; signing itself takes 0.2 ms.
+Phone measurements and Safari itself are still to do (P2-10).

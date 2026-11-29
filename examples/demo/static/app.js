@@ -36,7 +36,7 @@ function renderKey() {
   $("key-storage").textContent =
     k.storage === "webcrypto"
       ? "WebCrypto, non-extractable: page scripts can use it but not read it"
-      : "WebAssembly fallback: raw key bytes in IndexedDB";
+      : "WebAssembly signer in a worker; the key is sealed under a non-extractable AES key";
   $("key-id").textContent = toHex(k.keyId);
   $("key-pub").textContent = toHex(k.publicKey);
   $("key-device").textContent = toHex(k.deviceId);

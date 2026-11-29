@@ -22,23 +22,24 @@ use std::{
 };
 
 use axum::{
-    Json, Router,
-    body::Bytes,
-    extract::State,
-    http::{HeaderMap, Method, StatusCode, Uri, header},
+    Extension, Json, Router,
+    extract::{OriginalUri, Request, State},
+    http::{HeaderMap, Method, StatusCode, header},
+    middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use knonos_core::{
-    envelope::{Envelope, ProofType},
+    envelope::Envelope,
     identity::{KeyId, PublicKey, RpId},
     metadata::Platform,
     now_ms,
 };
 use knonos_server::{
-    Accepted, Freshness, MemoryReplayCache, Reason, Rejection, Verifier, challenge::ChallengeKey,
-    http as carriers,
+    Accepted, MemoryReplayCache, Reason, Rejection, Verifier,
+    challenge::ChallengeKey,
+    http::{Authenticated, ProofVerifier, Registered, SignedRequest},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -48,6 +49,10 @@ const SESSION_COOKIE: &str = "knonos_session";
 const MAX_NAME: usize = 40;
 const LOG_LEN: usize = 60;
 const SESSION_TTL_MS: u64 = 12 * 60 * 60 * 1000;
+const MAX_ACCOUNTS: usize = 10_000;
+/// Registrations accepted per second, across all clients. Each one takes a
+/// replay-cache entry under a new key, which per-key quotas cannot limit.
+const REGISTRATIONS_PER_SECOND: u32 = 20;
 
 /// What the server keeps per account: the 77 bytes from DESIGN.md
 /// section 5, plus a display name for the demo.
@@ -94,6 +99,8 @@ struct App {
     sessions: Mutex<HashMap<String, (KeyId, u64)>>,
     events: Mutex<VecDeque<Event>>,
     accounts_created: AtomicU64,
+    /// (second, registrations in it), for the registration rate limit.
+    registration_window: Mutex<(u64, u32)>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -144,9 +151,14 @@ impl App {
         r.into_response()
     }
 
-    fn lookup(&self, id: KeyId) -> impl Future<Output = Option<PublicKey>> + use<> {
-        let pk = lock(&self.accounts).get(&id).map(|a| a.public_key.clone());
-        std::future::ready(pk)
+    fn allow_registration(&self) -> bool {
+        let second = now_ms() / 1000;
+        let mut w = lock(&self.registration_window);
+        if w.0 != second {
+            *w = (second, 0);
+        }
+        w.1 += 1;
+        w.1 <= REGISTRATIONS_PER_SECOND && lock(&self.accounts).len() < MAX_ACCOUNTS
     }
 
     fn session(&self, headers: &HeaderMap) -> Option<Account> {
@@ -209,6 +221,21 @@ impl App {
     }
 }
 
+impl ProofVerifier for App {
+    type Cache = MemoryReplayCache;
+
+    fn verifier(&self) -> &Verifier<MemoryReplayCache> {
+        &self.verifier
+    }
+
+    fn public_key(&self, key_id: KeyId) -> impl Future<Output = Option<PublicKey>> + Send {
+        let pk = lock(&self.accounts)
+            .get(&key_id)
+            .map(|a| a.public_key.clone());
+        std::future::ready(pk)
+    }
+}
+
 fn describe(reason: &Reason) -> String {
     match reason {
         Reason::Carrier(what) => format!("carrier: {what}"),
@@ -218,6 +245,7 @@ fn describe(reason: &Reason) -> String {
         Reason::Proof(e) => format!("proof check failed: {e}"),
         Reason::Challenge => "challenge missing, forged or expired".into(),
         Reason::Replay => "replay: this (key_id, nonce) was already accepted".into(),
+        Reason::OverQuota => "this key has too many live proofs; over its quota".into(),
         Reason::CacheUnavailable => "replay cache unavailable; failing closed".into(),
         other => format!("{other:?}"),
     }
@@ -272,13 +300,6 @@ fn inspect(env: &Envelope, accepted: &Accepted, headers: &HeaderMap, verify_us: 
     })
 }
 
-fn mode_label(f: Freshness) -> &'static str {
-    match f {
-        Freshness::Timestamp => "timestamp",
-        Freshness::Challenge => "challenge",
-    }
-}
-
 async fn config(State(app): State<Arc<App>>) -> Json<Value> {
     Json(json!({
         "rp_id": app.verifier.rp_id().as_str(),
@@ -288,10 +309,7 @@ async fn config(State(app): State<Arc<App>>) -> Json<Value> {
     }))
 }
 
-async fn challenge(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
-    if let Some(r) = app.bad_origin("challenge", &headers) {
-        return r;
-    }
+async fn challenge(State(app): State<Arc<App>>) -> Response {
     let now = now_ms();
     let c = app.verifier.issue_challenge(now);
     app.log(
@@ -306,30 +324,26 @@ async fn challenge(State(app): State<Arc<App>>, headers: HeaderMap) -> Response 
     .into_response()
 }
 
-/// Registration. The freshness mode is fixed by the route, never chosen by
-/// the client.
-async fn register(
-    app: Arc<App>,
-    freshness: Freshness,
+fn mode(challenge: bool) -> &'static str {
+    if challenge { "challenge" } else { "timestamp" }
+}
+
+/// Registration. The freshness mode is fixed by the route
+/// (`register::<true>` requires a challenge), never chosen by the client.
+async fn register<const CHALLENGE: bool>(
+    State(app): State<Arc<App>>,
+    Extension(Started(started)): Extension<Started>,
     headers: HeaderMap,
-    body: Bytes,
+    proof: Result<Registered<CHALLENGE>, Rejection>,
 ) -> Response {
-    if let Some(r) = app.bad_origin("register", &headers) {
-        return r;
-    }
-    let wire = match carriers::envelope(&headers, &body) {
-        Ok(w) => w,
-        Err(r) => return app.reject("register", r),
-    };
-    let started = Instant::now();
-    let accepted = match app.verifier.register(&wire, now_ms(), freshness).await {
-        Ok(a) => a,
+    let accepted = match proof {
+        Ok(Registered(a)) => a,
         Err(r) => return app.reject("register", r),
     };
     if let Some(r) = app.bad_claimed_origin("register", &accepted) {
         return r;
     }
-    let verify_us = started.elapsed().as_micros();
+    let server_us = started.elapsed().as_micros();
     let key_id = accepted.verified.key_id;
     let name = accepted
         .envelope
@@ -353,6 +367,15 @@ async fn register(
             )
                 .into_response();
         }
+        if accounts.len() >= MAX_ACCOUNTS {
+            drop(accounts);
+            app.log("register", "503", "demo account limit reached");
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": "full" })),
+            )
+                .into_response();
+        }
         let n = app.accounts_created.fetch_add(1, Ordering::Relaxed) + 1;
         let account = Account {
             user_id: random(),
@@ -370,14 +393,14 @@ async fn register(
         "register",
         "200",
         format!(
-            "new account {} for key {} ({} mode, verified in {verify_us} us)",
+            "new account {} for key {} ({} mode, {server_us} us on the server)",
             account.name,
             hex(&key_id.0[..4]),
-            mode_label(freshness)
+            mode(CHALLENGE)
         ),
     );
     let cookie = app.start_session(key_id);
-    let proof = inspect(&accepted.envelope, &accepted, &headers, verify_us);
+    let proof = inspect(&accepted.envelope, &accepted, &headers, server_us);
     (
         [(header::SET_COOKIE, cookie)],
         Json(json!({ "account": account.json(), "proof": proof })),
@@ -386,34 +409,20 @@ async fn register(
 }
 
 /// Login. The freshness mode is fixed by the route.
-async fn login(app: Arc<App>, freshness: Freshness, headers: HeaderMap, body: Bytes) -> Response {
-    if let Some(r) = app.bad_origin("login", &headers) {
-        return r;
-    }
-    let wire = match carriers::envelope(&headers, &body) {
-        Ok(w) => w,
-        Err(r) => return app.reject("login", r),
-    };
-    let started = Instant::now();
-    let result = app
-        .verifier
-        .verify(
-            &wire,
-            ProofType::Authenticate,
-            &[],
-            now_ms(),
-            freshness,
-            |id| app.lookup(id),
-        )
-        .await;
-    let verify_us = started.elapsed().as_micros();
-    let accepted = match result {
-        Ok(a) => a,
+async fn login<const CHALLENGE: bool>(
+    State(app): State<Arc<App>>,
+    Extension(Started(started)): Extension<Started>,
+    headers: HeaderMap,
+    proof: Result<Authenticated<CHALLENGE>, Rejection>,
+) -> Response {
+    let accepted = match proof {
+        Ok(Authenticated(a)) => a,
         Err(r) => return app.reject("login", r),
     };
     if let Some(r) = app.bad_claimed_origin("login", &accepted) {
         return r;
     }
+    let server_us = started.elapsed().as_micros();
     let key_id = accepted.verified.key_id;
     let Some(account) = lock(&app.accounts).get(&key_id).cloned() else {
         return app.reject("login", Rejection::InvalidProof(Reason::UnknownKey));
@@ -422,13 +431,13 @@ async fn login(app: Arc<App>, freshness: Freshness, headers: HeaderMap, body: By
         "login",
         "200",
         format!(
-            "{} signed in ({} mode, verified in {verify_us} us)",
+            "{} signed in ({} mode, {server_us} us on the server)",
             account.name,
-            mode_label(freshness)
+            mode(CHALLENGE)
         ),
     );
     let cookie = app.start_session(key_id);
-    let proof = inspect(&accepted.envelope, &accepted, &headers, verify_us);
+    let proof = inspect(&accepted.envelope, &accepted, &headers, server_us);
     (
         [(header::SET_COOKIE, cookie)],
         Json(json!({ "account": account.json(), "proof": proof })),
@@ -448,9 +457,6 @@ async fn me(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
 }
 
 async fn logout(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
-    if let Some(r) = app.bad_origin("logout", &headers) {
-        return r;
-    }
     if let Some(token) = cookie(&headers, SESSION_COOKIE) {
         lock(&app.sessions).remove(&token);
     }
@@ -473,38 +479,23 @@ struct Transfer {
 /// A sensitive call authorised by a request proof alone, with no session.
 async fn transfer(
     State(app): State<Arc<App>>,
+    Extension(Started(started)): Extension<Started>,
     method: Method,
-    uri: Uri,
+    OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
-    body: Bytes,
+    signed: Result<SignedRequest, Rejection>,
 ) -> Response {
-    if let Some(r) = app.bad_origin("transfer", &headers) {
-        return r;
-    }
-    let (wire, ctx) = match carriers::request_proof(&method, &uri, &headers, &body) {
-        Ok(x) => x,
-        Err(r) => return app.reject("transfer", r),
-    };
-    let started = Instant::now();
-    let result = app
-        .verifier
-        .verify(
-            &wire,
-            ProofType::Request,
-            &ctx,
-            now_ms(),
-            Freshness::Timestamp,
-            |id| app.lookup(id),
-        )
-        .await;
-    let verify_us = started.elapsed().as_micros();
-    let accepted = match result {
-        Ok(a) => a,
+    let SignedRequest {
+        proof: accepted,
+        body,
+    } = match signed {
+        Ok(s) => s,
         Err(r) => return app.reject("transfer", r),
     };
     if let Some(r) = app.bad_claimed_origin("transfer", &accepted) {
         return r;
     }
+    let server_us = started.elapsed().as_micros();
     // Only now, with the body proven to be what the key holder signed, is
     // it worth parsing.
     let t: Transfer = match serde_json::from_slice(&body) {
@@ -543,18 +534,53 @@ async fn transfer(
         "transfer",
         "200",
         format!(
-            "{} sent {} to {to}; request bound to {method} {} and body (verified in {verify_us} us)",
+            "{} sent {} to {to}; request bound to {method} {} and body ({server_us} us on the server)",
             account.name,
             t.amount,
             uri.path_and_query().map_or("/", |p| p.as_str())
         ),
     );
-    let proof = inspect(&accepted.envelope, &accepted, &headers, verify_us);
+    let proof = inspect(&accepted.envelope, &accepted, &headers, server_us);
     Json(json!({
         "receipt": { "to": to, "amount": t.amount, "balance": account.balance },
         "proof": proof,
     }))
     .into_response()
+}
+
+/// When the request arrived, for the demo's server-time figure.
+#[derive(Clone, Copy)]
+struct Started(Instant);
+
+/// Stamps each API request, and refuses posts from other origins: a
+/// cross-site form could otherwise sign the visitor in to the attacker's
+/// account (login CSRF).
+async fn guard(State(app): State<Arc<App>>, mut req: Request, next: Next) -> Response {
+    req.extensions_mut().insert(Started(Instant::now()));
+    if req.method() == Method::POST {
+        let action = match req.uri().path() {
+            "/api/register" | "/api/register/challenge" => "register",
+            "/api/login" | "/api/login/challenge" => "login",
+            "/api/transfer" => "transfer",
+            "/api/challenge" => "challenge",
+            "/api/logout" => "logout",
+            _ => "post",
+        };
+        if let Some(r) = app.bad_origin(action, req.headers()) {
+            return r;
+        }
+        // Checked before the proof is verified, so refused registrations
+        // consume nothing.
+        if action == "register" && !app.allow_registration() {
+            app.log("register", "429", "registration rate limit reached");
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(json!({ "error": "slow_down" })),
+            )
+                .into_response();
+        }
+    }
+    next.run(req).await
 }
 
 async fn events(State(app): State<Arc<App>>) -> Json<Value> {
@@ -641,30 +667,20 @@ async fn main() {
         sessions: Mutex::default(),
         events: Mutex::default(),
         accounts_created: AtomicU64::new(0),
+        registration_window: Mutex::default(),
     });
     let router = Router::new()
         .route("/api/config", get(config))
         .route("/api/challenge", post(challenge))
-        .route(
-            "/api/register",
-            post(|State(a), h, b| register(a, Freshness::Timestamp, h, b)),
-        )
-        .route(
-            "/api/register/challenge",
-            post(|State(a), h, b| register(a, Freshness::Challenge, h, b)),
-        )
-        .route(
-            "/api/login",
-            post(|State(a), h, b| login(a, Freshness::Timestamp, h, b)),
-        )
-        .route(
-            "/api/login/challenge",
-            post(|State(a), h, b| login(a, Freshness::Challenge, h, b)),
-        )
+        .route("/api/register", post(register::<false>))
+        .route("/api/register/challenge", post(register::<true>))
+        .route("/api/login", post(login::<false>))
+        .route("/api/login/challenge", post(login::<true>))
         .route("/api/me", get(me))
         .route("/api/logout", post(logout))
         .route("/api/transfer", post(transfer))
         .route("/api/events", get(events))
+        .route_layer(middleware::from_fn_with_state(app.clone(), guard))
         .fallback_service(ServeDir::new(static_dir))
         .with_state(app);
     let listener = tokio::net::TcpListener::bind(args.addr)

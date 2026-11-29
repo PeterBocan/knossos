@@ -3,15 +3,23 @@
 //
 //   cd examples/demo/e2e && npm install && node e2e.mjs
 //
-// Set CHROME to the browser binary and BASE to the demo URL if needed.
-import { chromium } from "playwright-core";
+// BROWSER selects chromium (default; uses the installed Chrome, or CHROME),
+// firefox or webkit (Playwright's builds: npx playwright-core install
+// firefox webkit). BASE is the demo URL.
+import { chromium, firefox, webkit } from "playwright-core";
 import assert from "node:assert/strict";
 
 const BASE = process.env.BASE ?? "http://localhost:8080";
-const browser = await chromium.launch({
-  executablePath: process.env.CHROME ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-  headless: true,
-});
+const BROWSER = process.env.BROWSER ?? "chromium";
+const browser =
+  BROWSER === "chromium"
+    ? await chromium.launch({
+        executablePath:
+          process.env.CHROME ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        headless: true,
+      })
+    : await { firefox, webkit }[BROWSER].launch({ headless: true });
+console.log(`${BROWSER} ${browser.version()}`);
 const results = [];
 const errors = [];
 
@@ -68,7 +76,7 @@ async function flow(label, query, initScript) {
   await p.uncheck("#challenge-mode");
   await p.click("#login");
   await p.waitForSelector("#signed-in:not([hidden])");
-  await p.screenshot({ path: new URL(`./${label}.png`, import.meta.url).pathname, fullPage: true });
+  await p.screenshot({ path: new URL(`./${BROWSER}-${label}.png`, import.meta.url).pathname, fullPage: true });
   results.push({ label, storage, regSize, loginSize, proveMs: proveMs.toFixed(2), log: log.split("\n").length });
   await ctx.close();
 }
@@ -115,6 +123,22 @@ await flow("skewed-clock", "", () => {
   await ctx.close();
 }
 
+// If the signer worker cannot load, createKey fails instead of hanging.
+{
+  const ctx = await browser.newContext();
+  await ctx.route("**/vendor/worker.js", (route) => route.abort());
+  const p = await page(ctx, "?signer=wasm");
+  const outcome = await p.evaluate(() =>
+    Promise.race([
+      window.knonos.createKey().then(() => "created", (e) => `rejected: ${e.message}`),
+      new Promise((r) => setTimeout(() => r("hung"), 15_000)),
+    ]),
+  );
+  assert.match(outcome, /^rejected/);
+  results.push({ label: "worker blocked", status: outcome });
+  await ctx.close();
+}
+
 // A clock a day off is beyond the bounded correction: no silent retry.
 {
   const ctx = await browser.newContext();
@@ -157,6 +181,7 @@ for (const q of ["", "?signer=wasm"]) {
 
 await browser.close();
 console.table(results);
+console.log(JSON.stringify(results.filter((r) => r.median_ms || r.proveMs)));
 const unexpected = errors.filter((e) => !/401 \(Unauthorized\)|409 \(Conflict\)/.test(e));
 if (unexpected.length) {
   console.error("page errors:", unexpected);

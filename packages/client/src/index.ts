@@ -3,8 +3,9 @@
  *
  * The site key is a non-extractable WebCrypto Ed25519 key kept in IndexedDB,
  * so page scripts can use it but cannot read it. Browsers without WebCrypto
- * Ed25519 fall back to a key held by the WebAssembly module; that key is
- * stored as raw bytes and is weaker against script injection.
+ * Ed25519 fall back to a key held by the WebAssembly module in a dedicated
+ * worker (see worker.ts). That fallback key can be stolen by script injected
+ * into the site, which the WebCrypto key cannot.
  *
  * The page never holds a root secret: in this site-scoped mode the SDK holds
  * one key, for one site (DESIGN.md section 5).
@@ -12,12 +13,12 @@
 
 import initWasm, {
   MetadataBuilder,
-  WasmKey,
   check_rp_id,
   key_id,
   prepare,
   request_context,
 } from "./wasm/knonos_wasm.js";
+import type { SealedSeed, WorkerReply, WorkerRequest } from "./worker.js";
 
 export const SDK_VERSION = "knonos-web/0.1.0";
 
@@ -71,7 +72,8 @@ interface StoredKey {
   rpId: string;
   storage: KeyStorage;
   privateKey?: CryptoKey;
-  seed?: Uint8Array;
+  /** WebAssembly signer: the seed, sealed by the worker. */
+  sealed?: SealedSeed;
   publicKey: Uint8Array;
   deviceId: Uint8Array;
   createdAt: number;
@@ -158,8 +160,106 @@ export async function webCryptoEd25519(): Promise<boolean> {
   }
 }
 
-function activate(stored: StoredKey): ActiveKey {
-  const info: KeyInfo = {
+type WorkerRequestBody = WorkerRequest extends infer R ? (R extends { id: number } ? Omit<R, "id"> : never) : never;
+
+/** The dedicated worker that holds the WebAssembly signer. */
+class SignerWorker {
+  private next = 0;
+  private readonly pending = new Map<
+    number,
+    { resolve: (r: WorkerReply & { ok: true }) => void; reject: (e: Error) => void }
+  >();
+  private failed: Error | null = null;
+
+  private constructor(private readonly worker: Worker) {
+    worker.onmessage = (e: MessageEvent<WorkerReply>) => {
+      const p = this.pending.get(e.data.id);
+      this.pending.delete(e.data.id);
+      if (!p) return;
+      if (e.data.ok) p.resolve(e.data);
+      else p.reject(new Error(e.data.error));
+    };
+    // A worker that fails to load or crashes must not leave calls hanging.
+    worker.onerror = (e) => {
+      e.preventDefault();
+      this.fail(new Error(`signer worker failed: ${e.message || "could not load"}`));
+    };
+    worker.onmessageerror = () => this.fail(new Error("signer worker sent an unreadable message"));
+  }
+
+  private fail(err: Error): void {
+    this.failed = err;
+    for (const p of this.pending.values()) p.reject(err);
+    this.pending.clear();
+  }
+
+  static async start(wasmUrl: string): Promise<SignerWorker> {
+    const w = new SignerWorker(new Worker(new URL("./worker.js", import.meta.url), { type: "module" }));
+    try {
+      await w.call({ op: "init", wasmUrl });
+    } catch (e) {
+      w.terminate();
+      throw e;
+    }
+    return w;
+  }
+
+  call(req: WorkerRequestBody, timeoutMs = 10_000): Promise<WorkerReply & { ok: true }> {
+    if (this.failed) return Promise.reject(this.failed);
+    const id = this.next++;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        if (this.pending.delete(id)) reject(new Error("signer worker did not answer"));
+      }, timeoutMs);
+      this.pending.set(id, {
+        resolve: (r) => {
+          clearTimeout(timer);
+          resolve(r);
+        },
+        reject: (e) => {
+          clearTimeout(timer);
+          reject(e);
+        },
+      });
+      this.worker.postMessage({ ...req, id } as WorkerRequest);
+    });
+  }
+
+  terminate(): void {
+    this.worker.terminate();
+    this.fail(new Error("signer worker stopped"));
+  }
+}
+
+function webCryptoKey(stored: StoredKey, info: KeyInfo): ActiveKey {
+  const privateKey = stored.privateKey;
+  if (!privateKey) throw new Error("stored key is incomplete");
+  return {
+    info,
+    async sign(transcript) {
+      const sig = await crypto.subtle.sign({ name: "Ed25519" }, privateKey, transcript as BufferSource);
+      return new Uint8Array(sig);
+    },
+    dispose() {},
+  };
+}
+
+function workerKey(worker: SignerWorker, info: KeyInfo): ActiveKey {
+  return {
+    info,
+    async sign(transcript) {
+      const r = await worker.call({ op: "sign", transcript });
+      if (!r.signature) throw new Error("worker returned no signature");
+      return r.signature;
+    },
+    dispose() {
+      worker.terminate();
+    },
+  };
+}
+
+function keyInfo(stored: StoredKey): KeyInfo {
+  return {
     rpId: stored.rpId,
     storage: stored.storage,
     publicKey: stored.publicKey,
@@ -167,30 +267,23 @@ function activate(stored: StoredKey): ActiveKey {
     deviceId: stored.deviceId,
     createdAt: stored.createdAt,
   };
-  if (stored.storage === "webcrypto" && stored.privateKey) {
-    const privateKey = stored.privateKey;
-    return {
-      info,
-      async sign(transcript) {
-        const sig = await crypto.subtle.sign({ name: "Ed25519" }, privateKey, transcript as BufferSource);
-        return new Uint8Array(sig);
-      },
-      dispose() {},
-    };
+}
+
+async function activate(stored: StoredKey, wasmUrl: string): Promise<ActiveKey> {
+  const info = keyInfo(stored);
+  if (stored.storage === "webcrypto") return webCryptoKey(stored, info);
+  const worker = await SignerWorker.start(wasmUrl);
+  try {
+    if (!stored.sealed) throw new Error("stored key is incomplete");
+    const loaded = await worker.call({ op: "load", sealed: stored.sealed });
+    if (loaded.publicKey?.join() !== stored.publicKey.join()) {
+      throw new Error("stored key does not match its public key");
+    }
+  } catch (e) {
+    worker.terminate();
+    throw e;
   }
-  if (stored.storage === "wasm" && stored.seed) {
-    const key = WasmKey.fromSeed(stored.seed);
-    return {
-      info,
-      async sign(transcript) {
-        return key.sign(transcript, random(32));
-      },
-      dispose() {
-        key.free();
-      },
-    };
-  }
-  throw new Error("stored key is incomplete");
+  return workerKey(worker, info);
 }
 
 /** A site-scoped Knonos client. */
@@ -199,28 +292,30 @@ export class KnonosClient {
   clockOffsetMs = 0;
   /** The most recent proof produced. */
   lastProof: ProofRecord | null = null;
+  private creating: Promise<KeyInfo> | null = null;
 
   private constructor(
     readonly rpId: string,
     private readonly db: IDBDatabase,
     private readonly preferWasmSigner: boolean,
+    private readonly wasmUrl: string,
     private active: ActiveKey | null,
   ) {}
 
   /** Loads the WebAssembly module and any stored key for this site. */
   static async open(options: OpenOptions = {}): Promise<KnonosClient> {
-    await initWasm(
-      options.wasmUrl !== undefined
-        ? { module_or_path: options.wasmUrl }
-        : { module_or_path: new URL("./wasm/knonos_wasm_bg.wasm", import.meta.url) },
-    );
+    const wasmUrl = new URL(
+      options.wasmUrl ?? new URL("./wasm/knonos_wasm_bg.wasm", import.meta.url),
+      location.href,
+    ).href;
+    await initWasm({ module_or_path: wasmUrl });
     // Spec section 2: reject upper case rather than normalise it.
     const rpId = options.rpId ?? location.hostname;
     check_rp_id(rpId);
     const db = await openDb(options.dbName ?? "knonos");
     const stored = await tx(db, "readonly", (s) => s.get(rpId) as IDBRequest<StoredKey | undefined>);
-    const active = stored ? activate(stored) : null;
-    return new KnonosClient(rpId, db, options.preferWasmSigner ?? false, active);
+    const active = stored ? await activate(stored, wasmUrl) : null;
+    return new KnonosClient(rpId, db, options.preferWasmSigner ?? false, wasmUrl, active);
   }
 
   /** The stored key, or `null` before {@link createKey}. */
@@ -229,10 +324,19 @@ export class KnonosClient {
   }
 
   /** Creates and stores this browser's key for the site. */
-  async createKey(): Promise<KeyInfo> {
+  createKey(): Promise<KeyInfo> {
+    // One creation at a time per client; other tabs are handled by add().
+    this.creating ??= this.createKeyOnce().finally(() => {
+      this.creating = null;
+    });
+    return this.creating;
+  }
+
+  private async createKeyOnce(): Promise<KeyInfo> {
     if (this.active) throw new Error("a key already exists for this site");
     const base = { rpId: this.rpId, deviceId: random(16), createdAt: Date.now() };
     let stored: StoredKey;
+    let active: ActiveKey;
     if (!this.preferWasmSigner && (await webCryptoEd25519())) {
       const pair = (await crypto.subtle.generateKey({ name: "Ed25519" }, false, [
         "sign",
@@ -240,17 +344,22 @@ export class KnonosClient {
       ])) as CryptoKeyPair;
       const publicKey = new Uint8Array(await crypto.subtle.exportKey("raw", pair.publicKey));
       stored = { ...base, storage: "webcrypto", privateKey: pair.privateKey, publicKey };
+      active = webCryptoKey(stored, keyInfo(stored));
     } else {
-      const seed = random(32);
-      const k = WasmKey.fromSeed(seed);
-      const publicKey = k.publicKey();
-      k.free();
-      stored = { ...base, storage: "wasm", seed, publicKey };
+      const worker = await SignerWorker.start(this.wasmUrl);
+      const created = await worker.call({ op: "create" });
+      if (!created.publicKey || !created.sealed) {
+        worker.terminate();
+        throw new Error("worker did not create a key");
+      }
+      stored = { ...base, storage: "wasm", sealed: created.sealed, publicKey: created.publicKey };
+      active = workerKey(worker, keyInfo(stored));
     }
     try {
       // add(), not put(): never overwrite a key another tab created.
       await tx(this.db, "readwrite", (s) => s.add(stored));
     } catch (e) {
+      active.dispose();
       if ((e as DOMException | null)?.name !== "ConstraintError") throw e;
       const existing = await tx(
         this.db,
@@ -258,11 +367,11 @@ export class KnonosClient {
         (s) => s.get(this.rpId) as IDBRequest<StoredKey | undefined>,
       );
       if (!existing) throw e;
-      this.active = activate(existing);
+      this.active = await activate(existing, this.wasmUrl);
       throw new Error("a key already exists for this site (created in another tab); it is now loaded");
     }
-    this.active = activate(stored);
-    return this.active.info;
+    this.active = active;
+    return active.info;
   }
 
   /** Deletes the key. Accounts registered with it become unreachable. */

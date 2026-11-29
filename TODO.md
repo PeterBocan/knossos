@@ -64,25 +64,20 @@ Core functions done in `crates/knonos-core`.
   - [ ] npm packaging and published type declarations
   - [ ] Unit tests outside the browser
 - [x] P2-3 WebCrypto signer with non-extractable key in IndexedDB
-- [ ] P2-4 Worker-held WASM fallback signer
-  - [x] WASM fallback signer (main thread; seed stored as raw bytes)
-  - [ ] Move it into a dedicated worker
+- [x] P2-4 Worker-held WASM fallback signer. The seed is sealed under a non-extractable AES-GCM key and unsealed only in the worker, which keeps it out of the page heap and out of plain-text storage; injected script can still unseal and steal it
 - [x] P2-5 `knonos-server` verifier pipeline
-- [ ] P2-6 Replay cache: in-memory and Redis backends
-  - [ ] Per-key quotas before insert. Any registrant can fill a shared cache with valid proofs (fresh nonces, timestamps 30 s ahead, or one challenge reused) and lock everyone out while it fails closed
-  - [x] Trait and in-memory backend (bounded, fails closed)
-  - [ ] Redis backend (`SET key 1 NX PXAT expiry`)
-- [ ] P2-7 HTTP middleware: both carriers, uniform errors, `clock_skew`
-  - [x] Carrier parsing and uniform 401 responses for axum
-  - [ ] A tower layer or extractor that wraps them
+- [x] P2-6 Replay cache: in-memory and Redis backends, with per-key quotas (default 1024 live entries per key)
+  - [ ] Registration floods: each registration brings a new `key_id`, so quotas do not bound it. Sites must rate-limit registration (the demo does, before verifying); consider a separate registration cache in `knonos-server`
+  - [ ] Redis Cluster support (`cluster-async`); today single node or proxy only
+- [x] P2-7 HTTP integration: axum extractors `Registered`, `Authenticated`, `SignedRequest` over a `ProofVerifier` state trait
 - [x] P2-8 Challenge mode and request proofs end to end
 - [x] P2-9 Demo site (`examples/demo`)
 - [ ] Demo hardening: bounded account and session stores, rate limits, `Secure` cookies off localhost, private event log
 - [ ] SDK: bound clock correction policy agreed (currently 10 minutes, kept only after a successful retry)
 - [ ] P2-10 Browser tests in Chrome, Firefox, Safari; phone timing measurement
-  - [x] Playwright flow in Chrome (`examples/demo/e2e`), wired into CI but not yet run there
-  - [ ] Firefox, Safari, phones
-- [ ] Gate: one-round-trip login in three browsers
+  - [x] Playwright flow in Chrome 158, Firefox 159 and WebKit 27.2 (`examples/demo/e2e`); wired into CI but not yet run there
+  - [ ] Safari itself (WebKit is a proxy), and phones
+- [x] Gate: one-round-trip login in three browsers (Chrome, Firefox, WebKit; local)
 
 ## Phase 3: Native and agent
 

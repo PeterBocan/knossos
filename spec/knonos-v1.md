@@ -179,12 +179,14 @@ pass:
    - the encoding of `[s]B - [k]X` differs from the bytes of `R`, where
      `k = SHA-512(R || X || M) mod l` (cofactorless equation).
 7. Atomically insert `(key_id, nonce)` into a replay cache, and reject if the
-   pair is already present. An entry MUST be kept until the proof can pass
-   neither step 3 nor a challenge check: until `timestamp + max_skew`, or, if
-   the proof carries a challenge, until the later of that and the
-   challenge's expiry. This holds whichever mode accepted the proof, because
-   one cache usually serves endpoints in both modes. If the cache cannot
-   answer, reject.
+   pair is already present. An entry MUST be kept until the proof can no
+   longer be accepted by any endpoint sharing the cache: until the
+   challenge's expiry if the proof carries a challenge (every endpoint
+   rejects it once the challenge expires), otherwise until
+   `timestamp + max_skew`. An entry MUST NOT outlive these bounds because of
+   a client-chosen timestamp. A verifier SHOULD limit live entries per
+   `key_id`, and MUST rate-limit registration separately, since each
+   registration brings a new `key_id`. If the cache cannot answer, reject.
 
 On a lookup miss at step 4 a verifier SHOULD still perform step 6 against a
 fixed dummy key, so that response time does not reveal which keys are

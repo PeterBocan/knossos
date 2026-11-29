@@ -5,15 +5,25 @@
 //! `Authorization: Knonos <envelope>` header. Request proofs must use the
 //! header. A request carrying both is rejected.
 
+use std::{future::Future, sync::Arc};
+
 use axum::{
-    body::Body,
+    body::{Body, Bytes},
+    extract::{FromRequest, OriginalUri, Request},
     http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header},
     response::{IntoResponse, Response},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use knonos_core::transcript;
+use knonos_core::{
+    envelope::ProofType,
+    identity::{KeyId, PublicKey},
+    transcript,
+};
 
-use crate::verifier::{Reason, Rejection};
+use crate::{
+    replay::ReplayCache,
+    verifier::{Accepted, Freshness, Reason, Rejection, Verifier},
+};
 
 /// The form field that carries an envelope.
 pub const FORM_FIELD: &str = "knonos";
@@ -169,6 +179,141 @@ impl IntoResponse for Rejection {
             HeaderValue::from_static(AUTH_SCHEME),
         );
         res
+    }
+}
+
+/// Application state the extractors verify with. Implement it for your
+/// router's state type.
+///
+/// The extractors check the proof only. Site policy stays with the caller:
+/// compare the metadata `origin` with the expected origin (DESIGN.md
+/// section 7), check the `Origin` header against cross-site posts, and
+/// rate-limit registration. Every registration brings a fresh `key_id`, so
+/// per-key replay quotas do not bound it.
+pub trait ProofVerifier: Send + Sync {
+    /// The replay cache the verifier uses.
+    type Cache: ReplayCache;
+
+    /// The verifier for this relying party.
+    fn verifier(&self) -> &Verifier<Self::Cache>;
+
+    /// The stored public key for `key_id`, if an account has it.
+    fn public_key(&self, key_id: KeyId) -> impl Future<Output = Option<PublicKey>> + Send;
+}
+
+impl<T: ProofVerifier> ProofVerifier for Arc<T> {
+    type Cache = T::Cache;
+
+    fn verifier(&self) -> &Verifier<Self::Cache> {
+        (**self).verifier()
+    }
+
+    fn public_key(&self, key_id: KeyId) -> impl Future<Output = Option<PublicKey>> + Send {
+        (**self).public_key(key_id)
+    }
+}
+
+fn freshness(challenge: bool) -> Freshness {
+    if challenge {
+        Freshness::Challenge
+    } else {
+        Freshness::Timestamp
+    }
+}
+
+async fn body_bytes<S: Send + Sync>(req: Request, state: &S) -> Result<Bytes, Rejection> {
+    Bytes::from_request(req, state)
+        .await
+        .map_err(|_| carrier_err("unreadable body"))
+}
+
+/// A verified registration request, from the form field or the header. The
+/// handler stores the account.
+///
+/// With `CHALLENGE = true` the proof must carry a valid server challenge.
+#[derive(Debug, Clone)]
+pub struct Registered<const CHALLENGE: bool = false>(pub Accepted);
+
+impl<S: ProofVerifier, const CHALLENGE: bool> FromRequest<S> for Registered<CHALLENGE> {
+    type Rejection = Rejection;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Rejection> {
+        let headers = req.headers().clone();
+        let body = body_bytes(req, state).await?;
+        let wire = envelope(&headers, &body)?;
+        state
+            .verifier()
+            .register(&wire, knonos_core::now_ms(), freshness(CHALLENGE))
+            .await
+            .map(Self)
+    }
+}
+
+/// A verified authentication proof, from the form field or the header.
+///
+/// With `CHALLENGE = true` the proof must carry a valid server challenge.
+#[derive(Debug, Clone)]
+pub struct Authenticated<const CHALLENGE: bool = false>(pub Accepted);
+
+impl<S: ProofVerifier, const CHALLENGE: bool> FromRequest<S> for Authenticated<CHALLENGE> {
+    type Rejection = Rejection;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Rejection> {
+        let headers = req.headers().clone();
+        let body = body_bytes(req, state).await?;
+        let wire = envelope(&headers, &body)?;
+        state
+            .verifier()
+            .verify(
+                &wire,
+                ProofType::Authenticate,
+                &[],
+                knonos_core::now_ms(),
+                freshness(CHALLENGE),
+                |id| state.public_key(id),
+            )
+            .await
+            .map(Self)
+    }
+}
+
+/// A request authorised by a request proof in the `Authorization` header,
+/// bound to the method, the path and query as the client sent them, and the
+/// body. The body is returned for the handler to parse, now that it is
+/// known to be what the key holder signed.
+#[derive(Debug, Clone)]
+pub struct SignedRequest<const CHALLENGE: bool = false> {
+    /// The verified proof.
+    pub proof: Accepted,
+    /// The request body.
+    pub body: Bytes,
+}
+
+impl<S: ProofVerifier, const CHALLENGE: bool> FromRequest<S> for SignedRequest<CHALLENGE> {
+    type Rejection = Rejection;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Rejection> {
+        let method = req.method().clone();
+        // The URI before any `Router::nest` stripped its prefix.
+        let uri = req
+            .extensions()
+            .get::<OriginalUri>()
+            .map_or_else(|| req.uri().clone(), |o| o.0.clone());
+        let headers = req.headers().clone();
+        let body = body_bytes(req, state).await?;
+        let (wire, ctx) = request_proof(&method, &uri, &headers, &body)?;
+        let proof = state
+            .verifier()
+            .verify(
+                &wire,
+                ProofType::Request,
+                &ctx,
+                knonos_core::now_ms(),
+                freshness(CHALLENGE),
+                |id| state.public_key(id),
+            )
+            .await?;
+        Ok(Self { proof, body })
     }
 }
 

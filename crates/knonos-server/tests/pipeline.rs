@@ -359,3 +359,60 @@ async fn unknown_key_costs_a_verification() {
         knonos_core::Error::InvalidProof
     );
 }
+
+#[tokio::test]
+async fn far_future_timestamps_do_not_pin_cache_entries() {
+    // Challenge mode ignores the timestamp, so a client-chosen timestamp a
+    // year ahead must not keep the replay entry (and the key's quota) alive
+    // past the challenge's expiry.
+    let v = Verifier::new(
+        rp(),
+        MemoryReplayCache::with_limits(100, 2),
+        ChallengeKey::from_bytes([9; 32]),
+    );
+    let key = site_key();
+    let pk = key.public_key().clone();
+    let year = 365 * 24 * 3_600_000;
+    for n in 0..2 {
+        let md = Metadata {
+            challenge: Some(v.issue_challenge(NOW).to_vec()),
+            ..Metadata::default()
+        };
+        let wire = proof(&key, ProofType::Authenticate, NOW + year, n, &md, &[]);
+        assert!(
+            v.verify(
+                &wire,
+                ProofType::Authenticate,
+                &[],
+                NOW,
+                Freshness::Challenge,
+                |_| { found(pk.clone()) }
+            )
+            .await
+            .is_ok()
+        );
+    }
+    // Once the challenges expire, the key's quota is free again.
+    let later = NOW + 61_000;
+    let auth = proof(
+        &key,
+        ProofType::Authenticate,
+        later,
+        9,
+        &Metadata::default(),
+        &[],
+    );
+    assert!(
+        v.verify(
+            &auth,
+            ProofType::Authenticate,
+            &[],
+            later,
+            Freshness::Timestamp,
+            |_| { found(pk.clone()) }
+        )
+        .await
+        .is_ok()
+    );
+    assert_eq!(v.cache().len(), 1);
+}
