@@ -15,10 +15,16 @@
 \usetikzlibrary{arrows.meta,positioning,fit}
 \usepackage[hidelinks]{hyperref}
 \usepackage{xurl}
+\urlstyle{same}
 
 \newcommand{\cat}{\mathbin{\|}}
 \newcommand{\str}[1]{\texttt{"#1"}}
 \newcommand{\knossos}{\textsc{Knossos}}
+\newcommand{\authz}{\texttt{Authorization:\ Knossos}}
+\newcommand{\suite}{\mathit{suite}}
+\newcommand{\type}{\mathit{type}}
+
+\frenchspacing
 
 \title{\knossos: Passwordless Authentication by\\Non-Interactive Proof of Key Possession\\[0.5ex]
 \large A proof of concept for logging in without passwords or identity providers}
@@ -29,26 +35,25 @@
 \maketitle
 
 \begin{abstract}
-Passwords are the weakest part of web security: sites leak their password
-databases, attackers crack the hashes offline and replay the results across
-sites. The two common escapes each add a party to trust. Identity providers
-put one company's signing keys and support systems in the path of every
-login, and password managers concentrate every password in one vault while
-sites still store crackable hashes. \knossos{} is a protocol that removes the
-shared secret instead: the site stores only a public key and checks a
-non-interactive proof of possession of the private key, sent in a single
-HTTP request and bound to the site's origin, the time and signed request
-metadata. A leaked database contains nothing to crack, and no third party
-takes part in a login. In the full design every site key derives from one
-root secret held by a trusted client; the proof of concept described here
-implements the protocol, a server, and a browser client that keeps a
-separate, non-extractable key per site. The proof system is replaceable:
-alongside an Ed25519-compatible Schnorr proof, \knossos{} offers ECDSA over
-P-384 and a hybrid of P-384 with the post-quantum ML-DSA-44, and accounts can
-rotate to it after a cooling-off period. A hybrid login costs 2.6\,kB, about
-4\,ms of proving in desktop browsers and 0.22\,ms of verification on a server
-core. We argue that the client belongs in the web browser itself, as
-WebAuthn's does, and outline what that would take.
+Sites leak their password databases, attackers crack the hashes offline and
+replay the results across sites, and the two common escapes each add a party
+to trust: identity providers put one company's signing keys and support
+systems in the path of every login, and password managers concentrate every
+password in one vault while sites still store crackable hashes. \knossos{}
+removes the shared secret instead. The site stores only a public key; to log
+in, the client sends one HTTP request carrying a proof of possession of the
+private key, which is a signature over a transcript covering the site's name
+and origin, the time and client metadata. A leaked database contains nothing
+to crack, and no third party takes part in a login. In the full design every
+site key derives from one root secret held by a trusted client; the proof of
+concept implements the protocol, a server, and a browser client that keeps a
+separate, non-extractable key per site. The signature scheme is replaceable:
+besides Ed25519, \knossos{} offers ECDSA over P-384 and a hybrid of P-384 with
+the post-quantum ML-DSA-44, and an account can move to the hybrid by a key
+rotation that takes effect after a cooling-off period. A hybrid login costs
+2.6\,kB, about 4\,ms of signing in desktop browsers and 0.22\,ms of
+verification on one laptop core. We argue that the client belongs in the web
+browser, as WebAuthn's does, and discuss what that would take and cost.
 \end{abstract}
 
 \begin{center}
@@ -62,16 +67,15 @@ arguments are informal. Do not use it to protect real accounts.}}
 
 \paragraph{Passwords leak.} A password is a low-entropy secret that the user
 sends to the site at every login and that the site keeps a verifier for.
-Both ends fail in practice~\cite{bonneau}. Sites lose their password
-databases, sometimes as fast unsalted hashes such as LinkedIn's in 2012, and
-an attacker can then guess offline at any speed hardware allows, recovering
-most human-chosen passwords. Because people reuse passwords~\cite{das},
+Sites lose their password databases, sometimes as fast unsalted hashes, as
+LinkedIn did in 2012~\cite{gune}, and an attacker can then guess offline at
+whatever speed hardware allows. Because people reuse passwords~\cite{das},
 every leak feeds credential stuffing against other sites. The password also
 reaches the server in the clear inside TLS, where it can end up in logs, as
 hundreds of millions of Facebook passwords did~\cite{krebsfb}, and a
 convincing look-alike site collects it directly.
 
-\paragraph{Identity providers are another attack vector.} ``Sign in with''
+\paragraph{Identity providers add a party to trust.} ``Sign in with''
 buttons remove the per-site password by delegating login to a third party.
 The relying party then trusts that party's token-signing keys, support staff
 and availability for every login. In 2023 an attacker used a stolen Microsoft
@@ -95,59 +99,71 @@ passwords offline~\cite{lastpass}.
 something the site must check that the user must reveal. \knossos{} replaces
 it with a key pair per site. The site stores only the public key, so a leaked
 database contains nothing to crack and nothing to replay elsewhere. Login is
-a proof of possession of the private key, sent in one request and verified by
-the site itself, so no third party takes part. In the full design every site
-key derives from one root secret, so a password manager's job shrinks to
-keeping that one secret, which is never sent anywhere; that custody problem
-remains, so \knossos{} addresses password managers only in part.
+a signature by the private key, sent in one request and verified by the site
+itself, so no third party takes part. In the full design every site key
+derives from one root secret, so a password manager's job shrinks to keeping
+that one secret, which is never sent anywhere; that custody problem remains,
+so \knossos{} addresses password managers only in part.
 Table~\ref{tab:compare} compares the approaches, including where \knossos{}
 is weaker.
 
-\begin{table}[H]
+\begin{table}[!tb]
 \centering
 \footnotesize
-\begin{tabularx}{\textwidth}{@{}L{2.4cm}YYYL{1.3cm}YY@{}}
+\begin{tabularx}{\textwidth}{@{}L{2.2cm}L{1.5cm}YYL{1.3cm}YY@{}}
 \toprule
  & Site stores & Leaked database gives & Third party & Phish\-able & User presence & New device, recovery \\
 \midrule
-Password & salted hash & offline guessing; reuse elsewhere & none & yes & typing it & reset by e-mail \\
-Password + manager & salted hash & little, if random & vault service & partly & unlocking the vault & the vault \\
+Password & password hash & offline guessing; reuse elsewhere & none & yes & typing it & reset by e-mail \\
+\addlinespace
+Password + manager & password hash & little, if random & vault service & partly & unlocking the vault & the vault \\
+\addlinespace
 Identity provider & account link & little; an IdP breach reaches every site & every login & via the IdP & at the IdP & the IdP's \\
+\addlinespace
 Passkeys & public key & nothing & none, or a sync provider & no & verified by the authenticator & sync provider, or one per device \\
-\knossos{} design & public key & nothing & none in login & no & up to the client & root backup (open) \\
-\knossos{} prototype & public key & nothing & none & no & none & none: keys stay in one browser \\
+\addlinespace
+\knossos{} design & public key & nothing & none in login; a sync provider if the root is synchronised & no & up to the client & restore the root; backup open \\
+\addlinespace
+\knossos{} prototype & public key & nothing & none & no\textsuperscript{a} & none & none: keys stay in one browser \\
 \bottomrule
 \end{tabularx}
+\par\smallskip
+\raggedright\footnotesize\textsuperscript{a}\,While the site's own script is honest.
 \caption{What each approach exposes. The full \knossos{} design needs a
 trusted client to hold the root secret (Section~\ref{sec:modes}); the
 prototype keeps one key per site in the browser instead.}
 \label{tab:compare}
 \end{table}
 
-\paragraph{Goals.} The design also set practical targets: at most one round trip by default and two in an optional challenge
-mode; about 100\,ms end to end, so that cryptography costs single
-milliseconds; proofs and per-user server state of a few kilobytes at most;
-the same Rust code compiled to WebAssembly for browsers and natively
-elsewhere; one identity from which every site key can derive; and proofs
-that carry client metadata, such as origin and device, which cannot be
-altered.
-
-\paragraph{Post-quantum proofs.} On 1 December 2026 the NSA advised an
+\paragraph{Post-quantum signatures.} On 1 December 2026 the NSA advised an
 immediate move to post-quantum cryptography and asked operators to inventory
-elliptic curves other than P-384 and P-521, and EdDSA~\cite{nsa2026}. The US
-government said the recent findings behind it are not an immediate and
-widespread threat~\cite{cisa2026}; the AI companies that reported them said
-the weaknesses lie in the underlying mathematics and do not affect NIST's
-post-quantum standards~\cite{labs2026}. None of them named an algorithm, and
-no attack has been published. \knossos{} therefore treats the proof system as
-replaceable, and the suite its client creates by default does not rest on
-elliptic curves alone.
+uses of EdDSA and of elliptic curves other than P-384 and
+P-521~\cite{nsa2026}. The next day the US government said that recent
+advances in cryptographic capabilities are not an immediate and widespread
+threat~\cite{cisa2026}; we read the two as related, although the statement
+does not mention elliptic curves. Anthropic and OpenAI, which reported the
+findings, said the weaknesses lie in the underlying mathematics, are not an
+immediate threat to the public, do not affect NIST's post-quantum standards,
+and are unrelated to Anthropic's recent papers on lattice
+cryptography~\cite{labs2026}. None of them said which algorithm is weak, and
+no attack has been published. \knossos{} therefore treats the signature
+scheme as replaceable, and the suite its client creates by default does not
+rest on elliptic curves alone.
+
+\paragraph{Goals.} The design set practical targets: one round trip by
+default and two in an optional challenge mode; a login within about 100\,ms
+end to end, which leaves cryptography a few milliseconds; at least 10\,000
+verifications per second per core; proofs and per-account server state of a
+few kilobytes at most; the same Rust code compiled to WebAssembly for
+browsers and natively elsewhere; and signed client metadata, such as origin
+and device, that cannot be altered in transit, although apart from the
+origin the site cannot check it.
 
 \section{Overview}
 
 Two parties take part in every flow: the \emph{client}, which holds the
 user's keys, and the \emph{site} (the relying party), which holds one record
-per account. No one else is involved.
+per account.
 
 \subsection{What the site stores and what the client sends}
 \label{sec:overview-basics}
@@ -157,257 +173,278 @@ three \emph{suites} (Section~\ref{sec:suites}): Ed25519, ECDSA P-384, or the
 post-quantum hybrid of P-384 and ML-DSA-44. The private key $x$ never leaves
 the client. A site is identified by its host name $\mathit{rp}$, for example
 \texttt{example.com}, which the client takes from the address it is actually
-connected to, never from anything the site says.
+connected to, never from the site.
 
 \paragraph{The record.} For each account the site stores the public key $X$,
-its suite, its generation $e$ (0 at registration, one more after each
-rotation), and a \emph{key identifier}
-\[ \mathit{kid} = \mathrm{SHA\text{-}256}(\str{knossos/v1/key-id} \cat X)[0{:}16], \]
-by which it finds the record. Nothing in the record is secret.
+its suite, its \emph{epoch} $e$ (0 at registration, one more after each
+rotation), and a \emph{key identifier} $\mathit{kid}$, the first 16 bytes of
+$\mathrm{SHA\text{-}256}(\str{knossos/v1/key-id} \cat X)$, by which it finds
+the record. None of these values is secret.
 
 \paragraph{Accounts.} A person may hold several accounts at one site, each
 with its own key, chosen by a label such as \texttt{work} that never leaves
 the client. The site cannot tell that two accounts belong to one person. A
 site that allows only one account per person can ask for a \emph{persona
-tag} at registration: a value the client derives for that site alone, the
-same for all of the person's accounts there and unrelated between sites.
+tag} at registration: a value that is the same for all of a person's
+accounts at that site and unrelated between sites.
 
-\paragraph{The proof.} Every flow sends a \emph{proof envelope}: a small
-binary message carrying the suite, the proof's purpose (register,
-authenticate, request or rotate), the key identifier, the client's clock, a
-random nonce, signed metadata (at least the page's origin, such as
-\texttt{https://example.com}), and a signature over all of these plus the
-site's name and the public key. Section~\ref{sec:construction} defines the
-bytes. The site rebuilds everything the signature covers from its own view
-of the request, so a proof made for another site, purpose or request does
-not verify. Each proof is accepted once.
+\paragraph{The proof.} Every flow sends a \emph{proof}: a small binary
+message, the \emph{envelope}, carrying the suite, the proof's type
+(register, authenticate, request or rotate), the key identifier, the
+client's clock, a random nonce, signed metadata (at least the page's origin,
+such as \texttt{https://example.com}), and a signature $\pi$ over a
+transcript $M$ of all of these plus the site's name and the public key. The
+site rebuilds $M$ from its own view of the request, so a proof made for
+another site, type or request does not verify. Each proof is accepted once.
+Section~\ref{sec:construction} defines the bytes.
 
-\paragraph{Pre-checks.} Before checking any signature, the site rejects proofs of a suite
-it does not accept, proofs whose signed origin is not its own, and proofs
-that are not fresh: by default the client's clock must be within 30 seconds
-of the site's. Every rejection gets the same answer, \texttt{401
-invalid\_proof}, so a client cannot learn why, or whether an account exists;
-the one exception is \texttt{401 clock\_skew}, which carries the site's time
-so that a client with a wrong clock can retry once.
-
-\subsection{Flows}
-\label{sec:flows}
-
-\paragraph{Registration} creates an account for a new key (Figure~\ref{fig:login}, top).
-\begin{enumerate}
-  \item The client creates a key pair for the site, or derives it
-  (Section~\ref{sec:modes}).
-  \item It sends a register proof together with the public key $X$, in one
-  form post. Metadata may carry, for example, a display name or an invitation
-  token from the site.
-  \item The site verifies the proof under the $X$ it received, which shows the
-  client holds the matching private key, and checks that $X$ is a valid key.
-  If it allows one account per person, it also requires the persona tag in
-  the proof's metadata and refuses a tag another account already has.
-  \item It creates the record and starts a session.
-\end{enumerate}
-Since every registration brings a new key, the site must rate-limit
-registrations; nothing else bounds them.
-
-\paragraph{Login} proves possession of a registered key, in one round trip
-(Figure~\ref{fig:login}, bottom).
-\begin{enumerate}
-  \item The client sends an authenticate proof; no username or password.
-  \item The site looks up the record by the proof's key identifier and
-  verifies the proof under the stored $X$.
-  \item It records the proof's nonce, so the same proof is never accepted
-  twice, and starts a session.
-\end{enumerate}
-
-\begin{figure}[H]
-\centering
-\begin{tikzpicture}[>=Stealth, every node/.style={font=\small}]
-  \node at (0,0) {\textbf{Client}};
-  \node at (8.4,0) {\textbf{Site}};
-  \draw[gray] (0,-0.3) -- (0,-8.3);
-  \draw[gray] (8.4,-0.3) -- (8.4,-8.3);
-  % Registration.
-  \node[anchor=west, font=\small\bfseries] at (-3.0,-0.6) {Registration};
-  \node[align=right, anchor=east] at (-0.2,-1.3) {create $(x, X)$\\ $\pi \gets \mathrm{Sign}_x(M)$};
-  \draw[->, thick] (0,-2.0) -- node[above]{register proof $\pi$, and $X$} (8.4,-2.0);
-  \node[align=left, anchor=west] at (8.6,-2.5) {1. pre-checks pass\\2. $\pi$ verifies under the\\\phantom{2. }$X$ that came with it\\3. store the record:\\\phantom{3. }$X$, $\mathit{kid}$, $e = 0$};
-  \draw[<-, thick] (0,-3.4) -- node[above]{session} (8.4,-3.4);
-  % Separator.
-  \draw[gray, dashed] (-3.0,-4.3) -- (11.4,-4.3);
-  \node[fill=white, font=\footnotesize, text=gray] at (4.2,-4.3) {later, on any visit};
-  % Login.
-  \node[anchor=west, font=\small\bfseries] at (-3.0,-4.9) {Login};
-  \node[align=right, anchor=east] at (-0.2,-5.6) {$\pi \gets \mathrm{Sign}_x(M)$};
-  \draw[->, thick] (0,-6.2) -- node[above]{authenticate proof $\pi$} (8.4,-6.2);
-  \node[align=left, anchor=west] at (8.6,-6.9) {1. pre-checks pass\\2. look up $X$ by $\mathit{kid}$\\3. $\pi$ verifies under\\\phantom{3. }the stored $X$\\4. nonce not seen before};
-  \draw[<-, thick] (0,-7.9) -- node[above]{session, or \texttt{401 invalid\_proof}} (8.4,-7.9);
-\end{tikzpicture}
-\caption{Registration and login, one round trip each. In both the client
-signs a transcript $M$ that names the site, and the site rebuilds $M$ from its
-own name and its own view of the request. Registration verifies the proof
-under the key that comes with it; login finds the stored key by its
-identifier. \emph{Pre-checks}, made before any signature is verified: the
-suite is one the site accepts, the signed origin is the site's own, and the
-proof is fresh, its timestamp within 30\,s of the site's clock or its
-challenge valid (Section~\ref{sec:overview-basics}).}
-\label{fig:login}
-\end{figure}
-
-\paragraph{Challenge mode} replaces the clock check by a one-time value from
-the site, at the cost of a second round trip. The client first asks for a
-challenge; the site returns a short value that names its expiry and carries
-a MAC under a site key, so the site stores nothing. The client puts the
-challenge in the proof's metadata, and the site checks the MAC and the expiry
-instead of the client's clock. Challenge mode suits clients without a
-reliable clock and sensitive actions such as rotation. Which endpoints
-require it is the site's decision, never the client's.
-
-\paragraph{A signed request} authorises one HTTP request (Figure~\ref{fig:request}), for an API call
-without a session or as a step-up for a sensitive action.
-\begin{enumerate}
-  \item The client hashes the request's method, path with query, and body,
-  and signs a request proof over that digest.
-  \item It sends the proof in an \texttt{Authorization: Knossos} header of
-  that very request.
-  \item The site computes the same digest from the request it received and
-  verifies the proof against it. Any change to the method, path, query or
-  body, and any replay, makes the request fail.
-\end{enumerate}
-
-\begin{figure}[H]
-\centering
-\begin{tikzpicture}[>=Stealth, every node/.style={font=\footnotesize}]
-  \node at (0,0) {\textbf{Client}};
-  \node at (7.4,0) {\textbf{Site}};
-  \draw[gray] (0,-0.3) -- (0,-6.6);
-  \draw[gray] (7.4,-0.3) -- (7.4,-6.6);
-  \node[align=right, anchor=east] at (-0.2,-1.0) {$d \gets \mathrm{H}(\mathit{method}, \mathit{target}, \mathit{body})$\\ $\pi \gets \mathrm{Sign}_x(M)$, $c = d$};
-  \draw[->, thick] (0,-1.9) -- node[above, align=center]{\texttt{POST /pay}, \texttt{\{"amount":10\}},\\\texttt{Authorization: Knossos} $\pi$} (7.4,-1.9);
-  \node[align=left, anchor=west] at (7.6,-2.1) {1. pre-checks pass\\2. $d' \gets$ digest of the\\\phantom{2. }request as it arrived\\3. $\pi$ verifies with $c = d'$\\4. nonce not seen; run it};
-  \draw[<-, thick] (0,-3.0) -- node[above]{\texttt{200}} (7.4,-3.0);
-  \draw[gray, dashed] (-3.6,-3.6) -- (10.8,-3.6);
-  \node[fill=white, font=\footnotesize, text=gray] at (3.7,-3.6) {an attacker who captured the request};
-  \draw[->, thick] (0,-4.4) -- node[above]{same $\pi$, body changed to \texttt{\{"amount":9000\}}} (7.4,-4.4);
-  \node[align=left, anchor=west] at (7.6,-4.4) {digest differs: \texttt{401}};
-  \draw[->, thick] (0,-5.5) -- node[above]{same $\pi$ and body, sent again} (7.4,-5.5);
-  \node[align=left, anchor=west] at (7.6,-5.5) {nonce seen before: \texttt{401}};
-\end{tikzpicture}
-\caption{A signed request. The client signs a transcript whose context $c$
-is the digest $d$ of the request's method, target and body. The site
-computes the digest $d'$ from the request it actually received and verifies
-the proof with that, so a changed request no longer matches the signature,
-and an unchanged copy is a replay. Pre-checks as in Figure~\ref{fig:login}.}
-\label{fig:request}
-\end{figure}
-
-\paragraph{Rotation} moves an account to a new key, possibly of another
-suite, for example from Ed25519 to the post-quantum hybrid (Figure~\ref{fig:rotation}).
-\begin{enumerate}
-  \item The client creates the new key pair $(x', X')$.
-  \item The current key signs a rotate proof naming $X'$, its suite and the
-  next generation $e+1$. The new key signs a second rotate proof naming the
-  current key's identifier and the first proof's nonce, which shows the
-  client holds $x'$ and ties the two proofs together. Both go to the site,
-  with $X'$, in one request.
-  \item The site verifies both proofs, checks that it accepts the new key's
-  suite, and \emph{schedules} the rotation, answering with the new key's
-  identifier and the length of a cooling-off period.
-  \item During the cooling-off period the current key keeps working and the
-  new one does not. The site shows the pending rotation to the user, and the
-  current key can cancel it with a signed request to the site's cancellation
-  endpoint.
-  \item When the period ends the site switches the record to $X'$ and $e+1$;
-  sessions of the old key end. The client switches keys at the same time.
-\end{enumerate}
-The cooling-off period exists because a rotation needs only the current key's
-signature: script injected into the site could otherwise hand the account to
-a key of its own (Section~\ref{sec:security}). If the site's answer is lost,
-the client keeps the new key as pending, since only the site knows whether
-the rotation was scheduled.
-
-\begin{figure}[H]
-\centering
-\begin{tikzpicture}[>=Stealth, every node/.style={font=\small}]
-  \node at (0,0) {\textbf{Client}};
-  \node at (8.4,0) {\textbf{Site}};
-  \draw[gray] (0,-0.3) -- (0,-5.6);
-  \draw[gray] (8.4,-0.3) -- (8.4,-5.6);
-  \draw[->, thick] (0,-0.9) -- node[above]{rotate proofs by $x$ and $x'$, and $X'$} (8.4,-0.9);
-  \node[align=left, anchor=west] at (8.6,-1.2) {pre-checks pass;\\both proofs verify;\\rotation scheduled};
-  \draw[<-, thick] (0,-1.8) -- node[above]{\texttt{Knossos-Key-Id}, cooling-off period} (8.4,-1.8);
-  \fill[gray!15] (0.05,-2.2) rectangle (8.35,-4.3);
-  \node[align=center] at (4.2,-2.8) {cooling-off period: $x$ still signs in, $x'$ does not;\\the site shows the pending rotation};
-  \draw[->, dashed] (0,-3.8) -- node[above]{optional: cancel, signed by $x$} (8.4,-3.8);
-  \node[align=left, anchor=west] at (8.6,-4.8) {switch record\\to $X'$, $e+1$};
-  \node[align=right, anchor=east] at (-0.2,-4.8) {switch to $x'$};
-  \draw[->, thick] (0,-5.3) -- node[above]{login with $x'$} (8.4,-5.3);
-\end{tikzpicture}
-\caption{Rotation with a cooling-off period. Until it ends, the current key
-can cancel the rotation.}
-\label{fig:rotation}
-\end{figure}
+\paragraph{Pre-checks and answers.} Before verifying any signature, the site
+rejects proofs of a suite it does not accept, proofs whose signed origin is
+not its own, and proofs that are not fresh: by default the client's clock
+must be within 30 seconds of the site's. Every failed proof check, whether a
+pre-check, an unknown key or a bad signature, gets the same answer,
+\texttt{401 invalid\_proof}, so a client cannot learn why, or whether an
+account exists. The one exception is \texttt{401 clock\_skew}, which carries
+the site's time so that a client with a wrong clock can retry once. Refusals
+made after a proof verifies, such as a key or persona tag that is already
+registered or a rotation that is already pending, use other answers
+(\texttt{409}), which only the key's holder can provoke.
 
 \subsection{Two ways to hold keys}
 \label{sec:modes}
 
-\paragraph{Root-secret client (the design).} A persona is a 32-byte root
-secret $k$ from a CSPRNG, held by a trusted client: a native application, a
-browser extension, the operating system, or, best, the browser itself
-(Section~\ref{sec:browser}); never a web page. The client
-derives every site key from $k$ (Section~\ref{sec:derive}), computes
-$\mathit{rp}$ itself, and signs only for the origin it is talking to. One
-backed-up secret restores every account on a new device. This client is not
-built: the core library implements and tests the derivation, but no client
-holds a root.
+\paragraph{Root-secret client (the design).} The client holds a 32-byte root
+secret $k$ from a CSPRNG and derives every site key from it
+(Section~\ref{sec:derive}). It must be trusted software outside the page: a
+native application, a browser extension, the operating system, or the
+browser itself (Section~\ref{sec:browser}). One backed-up secret restores
+every account on a new device. This client is not built: the core library
+implements and tests the derivation, but no client holds a root.
 
 \paragraph{Site-scoped browser keys (the prototype).} The browser SDK
-generates a random key per site inside WebCrypto, non-extractable, stored in
-the site's IndexedDB. The browser's origin isolation keeps each site's key
-away from every other site, so no root secret is needed, but keys cannot move
-to another device, and the site-delivered JavaScript is the trusted client.
-Table~\ref{tab:modes} sets out where the two differ.
+generates a random key per site with WebCrypto, non-extractable, and stores
+it in the site's IndexedDB. The browser's origin isolation keeps each site's
+key from every other site, so no root secret is needed; but keys cannot move
+to another device, and the JavaScript the site delivers is the trusted
+client. Table~\ref{tab:modes} sets out where the two differ; the site's side
+is the same for both.
 
-\begin{table}[H]
+\begin{table}[!tb]
 \centering
 \small
 \begin{tabularx}{\textwidth}{@{}lYY@{}}
 \toprule
 Property & Root-secret client & Site-scoped browser keys \\
 \midrule
-Phishing resistance from & $\mathit{rp}$ in derivation and $M$, computed by the client & browser origin isolation of the key, and the server's origin check \\
+Phishing resistance from & $\mathit{rp}$ computed by the client, in derivation and $M$; the site's origin check & origin isolation of the key; the site's origin check \\
 Unlinkability across sites from & HKDF under $k$ & independent random keys \\
-Script injected into the site & no access to $k$ & can sign while it runs; see Section~\ref{sec:security} \\
+Script injected into the site & no access to $k$ & can use the keys while it runs (Section~\ref{sec:security}) \\
 New device, recovery & restore $k$ & none \\
 \bottomrule
 \end{tabularx}
-\caption{Where the two ways of holding keys differ. The site's side is the same for both.}
+\caption{Where the two ways of holding keys differ.}
 \label{tab:modes}
 \end{table}
+
+\subsection{Flows}
+\label{sec:flows}
+
+\paragraph{Registration} creates an account for a new key (Figure~\ref{fig:login}, top).
+\begin{enumerate}
+  \item The client creates or derives a key pair for the site.
+  \item It sends a register proof together with the public key $X$, in one
+  form post. Metadata may carry, for example, a display name or an invitation
+  token from the site.
+  \item The site verifies the proof under the $X$ it received, which shows the
+  client holds the matching private key, and checks that $X$ is well-formed
+  and, for Ed25519, in the prime-order subgroup. If it allows one account per
+  person, it also requires the persona tag in the proof's metadata and
+  refuses a tag another account already has.
+  \item It records the nonce, creates the record and starts a session.
+\end{enumerate}
+Every registration brings a new key, so nothing but a rate limit bounds them.
+
+\paragraph{Login} proves possession of a registered key (Figure~\ref{fig:login}, bottom).
+\begin{enumerate}
+  \item The client sends an authenticate proof; it carries no username or
+  password.
+  \item The site looks up the record by the proof's key identifier and
+  verifies the proof under the stored $X$.
+  \item It records the nonce, so the same proof is never accepted twice, and
+  starts a session.
+\end{enumerate}
+
+\begin{figure}[!tb]
+\centering
+\begin{tikzpicture}[>=Stealth, every node/.style={font=\small}]
+  \node at (0,0) {\textbf{Client}};
+  \node at (8.4,0) {\textbf{Site}};
+  \draw[gray] (0,-0.3) -- (0,-8.5);
+  \draw[gray] (8.4,-0.3) -- (8.4,-8.5);
+  % Registration.
+  \node[anchor=west, font=\small\bfseries] at (-3.0,-0.6) {Registration};
+  \node[align=right, anchor=east] at (-0.2,-1.3) {create $(x, X)$\\ $\pi \gets \mathrm{Sign}_x(M)$};
+  \draw[->, thick] (0,-2.0) -- node[above]{register proof, and $X$} (8.4,-2.0);
+  \node[align=left, anchor=west] at (8.6,-2.6) {1. pre-checks pass\\2. $\pi$ verifies under the\\\phantom{2. }$X$ that came with it\\3. $X$ well-formed;\\\phantom{3. }nonce not seen before\\4. store $X$, suite,\\\phantom{4. }$\mathit{kid}$, $e = 0$};
+  \draw[<-, thick] (0,-3.5) -- node[above]{session, or \texttt{401 invalid\_proof}} (8.4,-3.5);
+  % Separator.
+  \draw[gray, dashed] (-3.0,-4.5) -- (11.4,-4.5);
+  \node[fill=white, font=\footnotesize] at (4.2,-4.5) {later, on any visit};
+  % Login.
+  \node[anchor=west, font=\small\bfseries] at (-3.0,-5.1) {Login};
+  \node[align=right, anchor=east] at (-0.2,-5.8) {$\pi \gets \mathrm{Sign}_x(M)$};
+  \draw[->, thick] (0,-6.4) -- node[above]{authenticate proof} (8.4,-6.4);
+  \node[align=left, anchor=west] at (8.6,-7.1) {1. pre-checks pass\\2. look up $X$ by $\mathit{kid}$\\3. $\pi$ verifies under\\\phantom{3. }the stored $X$\\4. nonce not seen before};
+  \draw[<-, thick] (0,-8.1) -- node[above]{session, or \texttt{401 invalid\_proof}} (8.4,-8.1);
+\end{tikzpicture}
+\caption{Registration and login, one round trip each. The client signs a
+transcript $M$ that names the site, and the site rebuilds $M$ from its own
+name and its own view of the request. Registration verifies the signature
+under the key that comes with it; login finds the stored key by its
+identifier. Pre-checks are defined in Section~\ref{sec:overview-basics}.}
+\label{fig:login}
+\end{figure}
+
+\paragraph{Challenge mode} replaces the clock check by a short-lived value
+issued by the site (60\,s by default), at the cost of a second round trip.
+It suits clients without a reliable clock and sensitive actions such as
+rotation; the site decides which endpoints require it
+(Section~\ref{sec:fresh}).
+
+\paragraph{A signed request} authorises one HTTP request
+(Figure~\ref{fig:request}), for an API call without a session, or to bind a
+sensitive action to its exact content.
+\begin{enumerate}
+  \item The client hashes the request's method, path with query, and body,
+  and signs a request proof over that digest.
+  \item It sends the proof in an \authz{} header of the same request.
+  \item The site computes the same digest from the request it received and
+  verifies the proof against it. Any change to the method, path, query or
+  body, and any replay, makes the request fail.
+\end{enumerate}
+A signed request protects against a stolen session cookie and against a
+modified or replayed request. Without a user-presence check it adds nothing
+against injected script, which can sign requests as well
+(Section~\ref{sec:security}).
+
+\begin{figure}[!tb]
+\centering
+\begin{tikzpicture}[>=Stealth, every node/.style={font=\small}]
+  \node at (0,0) {\textbf{Client}};
+  \node at (8.0,0) {\textbf{Site}};
+  \draw[gray] (0,-0.3) -- (0,-3.6);
+  \draw[gray] (8.0,-0.3) -- (8.0,-6.3);
+  \node[align=right, anchor=east] at (-0.2,-1.1) {$\delta \gets$ digest of\\method, target, body\\$\pi \gets \mathrm{Sign}_x(M)$,\\with $c = \delta$};
+  \draw[->, thick] (0,-2.0) -- node[above, align=center]{\texttt{POST /pay}, \texttt{\{"amount":10\}},\\\authz{} proof} (8.0,-2.0);
+  \node[align=left, anchor=west] at (8.2,-2.3) {1. pre-checks pass\\2. $\delta' \gets$ digest of the\\\phantom{2. }request as it arrived\\3. $\pi$ verifies with $c = \delta'$\\4. nonce not seen; run it};
+  \draw[<-, thick] (0,-3.2) -- node[above]{\texttt{200}} (8.0,-3.2);
+  \draw[gray, dashed] (-2.4,-3.9) -- (10.4,-3.9);
+  \node[fill=white, font=\footnotesize] at (4.0,-3.9) {later};
+  \node at (0,-4.3) {\textbf{Attacker}};
+  \draw[gray] (0,-4.6) -- (0,-6.3);
+  \node[align=right, anchor=east] at (-0.2,-4.9) {captured the\\request above};
+  \draw[->, thick] (0,-5.2) -- node[above]{same proof, body \texttt{\{"amount":9000\}}} (8.0,-5.2);
+  \node[align=left, anchor=west] at (8.2,-5.2) {digest differs: \texttt{401}};
+  \draw[->, thick] (0,-6.0) -- node[above]{same proof and body, sent again} (8.0,-6.0);
+  \node[align=left, anchor=west] at (8.2,-6.0) {nonce seen: \texttt{401}};
+\end{tikzpicture}
+\caption{A signed request. The client signs a transcript whose context $c$
+is the digest $\delta$ of the request's method, target and body. The site
+computes the digest $\delta'$ of the request it actually received and
+verifies the signature with that, so a changed request no longer matches,
+and an unchanged copy is a replay.}
+\label{fig:request}
+\end{figure}
+
+\paragraph{Rotation} moves an account to a \emph{next key}, possibly of
+another suite, for example from Ed25519 to the post-quantum hybrid
+(Figure~\ref{fig:rotation}).
+\begin{enumerate}
+  \item The client creates or derives the next key pair $(x', X')$.
+  \item The current key signs a rotate proof naming $X'$, its suite and the
+  next epoch $e+1$; the next key signs a rotate proof naming the current
+  key's proof, which shows the client holds $x'$ and ties the two together
+  (Section~\ref{sec:rotation}). Both go to the site, with $X'$, in one
+  request.
+  \item The site verifies both, checks that it accepts the next key's suite,
+  and \emph{schedules} the rotation, answering with the next key's
+  identifier and the length of a cooling-off period.
+  \item During the period the current key keeps working and the next one
+  does not. The site shows the pending rotation to the user, and the current
+  key can cancel it with a signed request to the site's cancellation
+  endpoint.
+  \item When the period ends the site switches the record to $X'$ and $e+1$,
+  and the old key's sessions end. The client switches once the announced
+  period has passed.
+\end{enumerate}
+The cooling-off period exists because a rotation needs only the current key's
+signature, so script injected into the site could otherwise hand the account
+to a key of its own. If the site's answer is lost, the client keeps the next
+key as pending, since only the site knows whether the rotation was
+scheduled.
+
+\begin{figure}[!tb]
+\centering
+\begin{tikzpicture}[>=Stealth, every node/.style={font=\small}]
+  \node at (0,0) {\textbf{Client}};
+  \node at (8.4,0) {\textbf{Site}};
+  \draw[gray] (0,-0.3) -- (0,-6.3);
+  \draw[gray] (8.4,-0.3) -- (8.4,-6.3);
+  \draw[->, thick] (0,-0.9) -- node[above]{rotate proofs by $x$ and $x'$, and $X'$} (8.4,-0.9);
+  \node[align=left, anchor=west] at (8.6,-1.2) {1. pre-checks pass\\2. both proofs verify\\3. schedule the rotation};
+  \draw[<-, thick] (0,-1.9) -- node[above]{scheduled: next key's identifier, delay} (8.4,-1.9);
+  \fill[gray!15] (0.05,-2.3) rectangle (8.35,-4.7);
+  \node[align=center] at (4.2,-2.85) {cooling-off period: $x$ still logs in, $x'$ does not;\\the site shows the pending rotation};
+  \draw[->, dashed] (0,-4.2) -- node[above]{optional: cancel, signed by $x$} (8.4,-4.2);
+  \draw[gray, dashed] (-1.6,-4.7) -- (10.4,-4.7);
+  \node[anchor=east, font=\footnotesize] at (-1.6,-4.7) {period ends};
+  \node[align=left, anchor=west] at (8.6,-5.2) {4. switch the record\\\phantom{4. }to $X'$, $e+1$};
+  \node[align=right, anchor=east] at (-0.2,-5.2) {switch to $x'$};
+  \draw[->, thick] (0,-6.0) -- node[above]{login with $x'$} (8.4,-6.0);
+\end{tikzpicture}
+\caption{Rotation with a cooling-off period. Until it ends, the current key
+can cancel the rotation.}
+\label{fig:rotation}
+\end{figure}
 
 \section{Construction}
 \label{sec:construction}
 
+\paragraph{Notation.} $\cat$ is concatenation; $\mathrm{u8}$, $\mathrm{u16}$,
+$\mathrm{u32}$ and $\mathrm{u64}$ encode an unsigned integer in 1, 2, 4 or 8
+bytes, big-endian; $\mathtt{0x00}$ is a zero byte; quoted strings are ASCII
+without a terminator; $a[0{:}j]$ is the first $j$ bytes of $a$. $\suite$ is
+the suite byte (Table~\ref{tab:suites}), $\type$ the proof type,
+$\mathit{rp}$ the site's host name, $e$ the epoch, $a$ an account label, $t$
+the client's time in milliseconds, $\nu$ a 16-byte nonce, $\mathit{md}$ the
+encoded metadata and $c$ a type-specific context. A key pair is $(x, X)$,
+where the suite fixes the encoding of $X$; $\pi$ is a signature. P-384 has
+group order $n$ and field prime $p$; Ed25519 has base point $B$ and group
+order $\ell$.
+
 \subsection{Key derivation}
 \label{sec:derive}
-A root-secret client derives a site seed and from it the suite's key pair:
+A root-secret client derives a site seed with HKDF~\cite{rfc5869,krawczyk}
+and from it the suite's key pair:
 \begin{align*}
-\mathit{info} &= \mathrm{u16}(|\mathit{rp}|) \cat \mathit{rp} \cat \mathrm{u32}(e) \;[\,\cat\, s \text{ for } s \neq \mathtt{0x01}\,]\\
-\mathit{info}_a &= \mathrm{u16}(|\mathit{rp}|) \cat \mathit{rp} \cat \mathrm{u32}(e) \cat s \cat \mathrm{u8}(|a|) \cat a \quad \text{(account labelled } a\text{)}\\
+\mathit{info} &= \mathrm{u16}(|\mathit{rp}|) \cat \mathit{rp} \cat \mathrm{u32}(e) \;[\,\cat\, \suite \text{ if } \suite \neq \mathtt{0x01}\,]\\
+\mathit{info}_a &= \mathrm{u16}(|\mathit{rp}|) \cat \mathit{rp} \cat \mathrm{u32}(e) \cat \suite \cat \mathrm{u8}(|a|) \cat a \quad \text{(account labelled } a\text{)}\\
 \mathit{seed} &= \mathrm{HKDF\text{-}SHA\text{-}512}(\mathit{ikm}=k,\ \mathit{salt}=\str{knossos/v1/site-seed},\ \mathit{info},\ 32)
 \end{align*}
 For Ed25519 the seed is the RFC~8032 secret key~\cite{rfc8032}. For P-384 and
 ML-DSA-44,
 \begin{align*}
-d &= \text{first } c_i = \mathrm{HMAC\text{-}SHA\text{-}512}(\mathit{seed},\ \str{knossos/v1/p384-key} \cat 0 \cat i)[0{:}48] \text{ with } 1 \le c_i < n,\\
-\xi &= \mathrm{HMAC\text{-}SHA\text{-}512}(\mathit{seed},\ \str{knossos/v1/ml-dsa-44-key} \cat 0)[0{:}32],
+d_i &= \mathrm{HMAC\text{-}SHA\text{-}512}(\mathit{seed},\ \str{knossos/v1/p384-key} \cat \mathtt{0x00} \cat \mathrm{u8}(i))[0{:}48],\\
+d &= \text{the first } d_i \text{ with } 1 \le d_i < n,\\
+\xi &= \mathrm{HMAC\text{-}SHA\text{-}512}(\mathit{seed},\ \str{knossos/v1/ml-dsa-44-key} \cat \mathtt{0x00})[0{:}32],
 \end{align*}
-where $d$ is the P-384 secret scalar and the ML-DSA-44 key comes from
-$\mathrm{KeyGen\_internal}(\xi)$~\cite{fips204}. The suite byte in
-$\mathit{info}$ gives each suite an independent key; Ed25519 omits it, so keys
-derived before suites existed are unchanged. A labelled account uses
-$\mathit{info}_a$, with a label of 1 to 64 bytes; the three forms differ in
-length after the fixed fields, so they never collide, and the default
-account's key is unaffected by labels. The persona tag is
+for $i = 0, 1, \ldots$ read as big-endian integers, where $d$ is the P-384 secret scalar and the
+ML-DSA-44 key comes from $\mathrm{KeyGen\_internal}(\xi)$~\cite{fips204}. The
+suite byte in $\mathit{info}$ gives each suite an independent key; Ed25519
+omits it, so keys derived before suites existed are unchanged. A labelled
+account uses $\mathit{info}_a$, with a label of 1 to 64 bytes; the three
+forms differ in length after the fixed fields, so they never collide, and the
+default account's key is unaffected by labels. The persona tag is
 \[ \mathit{persona} = \mathrm{HKDF\text{-}SHA\text{-}512}(\mathit{ikm}=k,\
 \mathit{salt}=\str{knossos/v1/site-persona},\ \mathrm{u16}(|\mathit{rp}|) \cat
 \mathit{rp},\ 16), \]
@@ -415,54 +452,62 @@ sent in metadata only when the site asks. The prototype's browser keys
 are generated, not derived, and its persona tag is a random value kept per
 site. Figure~\ref{fig:derive} shows the tree.
 
-\begin{figure}[H]
+\begin{figure}[!tb]
 \centering
 \begin{tikzpicture}[>=Stealth, every node/.style={font=\small},
   box/.style={draw, rounded corners=2pt, align=center, inner sep=4pt},
-  lbl/.style={font=\footnotesize, text=gray, align=center}]
+  lbl/.style={font=\footnotesize, text=black!75, align=center}]
   \node[box, fill=gray!15] (k) at (0,0) {root secret $k$\\32 bytes, never sent};
-  \node[box] (s1) at (-5.2,-2.4) {seed\\\texttt{bank.com}, $e=0$, \texttt{0x03}};
-  \node[box] (s2) at (0,-2.4) {seed\\\texttt{mail.com}, $e=0$, \texttt{0x01}};
-  \node[box] (s3) at (5.2,-2.4) {seed\\\texttt{bank.com}, \texttt{work}, $e=0$};
+  \node[lbl, anchor=west] at (1.85,0) {HKDF-SHA-512 over\\$(\mathit{rp}, e, \suite\,[, a])$};
+  \node[box] (s1) at (-5.2,-2.2) {seed\\\texttt{bank.com}, $e=0$, \texttt{0x03}};
+  \node[box] (s2) at (0,-2.2) {seed\\\texttt{mail.com}, $e=0$, \texttt{0x01}};
+  \node[box] (s3) at (5.2,-2.2) {seed\\\texttt{bank.com}, $e=0$, \texttt{0x03},\\account \texttt{work}};
   \foreach \t in {s1,s2,s3} \draw[->] (k) -- (\t);
-  \node[lbl, fill=white, inner sep=2pt] at (0,-1.25) {HKDF-SHA-512 with $\mathit{info} = (\mathit{rp}, a, e, s)$};
-  \node[box] (p) at (-6.6,-4.8) {P-384 key\\$d$, $X_{\mathrm{ec}}$};
-  \node[box] (q) at (-3.8,-4.8) {ML-DSA-44 key\\from $\xi$};
+  \node[box] (p) at (-6.6,-4.4) {P-384 half\\scalar $d$};
+  \node[box] (q) at (-3.8,-4.4) {ML-DSA-44 half\\from $\xi$};
   \draw[->] (s1) -- node[lbl, left]{HMAC} (p);
   \draw[->] (s1) -- node[lbl, right]{HMAC} (q);
-  \node[box] (e) at (0,-4.8) {Ed25519 key\\seed $=$ secret key};
+  \node[box] (e) at (0,-4.4) {Ed25519 key\\seed $=$ secret key};
   \draw[->] (s2) -- (e);
-  \node[lbl] at (5.2,-4.2) {a second account at the same site;\\unlinkable to the first};
-  \node[lbl] at (-5.2,-5.9) {site stores $X = X_{\mathrm{ec}} \cat X_{\mathrm{pq}}$};
-  \node[lbl] at (0,-5.9) {site stores $X$};
+  \node[box] (h) at (5.2,-4.4) {hybrid key,\\derived as on the left};
+  \draw[->] (s3) -- (h);
+  \node[lbl] at (-5.2,-5.5) {the site stores both public halves as $X$};
+  \node[lbl] at (0,-5.5) {the site stores $X$};
+  \node[lbl] at (5.2,-5.5) {a second account at \texttt{bank.com},\\unlinkable to the first};
 \end{tikzpicture}
 \caption{Key derivation in the root-secret client. Every site, account,
-generation and suite gets an independent seed, so the public keys sites store
+epoch and suite gets an independent seed, so the public keys sites store
 cannot be linked to each other or to $k$; the hybrid suite derives its two
-halves under separate labels. A rotation's next key is the seed with $e+1$.}
+halves under separate labels. A rotation's next key is derived from the seed
+with $e+1$.}
 \label{fig:derive}
 \end{figure}
 
 \subsection{Transcript and envelope}
-Every proof is a signature over the transcript
+\label{sec:transcript}
+Every signature covers the transcript
 \begin{align*}
-M = {}& \str{knossos/v1/proof} \cat 0 \cat s \cat \mathrm{type} \cat \mathrm{u16}(|\mathit{rp}|) \cat \mathit{rp} \cat X \\
- & \cat \mathrm{u64}(t) \cat n \cat \mathrm{u16}(|\mathit{md}|) \cat \mathit{md} \cat \mathrm{u16}(|c|) \cat c,
+M = {}& \str{knossos/v1/proof} \cat \mathtt{0x00} \cat \suite \cat \type \cat \mathrm{u16}(|\mathit{rp}|) \cat \mathit{rp} \cat X \\
+ & \cat \mathrm{u64}(t) \cat \nu \cat \mathrm{u16}(|\mathit{md}|) \cat \mathit{md} \cat \mathrm{u16}(|c|) \cat c,
 \end{align*}
-where $t$ is the client's clock in milliseconds, $n$ a fresh 16-byte nonce,
-$\mathit{md}$ deterministic CBOR metadata (origin, platform, device, client
-version, challenge, site token, and application pairs; at most 1\,kB, with
-one valid encoding), and $c$ a type-specific context the verifier computes
-itself: empty for registration and login; for a request proof
-$\mathrm{SHA\text{-}256}(\str{knossos/v1/request} \cat 0 \cat \mathrm{u32}(|\mathit{method}|)
-\cat \mathit{method} \cat \mathrm{u32}(|\mathit{target}|) \cat \mathit{target} \cat
-\mathrm{SHA\text{-}256}(\mathit{body}))$. Every variable field is
-length-prefixed and $|X|$ is fixed by $s$, so distinct inputs never collide.
-The envelope sends $s$, the type, $\mathit{kid}$, $t$, $n$, $\mathit{md}$ and
-the proof, as base64url in a form field or an \texttt{Authorization:
-Knossos} header.
+where $\mathit{md}$ is deterministic CBOR~\cite{rfc8949} with one valid
+encoding and at most 1\,kB, holding the origin, platform, device identifier,
+client version, challenge, channel binding, site token, persona tag and
+application pairs, each optional except the origin. The context $c$ is one
+the site computes itself: empty for registration and login, and for a
+request proof
+\begin{align*}
+c = \mathrm{SHA\text{-}256}\bigl(&\str{knossos/v1/request} \cat \mathtt{0x00}
+\cat \mathrm{u32}(|\mathit{method}|) \cat \mathit{method}\\
+&\cat \mathrm{u32}(|\mathit{target}|) \cat \mathit{target} \cat
+\mathrm{SHA\text{-}256}(\mathit{body})\bigr).
+\end{align*}
+Every variable field is length-prefixed and $|X|$ is fixed by $\suite$, so
+the encoding is injective. The envelope carries $\suite$, $\type$,
+$\mathit{kid}$, $t$, $\nu$, $\mathit{md}$ and $\pi$, sent as base64url in a
+form field or in an \authz{} header, which request proofs must use.
 
-$\mathit{rp}$ binds only the host. The verifier therefore also requires the
+$\mathit{rp}$ binds only the host. The site therefore also requires the
 signed origin in $\mathit{md}$ to be one it serves (scheme, host and port, as
 a browser serialises an origin), so a proof made for \texttt{http://} or for
 another port of the same host is refused.
@@ -471,88 +516,99 @@ another port of the same host is refused.
 \subsection{Suites}
 \label{sec:suites}
 
-Table~\ref{tab:suites} lists the three suites and their sizes.
+Each suite fixes the encodings of keys and signatures and the rules for
+verifying them (Table~\ref{tab:suites}). The client creates the hybrid by
+default, and each site chooses which suites it accepts. Dropping a suite
+stops its records from authenticating, so records must move to a kept suite
+while the old one is still trusted.
 
-\begin{table}[H]
+\begin{table}[!tb]
 \centering
 \begin{tabular}{@{}llrrl@{}}
 \toprule
-Byte & Suite & $|X|$ & $|\pi|$ & Proof \\
+Byte & Suite & $|X|$ & $|\pi|$ & Signature \\
 \midrule
-\texttt{0x01} & \texttt{ed25519} & 32 & 64 & Ed25519 $R \cat s$, strict verification \\
+\texttt{0x01} & \texttt{ed25519} & 32 & 64 & Ed25519 $R \cat S$, strict verification \\
 \texttt{0x02} & \texttt{p384} & 49 & 96 & ECDSA P-384/SHA-384, $r \cat s$, $s \le n/2$ \\
 \texttt{0x03} & \texttt{p384-mldsa44} & 1361 & 2516 & ECDSA P-384 $\cat$ ML-DSA-44, both verify \\
 \bottomrule
 \end{tabular}
-\caption{Proof suites. The client creates suite \texttt{0x03} by default;
-each site chooses which suites it accepts.}
+\caption{Suites, with public-key and signature sizes in bytes.}
 \label{tab:suites}
 \end{table}
 
-\paragraph{Ed25519.} An Ed25519 signature is a Schnorr signature: the
-Fiat--Shamir transform~\cite{schnorr,fiatshamir} of a proof of knowledge of
-$x = \log_B X$, with $M$ bound into the challenge
-$h = \mathrm{SHA\text{-}512}(R \cat X \cat M)$. Using the exact encoding lets
-audited libraries and platform keystores produce it. Verification is
-strict~\cite{taming}: canonical $s < \ell$, canonical encodings of $R$ and $X$,
-neither of small order, the cofactorless equation, and a prime-order check on
-$X$ at registration.
+\paragraph{Ed25519.} An Ed25519 signature~\cite{rfc8032} is a Schnorr
+signature~\cite{schnorr}: the Fiat--Shamir transform~\cite{fiatshamir} of a
+proof of knowledge of the discrete logarithm of $X$ to base $B$, with $M$
+bound into the challenge $h = \mathrm{SHA\text{-}512}(R \cat X \cat M)$. Using
+the standard encoding lets audited libraries and platform keystores produce
+it. Verification is strict~\cite{taming}: canonical $S < \ell$, canonical
+encodings of $R$ and $X$, neither of small order, the cofactorless equation,
+and a prime-order check on $X$ at registration.
 
-\paragraph{ECDSA P-384.} The interim choice of the advisory, held as a
-non-extractable key by every major browser's WebCrypto. A signature is
-$r \cat s$ over SHA-384 of $M$~\cite{fips1865}; since $(r, s)$ and $(r, n-s)$
-both verify, only $s \le n/2$ is accepted, and keys are accepted only in
-compressed form with $x < p$, so each key has one encoding.
+\paragraph{ECDSA P-384.} A curve the advisory does not ask operators to
+inventory, and one that every major browser's WebCrypto can hold as a
+non-extractable key. A signature is $r \cat s$ over SHA-384 of
+$M$~\cite{fips1865}; since $(r, s)$ and $(r, n-s)$ both verify, only
+$s \le n/2$ is accepted, and keys are accepted only in compressed SEC~1
+form~\cite{sec1} with an $x$-coordinate below $p$, so each key has one
+encoding.
 
 \paragraph{Hybrid P-384 + ML-DSA-44.} The public key is the concatenation of a
-P-384 key and an ML-DSA-44 key~\cite{fips204}, and the proof the concatenation
-of an ECDSA signature and an ML-DSA-44 signature over the same $M$ with an
-empty context string. The verifier checks both. ML-DSA is itself a
-Fiat--Shamir signature, over module lattices with aborts~\cite{lyubashevsky},
-so the shape of the protocol is unchanged. ML-DSA-44 targets NIST category~2,
-below P-384's classical strength; ML-DSA-65 would match it at about 900 more
-bytes per proof.
+P-384 key and an ML-DSA-44 key~\cite{fips204}, and the signature the
+concatenation of an ECDSA signature and an ML-DSA-44 signature over the same
+$M$ with an empty context string; the site checks both. ML-DSA, standardised
+from CRYSTALS-Dilithium~\cite{dilithium}, is a Fiat--Shamir-with-aborts
+signature over module lattices~\cite{lyubashevsky}; like the others it signs
+$M$ as it is. ML-DSA-44 targets NIST category~2, below P-384's classical
+strength; ML-DSA-65 would match it at about 900 more bytes per signature.
 
 \subsection{Freshness and replay}
-In the default \emph{timestamp mode} the verifier accepts
+\label{sec:fresh}
+In the default \emph{timestamp mode} the site accepts
 $|t - \mathit{now}| \le 30$\,s and otherwise answers \texttt{clock\_skew} with
 its own time, which the client uses for one bounded retry. In \emph{challenge
-mode} the server first issues a stateless challenge
-$\mathrm{u64}(\mathit{exp}) \cat \mathrm{HMAC\text{-}SHA\text{-}256}(K,
-\str{knossos/v1/challenge} \cat 0 \cat \mathrm{u16}(|\mathit{rp}|) \cat
-\mathit{rp} \cat \mathrm{u64}(\mathit{exp}))[0{:}16]$, which the client places in
-$\mathit{md}$; this needs no client clock and closes the pre-computation
-window of timestamp mode. Which mode an endpoint uses is server policy.
+mode} the site first issues a stateless challenge
+\begin{align*}
+\mathit{ch} = \mathrm{u64}(\mathit{exp}) \cat \mathrm{HMAC\text{-}SHA\text{-}256}\bigl(K,\ &\str{knossos/v1/challenge} \cat \mathtt{0x00}\\
+&\cat \mathrm{u16}(|\mathit{rp}|) \cat \mathit{rp} \cat \mathrm{u64}(\mathit{exp})\bigr)[0{:}16],
+\end{align*}
+where $K$ is a MAC key only the site knows and $\mathit{exp}$ the expiry,
+60\,s after issue by default. The client places $\mathit{ch}$ in
+$\mathit{md}$, and the site checks the MAC and the expiry instead of the
+client's clock. A challenge is not bound to a client, and any number of
+proofs may carry it until it expires; challenge mode removes the need for a
+client clock and limits pre-computation to a challenge's lifetime, while
+single use still rests on the nonce.
 
-After verification the server inserts $(\mathit{kid}, n)$ into a replay
+After verification the site inserts $(\mathit{kid}, \nu)$ into a replay
 cache, atomically, and rejects a duplicate. An entry lives until the
 challenge's expiry, or until $t + 30$\,s, and never longer because of a
 client-chosen timestamp; an entry already expired at the latest time the
 cache has seen counts as present, so a server clock stepping back cannot
 reopen a proof. Each key may hold a bounded number of live entries, so one
-key cannot fill the cache. The freshness check precedes the record lookup,
-and an unknown $\mathit{kid}$ costs a dummy verification against a fixed key
-of the same suite.
+key cannot fill the cache. The pre-checks precede the record lookup, and an
+unknown $\mathit{kid}$ costs a dummy verification against a fixed key of the
+same suite.
 
 \subsection{Rotation}
-A rotation request is $\mathrm{env}_{\mathrm{cur}} \cat \mathrm{env}_{\mathrm{next}} \cat X'$.
-The current key signs, with type rotate, the context
-$\str{knossos/v1/rotate} \cat 0 \cat s' \cat X' \cat \mathrm{u32}(e+1)$; the
-next key signs $\str{knossos/v1/rotate} \cat 1 \cat \mathit{kid} \cat n$,
-binding the current key's identifier and nonce, so a captured next-key proof
-cannot be attached to another account's rotation. The verifier computes
-$e+1$ from its record, applies its suite and origin policy to both keys, and
-inserts both nonces into the replay cache.
+\label{sec:rotation}
+A rotation request is $\mathrm{env}_{\mathrm{cur}} \cat \mathrm{env}_{\mathrm{next}} \cat X'$,
+two envelopes of type rotate. The current key signs the context
+\[ c_{\mathrm{cur}} = \str{knossos/v1/rotate} \cat \mathtt{0x00} \cat \suite' \cat X' \cat \mathrm{u32}(e+1), \]
+and the next key signs
+\[ c_{\mathrm{next}} = \str{knossos/v1/rotate} \cat \mathtt{0x01} \cat \mathit{kid} \cat \nu, \]
+where $\mathit{kid}$ and $\nu$ are those of $\mathrm{env}_{\mathrm{cur}}$, so a
+captured next-key proof cannot be attached to another account's rotation.
+The site computes $e+1$ from its record, applies its suite and origin policy
+to both envelopes, and inserts both nonces into the replay cache.
 
-A verified rotation is applied after the cooling-off period of
-Section~\ref{sec:flows} (10\,s in the demonstration, far longer in practice).
+The site applies a verified rotation after the cooling-off period, which
+should last hours to days (10\,s in the demonstration), and confirms it with
+the headers \texttt{Knossos-Key-Id} and \texttt{Knossos-Rotation-Delay-Ms}.
 Cancellation must be a request proof by the current key bound to the
 cancellation endpoint, so neither a login proof nor the next key can cancel,
-and a record with a pending rotation accepts no other. The site confirms a
-scheduled rotation with the headers \texttt{Knossos-Key-Id} and
-\texttt{Knossos-Rotation-Delay-Ms}. Dropping a suite stops its records from
-authenticating, so records must move to a kept suite while the old one is
-still trusted. An Ed25519 to hybrid rotation is 4.2\,kB.
+and a record with a pending rotation accepts no other.
 
 \section{Security}
 \label{sec:security}
@@ -561,101 +617,122 @@ The arguments in this section are informal; no part of the protocol has a
 machine-checked proof.
 
 \paragraph{Threat model.} The adversary controls the network outside TLS,
-may read the server's database, may run phishing sites and colluding relying
-parties, may replay and modify any request, and may inject script into a page
-of the site for a limited time. The client platform's random number generator
-and the client code are trusted; in the prototype, the client code is the
-JavaScript the site delivers.
+may read the site's database, may run phishing sites and colluding sites,
+may replay and modify any request, and may inject script into a page of the
+site for a limited time. The client platform's random number generator and
+the client code are trusted. In the prototype the client code is the
+JavaScript the site delivers, so injection is in scope but the prototype
+defends against it only with the cooling-off period; the limitations below
+say what that leaves.
 
 \paragraph{Unforgeability.} Every field of an accepted envelope, and the
-verifier's own $\mathit{rp}$, origin policy and context, enter the signed
-transcript $M$ or are checked against it, and the verifier rebuilds $M$
-itself. An adversary that makes the server accept an envelope for a
-transcript the key holder never signed has produced a signature forgery for
-the suite on a new message. This contradicts the EUF-CMA security of Schnorr
-signatures in the random-oracle model~\cite{pointcheval}, and of ECDSA, which
-is proven only in idealised models. Because $X$ is part of $M$, a signature
-under one key is never valid under another, so the single-key argument
-extends to many users. For the hybrid suite the adversary must forge both
-component signatures on the same message under independently derived keys;
-the concatenation is EUF-CMA secure if either component is~\cite{bindel}.
+site's own $\mathit{rp}$, origin policy and context, enter the transcript $M$
+or are checked against it, and the site rebuilds $M$ itself. An adversary
+that makes the site accept an envelope for a transcript the key holder never
+signed has therefore forged a signature on a new message. Brendel et al.\
+prove Ed25519 unforgeable (EUF-CMA) under the discrete-logarithm assumption
+in the random-oracle model~\cite{brendel}; ECDSA has proofs only in
+idealised models~\cite{brown,fersch}; ML-DSA reduces to the Module-LWE and
+SelfTargetMSIS problems in the quantum random-oracle
+model~\cite{kls,dilithium}. Because $X$ is part of $M$, a signature under one
+key is not valid under another except with negligible probability, and we
+expect the single-key arguments to extend to many users. For the hybrid
+suite the concatenation of two signatures on one message is EUF-CMA if
+either component is~\cite{bindel}.
 
 \paragraph{Strong unforgeability.} Signing is randomised, so one message can
-have many valid proofs; what matters is that an adversary cannot make a new
-valid proof even for a message it has seen signed. Low-$s$ ECDSA, strict
-Ed25519 and ML-DSA's canonical encoding give this for each component, and the
-concatenation keeps it while both components do. Replay protection does not
-depend on it, since the cache keys on $(\mathit{kid}, n)$.
+have many valid signatures; what matters is that an adversary cannot make a
+new valid one even for a message it has seen signed. Strict Ed25519 has this
+property~\cite{brendel}, ML-DSA is designed for it, and low-$s$ ECDSA is
+believed to have it; the concatenation keeps it while both components do.
+Replay protection does not depend on it, since the cache keys on
+$(\mathit{kid}, \nu)$.
 
 \paragraph{What a proof reveals.} \knossos{} relies only on unforgeability
 and makes no zero-knowledge claim. The Schnorr identification protocol behind
 Ed25519 is honest-verifier zero-knowledge, but signatures with key-derived or
-hedged nonces are not zero-knowledge proofs in a formal sense, and the
-default suite is not a Schnorr proof at all.
+hedged nonces are not zero-knowledge proofs in a formal sense, and ECDSA,
+used by the default suite, is not a Schnorr signature.
 
 \paragraph{Database compromise.} A record holds a public key and bookkeeping.
 Unlike a password hash, $X$ is not derived from a low-entropy secret, so a
 stolen database offers nothing to guess offline: recovering $x$ from $X$ is
-the discrete-logarithm problem, or for the hybrid suite also the ML-DSA key
-problem. The records are useless at other sites, whose keys are independent.
-An attacker who can \emph{write} the database can replace a key and take over
-that account, as with any credential store.
+the discrete-logarithm problem, and for the hybrid suite also the
+Module-LWE problem. The records are useless at other sites, whose keys are
+independent. An attacker who can \emph{write} the database can replace a key
+and take over that account, as with any credential store.
 
 \paragraph{Replay and freshness.} A transcript the key holder did sign can
-be accepted at most once, since $(\mathit{kid}, n)$ is inserted atomically and
-retained for as long as any endpoint would accept the proof, and only within
-the freshness window or the challenge lifetime.
+be accepted at most once, since $(\mathit{kid}, \nu)$ is inserted atomically
+and retained for as long as any endpoint would accept the proof, and only
+within the freshness window or the challenge's lifetime.
+
+\paragraph{Sessions.} A proof authenticates one request; what follows is the
+site's own session, in the demonstration an \texttt{HttpOnly},
+\texttt{SameSite=Strict} cookie valid for 12 hours. Whoever steals the
+cookie holds the session until it expires, as with any login method; signed
+requests avoid bearer tokens for the actions that warrant it.
 
 \paragraph{Phishing resistance.} A look-alike site cannot obtain a proof the
-real site accepts. With a root-secret client, the client computes
-$\mathit{rp}$ from the origin it actually reached, and $\mathit{rp}$ enters
-both derivation and $M$: the look-alike gets a proof under a different key
-over a different $\mathit{rp}$. In the prototype, the browser's origin
-isolation keeps the key away from the look-alike entirely. In both, the
-server's check of the signed origin refuses proofs made for another scheme
-or port of the same host.
+real site accepts. With a root-secret client, $\mathit{rp}$ enters both the
+derivation and $M$, so the look-alike gets a signature by a different key
+over a different $\mathit{rp}$. In the prototype the browser's origin
+isolation keeps the key from the look-alike entirely, but only while the
+site's own script is honest. In both, the site's origin check
+(Section~\ref{sec:transcript}) refuses proofs made for another scheme or
+port of the same host.
 
-\paragraph{Unlinkability.} With a root-secret client, site seeds are HKDF
-outputs under $k$; treating HKDF as a PRF, keys for distinct
-$(\mathit{rp}, a, e, s)$ are independent to anyone without $k$, so neither
-different sites nor one site holding two of a person's accounts can link
-them; only a persona tag, sent when a site asks, links accounts within that
-site. In the prototype keys are independent random values. Metadata could
-still link a persona, so the client draws a fresh device identifier for each
-site.
+\paragraph{Unlinkability.} At the protocol layer: with a root-secret client,
+site seeds are HKDF outputs under $k$; treating HKDF as a
+PRF~\cite{krawczyk}, keys for distinct $(\mathit{rp}, e, \suite, a)$ are
+independent to anyone without $k$, so neither different sites nor one site
+holding two of a person's accounts can link them; only a persona tag, sent
+when a site asks, links accounts within that site. In the prototype the keys
+are independent random values. Metadata could link a person's accounts, so
+the client draws a fresh device identifier for each key. IP addresses,
+timing and the accounts' own contents lie outside the protocol and can still
+link them.
 
-\paragraph{Enumeration.} The freshness check precedes the lookup, every
-rejection looks the same to the client, and an unknown $\mathit{kid}$ costs a
-dummy verification. A timing difference remains: in our measurement a known
-P-384 or hybrid key took about 1\% longer to reject than an unknown one.
-Exploiting it requires already knowing $X$.
+\paragraph{Enumeration.} Every failed proof check gets the same answer, and
+an unknown $\mathit{kid}$ costs a dummy verification after the same
+pre-checks (Section~\ref{sec:fresh}). A timing difference remains: in a
+single run of our benchmark, pure-Rust verification rejected a known P-384 or
+hybrid key 4--7\,\textmu s (about 1\%) more slowly than an unknown one, and
+Ed25519 showed no difference. We did not test the AWS-LC path or whether the
+difference can be seen over a network. Exploiting it requires already
+knowing $X$, from which $\mathit{kid}$ is computed.
 
 \paragraph{Elliptic curves falling.} A quantum computer running Shor's
-algorithm, or a classical advance of the kind the 2026 advisory hints at,
-lets anyone who holds a stored $X$ forge proofs for suites \texttt{0x01} and
-\texttt{0x02}, including a rotation to their own key. Records must therefore
-rotate to suite \texttt{0x03} before such an attacker exists; afterwards,
-whoever rotates first wins. Past proofs gain an attacker nothing. Once
-elliptic curves fall, a hybrid record rests on ML-DSA-44 alone, and so on a
-young and, in this prototype, unaudited implementation. Conversely an ML-DSA
-flaw alone does not break the hybrid.
+algorithm~\cite{shor}, or a classical advance, which the 2026 advisory may or
+may not concern, would let anyone who holds a stored $X$ forge signatures for
+suites \texttt{0x01} and \texttt{0x02}. A login envelope carries only
+$\mathit{kid}$, never $X$, so this attacker must have read the database or
+observed a registration or rotation. Records must therefore move to suite
+\texttt{0x03} before such an attacker exists. Afterwards the old key no
+longer identifies its owner: the attacker can log in, and either side can
+cancel the other's rotations, so recovery needs a channel outside the
+protocol. Past proofs gain an attacker nothing. Once elliptic curves fall, a
+hybrid record rests on ML-DSA-44 alone, and so on a young implementation
+(Section~\ref{sec:impl}); conversely, an ML-DSA flaw alone does not break the
+hybrid.
 
 \paragraph{Limitations.}
 \begin{itemize}
-  \item \emph{Script injection.} Injected script can sign anything while it
-  runs, including a rotation to its own key (Section~\ref{sec:flows}).
-  WebCrypto has no user-presence signal, so the prototype cannot prevent this;
-  the cooling-off period lets an attentive user cancel, but an unattended
-  account can be lost. The script cannot
-  export a non-extractable key, but it can steal a key held by the
-  WebAssembly fallback (Section~\ref{sec:impl}). Requiring user verification,
+  \item \emph{Script injection.} Injected script can use the site's keys
+  while it runs: it can log in, sign requests, and start a rotation to a key
+  of its own. WebCrypto has no user-presence signal, so the prototype cannot
+  prevent this; the cooling-off period lets an attentive user cancel, but an
+  unattended account can be lost. The script cannot export a non-extractable
+  WebCrypto key, but where the ML-DSA half is held in WebAssembly
+  (Section~\ref{sec:impl}) it can unseal that half and keep it, and once
+  elliptic curves fall that half is the whole key. Requiring user presence,
   as passkeys do, would close this.
-  \item \emph{Stolen root.} Rotation does not recover from theft of a root
-  secret: keys of later epochs derive from it, and the thief can rotate
-  first. Recovery needs a new root and a site-assisted re-registration, which
-  are out of scope, as are backup, recovery and synchronisation between
-  devices: the parts of a password manager's job that remain. A service for
-  these would be a party to trust for custody, though not for logins.
+  \item \emph{Stolen root.} A thief of a root secret holds every current and
+  future key derived from it and can cancel any rotation the owner starts.
+  Recovery needs a new root and a site-assisted re-registration, which are
+  out of scope, as are backup and synchronisation between devices: the parts
+  of a password manager's job that remain. A service for these would be a
+  party to trust for custody, though not for logins.
   \item \emph{One account per person.} The persona tag binds honest clients
   only: anyone can create a second root, or a second browser profile, and
   register again. A site that needs one account per person needs identity
@@ -667,37 +744,34 @@ flaw alone does not break the hybrid.
   valid at every login-type endpoint of the site until used. Sensitive
   actions should use request proofs, which bind the endpoint.
   \item \emph{Pre-computation.} In timestamp mode, brief use of the key lets
-  an attacker pre-compute proofs for future timestamps; challenge mode closes
-  this.
+  an attacker pre-compute proofs for future timestamps; challenge mode limits
+  this to a challenge's lifetime.
   \item \emph{Denial of service.} Registration and rotation bring fresh key
   identifiers, which per-key replay quotas do not bound, so they must be
   rate-limited; a replay cache that fills up fails closed and blocks every
   login.
-  \item \emph{Assurance.} The implementation, including the Rust ML-DSA
-  library it uses, has not been audited.
 \end{itemize}
 
 \section{Implementation}
 \label{sec:impl}
 
 A single Rust core implements derivation, metadata, envelopes, transcripts,
-proving, rotation and strict verification. It is \texttt{no\_std}, performs
+signing, rotation and strict verification. It is \texttt{no\_std}, performs
 no I/O, and separates building the transcript from signing it, so a key can
-stay in a keystore. It builds on widely used RustCrypto and dalek libraries:
-\texttt{ed25519-dalek}, \texttt{p384}, \texttt{ml-dsa}; P-384 verification on
-servers can use AWS-LC instead. A server crate adds the verifier pipeline with
-suite and origin policy, in-memory and Redis replay caches, stateless
-challenges, rotation and axum extractors; a test-vector file fixes every byte
-of the encoding.
+stay in a keystore. It builds on \texttt{ed25519-dalek} and RustCrypto's
+\texttt{p384}, which are widely used, and on RustCrypto's \texttt{ml-dsa},
+which is young (version 0.1); P-384 verification on servers can use AWS-LC
+instead. A server crate adds the verifier with suite and origin policy,
+in-memory and Redis replay caches, stateless challenges, rotation and axum
+extractors; a test-vector file fixes every byte of the encoding.
 
 In the browser the core runs as WebAssembly (136\,kB compressed for all three
-suites), and a TypeScript SDK holds each part of the site key as a
+suites), and the browser SDK holds each part of the site key as a
 non-extractable WebCrypto key in IndexedDB where the browser supports the
 algorithm. As of December 2026, Chrome, Firefox and WebKit all support Ed25519
 and P-384; only Chrome supports ML-DSA-44. Elsewhere the ML-DSA half lives in
 the WebAssembly module inside a dedicated worker, sealed under a
-non-extractable AES-GCM key; injected script could unseal it, but would still
-need to forge the P-384 half. A demonstration site exercises registration,
+non-extractable AES-GCM key. A demonstration site exercises registration,
 login, challenge mode, request proofs, replay and tampering, and rotation with
 its cooling-off period and cancellation, including a rotation started by
 simulated injected script; an end-to-end test drives it in all three browser
@@ -705,13 +779,15 @@ engines.
 
 \section{Evaluation}
 
-Native figures are one core of an Apple Silicon laptop, release builds;
-browser figures are the median and 99th percentile of 300 proofs, including
-the SDK's own check of each signature. Request sizes include the SDK's
-metadata for the origin \texttt{http://localhost:8080}. Table~\ref{tab:eval}
-gives the results.
+Native figures are medians on one core of an Apple M1 Pro laptop, release
+builds; verification includes decoding the envelope, and throughput is the
+mean over a separate loop of the same work. Browser figures are the median
+and 99th percentile of 300 proofs, and include the SDK's own verification of
+each signature before it is sent. Request sizes include the SDK's metadata
+for the origin \texttt{http://localhost:8080}. Table~\ref{tab:eval} gives the
+results.
 
-\begin{table}[H]
+\begin{table}[!tb]
 \centering
 \begin{tabular}{@{}lrrr@{}}
 \toprule
@@ -720,43 +796,49 @@ gives the results.
 Login request (bytes) & 174 & 206 & 2626 \\
 Registration request (bytes) & 217 & 266 & 3998 \\
 Stored per account (bytes) & 77 & 94 & 1406 \\
-Prove, native (ms) & 0.014 & 0.16 & 0.50 \\
+Sign, native (ms) & 0.014 & 0.16 & 0.50 \\
 Verify, native, AWS-LC for P-384 (ms) & 0.035 & 0.17 & 0.22 \\
 Verifications per second per core & 28\,000 & 5\,800 & 4\,400 \\
-Prove, Chrome 158, median / p99 (ms) & 0.2 / 0.4 & 2.8 / 3.2 & 3.4 / 4.1 \\
-Prove, Firefox 159 and WebKit 27.2 (ms) & $<$1 / 1 & 3 / 3 & 4 / 9 \\
+\addlinespace
+\multicolumn{4}{@{}l}{\emph{Sign and self-check in the browser, median / p99 (ms)}} \\
+Chrome 158 & 0.2 / 0.4 & 2.8 / 3.2 & 3.5 / 4.4 \\
+Firefox 159 & $<$1 / 1 & 3 / 4 & 4 / 9 \\
+WebKit 27.2 (Playwright) & $<$1 / 1 & 3 / 4 & 4 / 8 \\
 \bottomrule
 \end{tabular}
 \caption{Sizes and timings. Pure-Rust P-384 verification takes 0.68\,ms.
-Browser timers resolve to 0.1\,ms (Chrome) and 1\,ms (Firefox, WebKit).}
+Browser timers resolve to 0.1\,ms (Chrome) and 1\,ms (Firefox, WebKit); in
+Firefox and WebKit the hybrid's ML-DSA half is signed in WebAssembly. A
+rotation request from Ed25519 to the hybrid is 4.2\,kB.}
 \label{tab:eval}
 \end{table}
 
-All suites meet the latency target with a wide margin: cryptography costs a
-few milliseconds against a 100\,ms budget dominated by the network.
-Post-quantum security is not free. Compared with Ed25519, a hybrid login is
-15 times larger (2.6\,kB raw, about 3.5\,kB as base64url on the wire),
-takes about 17 times longer to prove in Chrome (3.4 against 0.2\,ms), and
-cuts server throughput from 28\,000 to 4\,400 verifications per second per
-core. Most of the extra time is P-384, not ML-DSA; the throughput is below
-the 10\,000 per second we had targeted for Ed25519, and no P-384 library we
-measured reaches it.
+Cryptography costs at most a few milliseconds per login, a small part of the
+100\,ms budget; we did not measure end-to-end latency. Compared with
+Ed25519, a hybrid login is 15 times larger (2.6\,kB raw, about 3.5\,kB as
+base64url), and every signed request carries the same 3.5\,kB in its
+\texttt{Authorization} header. It takes about 17 times longer to sign and
+check in Chrome (3.5 against 0.2\,ms) and cuts verification throughput from
+28\,000 to 4\,400 per second per core. Most of the extra time in
+verification and in browsers is P-384; in native signing, ML-DSA takes two
+thirds. Neither suite with P-384 meets the goal of 10\,000 verifications per
+second per core, and no P-384 library we measured does (AWS-LC about 5\,800,
+\texttt{ring} about 1\,600, pure Rust about 1\,400).
 
 \section{Building it into the browser}
 \label{sec:browser}
 
-The prototype's weaknesses are those of its client, not of the protocol: the
-site's own JavaScript is trusted to sign only what the user intends, nothing
-asks for the user's presence before a signature, and keys cannot leave one
-browser. The root-secret client of Section~\ref{sec:modes} answers all
-three, and the web browser is the natural place for it. It already knows
-the origin it loaded, isolates sites from each other, stores credentials in
-the operating system's keystore, synchronises them between a user's devices,
-and can show prompts that page script cannot draw or dismiss. WebAuthn
-showed that browsers will take on exactly this role for passkeys.
+Three of the prototype's weaknesses come from its client rather than the
+protocol: the site's own JavaScript is trusted to sign only what the user
+intends, nothing asks for the user's presence before a signature, and keys
+cannot leave one browser. A root-secret client answers all three, and the
+web browser is the natural place for it: it knows the origin it loaded,
+isolates sites from each other, can seal secrets with the operating system's
+keystore, and can show prompts that page script cannot draw or dismiss.
+WebAuthn~\cite{webauthn} put the same functions in the browser for passkeys.
 Figure~\ref{fig:trust} contrasts the prototype with such a browser.
 
-\begin{figure}[H]
+\begin{figure}[!tb]
 \centering
 \begin{tikzpicture}[>=Stealth, every node/.style={font=\small},
   box/.style={draw, rounded corners=2pt, align=center, inner sep=4pt},
@@ -765,124 +847,189 @@ Figure~\ref{fig:trust} contrasts the prototype with such a browser.
   % Prototype.
   \node[font=\small\bfseries] at (-4.2,0.6) {Prototype};
   \node[box] (js1) at (-4.2,-0.4) {page script\\(site's, or injected)};
-  \node[box, fill=red!8] (wc) at (-6.0,-2.6) {WebCrypto key\\non-extractable};
-  \node[box, fill=red!8] (wk) at (-2.4,-2.6) {worker:\\sealed ML-DSA seed};
-  \draw[->] (js1) -- node[lbl, left, pos=0.45]{sign anything} (wc);
-  \draw[->] (js1) -- node[lbl, right, pos=0.45]{sign, or unseal} (wk);
+  \node[box] (wc) at (-6.0,-2.7) {WebCrypto key\\non-extractable};
+  \node[box] (wk) at (-2.4,-2.7) {worker:\\sealed ML-DSA seed};
+  \draw[->] (js1) -- node[lbl, left, pos=0.45, xshift=-3pt]{sign anything} (wc);
+  \draw[->] (js1) -- node[lbl, right, pos=0.45, xshift=3pt]{sign, or unseal} (wk);
   \node[zone, fit=(js1)(wc)(wk)] (z1) {};
-  \node[lbl, anchor=north] at (z1.south) {the site's origin};
+  \node[lbl, anchor=north] at (z1.south) {the site's origin: all of it\\within reach of page script};
   % Browser-built client.
   \node[font=\small\bfseries] at (4.2,0.6) {Built into the browser};
   \node[box] (js2) at (4.2,-0.4) {page script\\(site's, or injected)};
   \node[zone, fit=(js2)] (z2) {};
-  \node[box, fill=green!8] (api) at (4.2,-2.6) {browser client: root $k$,\\derivation, presence prompt};
-  \draw[->] (z2.south) -- node[lbl, right, xshift=2pt]{purpose, challenge\\or request digest} (api);
-  \node[box] (ks) at (4.2,-4.1) {platform keystore};
+  \node[lbl, anchor=west] at (z2.east) {the site's\\origin};
+  \node[box] (api) at (4.2,-2.7) {browser client: root $k$,\\derivation, presence prompt};
+  \draw[->] (z2.south) -- node[lbl, right, xshift=2pt]{type, challenge\\or request digest} (api);
+  \node[box] (ks) at (4.2,-4.2) {platform keystore};
   \draw[<->] (api) -- (ks);
-  \draw[gray] (0,0.8) -- (0,-4.5);
+  \node[lbl] at (4.2,-5.0) {out of page script's reach};
+  \draw[gray] (0,0.8) -- (0,-5.2);
 \end{tikzpicture}
 \caption{Where keys live. In the prototype any script in the site's page can
 ask its keys to sign anything, and can unseal the WebAssembly-held ML-DSA
-seed. Built into the browser, page script only names a purpose; the browser
-holds the root, derives the site key from the origin it loaded, and asks for
-the user's presence before rotations and sensitive requests.}
+seed. Built into the browser, page script only names a type and supplies a
+challenge or digest; the browser holds the root and signs.}
 \label{fig:trust}
 \end{figure}
 
 \paragraph{Shape.} The browser would hold the root secret, sealed by the
 platform keystore where one exists, and derive each site key from the origin
-it actually loaded, so neither the page nor the server could influence
-$\mathit{rp}$. It would expose a narrow API in the style of
-\texttt{navigator.credentials}: the page names the purpose (register,
-authenticate, a request to sign, or a rotation) and supplies a challenge or
-request digest, and the browser builds the transcript, adds the metadata it
-can vouch for, such as the origin, signs, and returns the envelope. Page
-script would never see a key or sign arbitrary bytes. The browser would ask
-for the user's presence, and optionally verification, before registration,
-rotation and requests the site marks as sensitive, while ordinary logins stay
-silent, in one round trip.
+it loaded, so neither the page nor the site could influence $\mathit{rp}$. It
+would expose a narrow API in the style of \texttt{navigator.credentials}: the
+page names the type (register, authenticate, request or rotate) and supplies
+a challenge or request digest, and the browser builds the transcript, adds
+the metadata it can vouch for, signs, and returns the envelope. Page script
+would never see a key or sign arbitrary bytes. Every call would need a user
+gesture, as WebAuthn calls do; registration, rotation and requests the site
+marks as sensitive would also need the user's presence, and optionally
+verification.
 
-\paragraph{What it fixes.} The script-injection limitation of
-Section~\ref{sec:security} shrinks to what injected script can do with the
-API while it runs: it cannot rotate an account or approve a sensitive request
-without the user, and it cannot steal a key. Phishing resistance no longer
-depends on the site's code. Accounts follow the user to every device the
-browser synchronises, and the root can be backed up by the same mechanism as
-passwords and passkeys today. The wire format is unchanged, so servers built
-for the prototype would accept proofs from such a browser as they are.
+\paragraph{What it fixes.} Injected script could then use the API only while
+it runs and only after a user gesture: it could not rotate an account or
+approve a sensitive request without the user, nor steal a key. Phishing
+resistance would no longer depend on the site's code. The wire format is
+unchanged, so sites built for the prototype would accept such proofs as they
+are.
+
+\paragraph{What it costs.} The design gives up the per-site isolation of
+passkeys for portability, and the trade has a price.
+\begin{itemize}
+  \item A derivable root must be exportable, for backup and for new devices,
+  so it cannot be bound to hardware as a passkey can. Malware that reads it
+  holds every account, and rotation does not recover from that
+  (Section~\ref{sec:security}).
+  \item If the browser synchronises the root between devices, its sync
+  service becomes a party to trust for custody, as for passkeys and for a
+  password manager's vault, and a single valuable target. It should hold the
+  root end-to-end encrypted, and synchronisation should be the user's choice,
+  with a written-down backup as the alternative.
+  \item A login API gives every site a stable identifier, the key
+  identifier, that survives clearing cookies. Clearing a site's data should
+  therefore make the browser ask the user before the next proof to that
+  site, and private windows should derive keys from a separate, temporary
+  root.
+\end{itemize}
 
 \paragraph{Path.} Browsers already ship most of the parts: credential
 storage and synchronisation, user-verification prompts, and, in Chrome,
-ML-DSA in WebCrypto. What \knossos{} adds to WebAuthn (Section~\ref{sec:related})
-could become a WebAuthn extension or a new credential type, specified in the W3C's Web
-Authentication and Web Application Security working groups; either way the
-protocol would need the public review and audit this prototype has not had.
+ML-DSA in WebCrypto. What \knossos{} adds to WebAuthn
+(Section~\ref{sec:related}) could become a WebAuthn extension or a new
+credential type, specified in the W3C's Web Authentication and Web
+Application Security working groups; either way the protocol would need
+public review and an audit first.
 
 \section{Related work}
 \label{sec:related}
 
-Bonneau et al.~\cite{bonneau} compare decades of proposals to replace
-passwords and find none that dominates them on every axis; \knossos{} gives up
-deployability benefits that passwords have, such as working with no client
-software, in exchange for its security properties. Federated login
-(OAuth~2.0 and OpenID Connect) removes per-site passwords by trusting an
-identity provider, with the costs described in the motivation. Password
-managers have their own attack surface, notably autofill and
-vault design~\cite{silver,li}.
+\paragraph{Replacing passwords.} Bonneau et al.~\cite{bonneau} compare
+decades of proposals to replace passwords and find none that dominates them
+on every axis; \knossos{} gives up deployability benefits that passwords
+have, such as working with no client software. Federated login (OAuth~2.0~\cite{rfc6749}
+and OpenID Connect~\cite{oidc}) removes per-site passwords by trusting an
+identity provider, with the costs of Section~1. Password managers have their
+own attack surface, notably autofill and vault design~\cite{silver,li}.
+Augmented PAKEs such as OPAQUE~\cite{opaque} keep the password but never
+reveal it to the server.
 
-WebAuthn and passkeys~\cite{webauthn} share \knossos's server side: the site
-stores a public key and checks a signature, and the origin is bound into it.
-They add user verification, hardware-bound keys and attestation, and remain
-the better choice where those matter. \knossos{} differs in using one
-round trip instead of a challenge exchange, in deriving every site key from
-one portable root (in the full design) instead of keeping a credential per
-site synchronised by a platform vendor, in behaving identically for
-browsers, APIs and services, in signed request metadata, and in a
-post-quantum suite. Augmented PAKEs such as OPAQUE~\cite{opaque} keep the
-password but never reveal it to the server.
-Hybrid signatures for the post-quantum transition have been studied by
-Bindel et al.~\cite{bindel} and are being standardised as composite
-signatures at the IETF~\cite{composite}; \knossos{} uses the simplest
-combiner, concatenation over one message with both required.
+\paragraph{Per-site keys from one root.} The closest prior design is
+SQRL~\cite{sqrl}: the client derives a per-site Ed25519 key from one master
+key by a keyed hash of the domain, the site stores only the public key, and a
+separate identity-lock key lets the user replace a compromised identity.
+\knossos's full design follows the same idea. What it adds is a
+single-request proof bound to the site's origin, the time and client
+metadata, which also signs individual HTTP requests; replaceable suites with
+a post-quantum hybrid; rotation with a cooling-off period; and several
+unlinkable accounts per site with an optional persona tag. SQRL's identity
+lock and rescue code address recovery, which \knossos{} leaves open. The idea
+of deriving per-site secrets is older still: PwdHash~\cite{pwdhash} derives
+per-site passwords from a master password and the domain, BIP-32~\cite{bip32}
+derives trees of keys from one seed, and U2F authenticators can derive
+per-site keys from a device secret and the application
+identifier~\cite{u2f}. Mozilla's BrowserID also put login into the browser,
+but around e-mail addresses vouched for by a provider.
+
+\paragraph{Signing requests.} TLS client certificates and Token
+Binding~\cite{rfc8471} bind a key to the TLS connection. DPoP~\cite{rfc9449}
+binds OAuth tokens to a client key with a signed proof per request over its
+method, URI and time, and HTTP Message Signatures~\cite{rfc9421} sign chosen
+components of a request. \knossos's request proof is closest to DPoP, but it
+authenticates the account itself rather than a token issued to it, and it
+covers the body.
+
+\paragraph{WebAuthn and passkeys}~\cite{webauthn} share \knossos's site side:
+the site stores a public key and checks a signature, with the origin bound
+into it. They add user verification, hardware-bound keys and attestation,
+and remain the better choice where those matter. \knossos{} differs in using
+one round trip instead of a challenge exchange, in deriving every site key
+from one portable root (in the full design) instead of keeping a credential
+per site, in working the same for browsers, APIs and services, and in signing
+individual requests. WebAuthn is algorithm-agile through COSE identifiers,
+which ML-DSA now has~\cite{rfc9964}; \knossos{} ships a hybrid suite today.
+
+\paragraph{Hybrid signatures} for the post-quantum transition have been
+studied by Bindel et al.~\cite{bindel} and are being standardised as
+composite signatures at the IETF~\cite{composite}; \knossos{} uses the
+simplest combiner, concatenation over one message with both required.
 
 \section{Conclusion}
 
 The prototype shows that login can be a single signed request carrying its
 own context, that it runs unchanged in three browser engines, and that a
-post-quantum hybrid proof, at 2.6\,kB and a few milliseconds, fits
-comfortably within the size and latency targets. It also shows
+post-quantum hybrid costs 2.6\,kB (3.5\,kB on the wire, in every signed
+request too) and a few milliseconds of signing: within the size and latency
+targets, though short of the verification-throughput target. It also shows
 where a page-level client falls short: without user presence, injected
-script can sign, and keys cannot leave the browser. Both point to the same
-answer, a root-secret client built into the browser
-(Section~\ref{sec:browser}). Open work includes that client and its path to
-standardisation, a symbolic model of the protocol, an external audit, and
-measurements on phones.
+script can use the keys, and keys cannot leave the browser. A root-secret
+client built into the browser would address both, at the costs
+Section~\ref{sec:browser} sets out. Open work includes that client and its
+path to standardisation, recovery, a symbolic model of the protocol, an
+external audit, and measurements on phones.
 
 \begingroup\sloppy
 \begin{thebibliography}{99}
-\bibitem{bonneau} J. Bonneau, C. Herley, P. C. van Oorschot and F. Stajano. The quest to replace passwords: a framework for comparative evaluation of web authentication schemes. \emph{IEEE Symposium on Security and Privacy}, 2012.
+\bibitem{gune} A. Gune. The cryptographic implications of the LinkedIn data breach. arXiv:1703.06586, 2017.
 \bibitem{das} A. Das, J. Bonneau, M. Caesar, N. Borisov and X. Wang. The tangled web of password reuse. \emph{NDSS}, 2014.
-\bibitem{krebsfb} B. Krebs. Facebook stored hundreds of millions of user passwords in plain text for years. \emph{KrebsOnSecurity}, 21 March 2019.
+\bibitem{krebsfb} B. Krebs. Facebook stored hundreds of millions of user passwords in plain text for years. \emph{KrebsOnSecurity}, 21 March 2019. \url{https://krebsonsecurity.com/2019/03/facebook-stored-hundreds-of-millions-of-user-passwords-in-plain-text-for-years/}
 \bibitem{csrb} Cyber Safety Review Board. \emph{Review of the Summer 2023 Microsoft Exchange Online Intrusion}. 20 March 2024. \url{https://www.cisa.gov/sites/default/files/2024-04/CSRB_Review_of_the_Summer_2023_MEO_Intrusion_Final_508c.pdf}
 \bibitem{okta} Okta. \emph{Unauthorized Access to Okta's Support Case Management System: Root Cause and Remediation}. November 2023. \url{https://sec.okta.com/articles/2023/11/unauthorized-access-oktas-support-case-management-system-root-cause/}
 \bibitem{lastpass} LastPass. \emph{Notice of recent security incident}, updated 22 December 2022. \url{https://blog.lastpass.com/posts/2022/12/security-incident-update-recommended-actions}
-\bibitem{silver} D. Silver, S. Jana, D. Boneh, E. Chen and C. Jackson. Password managers: attacks and defenses. \emph{USENIX Security}, 2014.
-\bibitem{li} Z. Li, W. He, D. Akhawe and D. Song. The emperor's new password manager: security analysis of web-based password managers. \emph{USENIX Security}, 2014.
-\bibitem{webauthn} W3C. \emph{Web Authentication: An API for accessing Public Key Credentials, Level 3}. 2025.
-\bibitem{nsa2026} NSA. Cybersecurity advisory on the transition to post-quantum cryptography, 1 December 2026. \url{https://media.defense.gov/2026/Dec/01/2004039413/-1/-1/0/CSA_Immediate_Actions_Push_Toward_PQC.PDF}
-\bibitem{cisa2026} ONCD, NSA and CISA. \emph{Joint Statement on Recent Advances in Cryptographic and Cybersecurity Capabilities}. 2 December 2026. \url{https://www.cisa.gov/news-events/news/joint-statement-recent-advances-cryptographic-and-cybersecurity-capabilities}\hfill\null
+\bibitem{nsa2026} NSA. Cybersecurity advisory \emph{Immediate Actions: Push Toward PQC}. 1 December 2026. \url{https://media.defense.gov/2026/Dec/01/2004039413/-1/-1/0/CSA_Immediate_Actions_Push_Toward_PQC.PDF}
+\bibitem{cisa2026} ONCD, NSA and CISA. \emph{Joint Statement on Recent Advances in Cryptographic and Cybersecurity Capabilities}. 2 December 2026. \url{https://www.cisa.gov/news-events/news/joint-statement-recent-advances-cryptographic-and-cybersecurity-capabilities}
 \bibitem{labs2026} Anthropic and OpenAI. \emph{Joint statement from Anthropic and OpenAI on recent advances in cryptography}. 5 December 2026. \url{https://www.anthropic.com/news/joint-statement-cryptography}
+\bibitem{rfc5869} H. Krawczyk and P. Eronen. \emph{HMAC-based Extract-and-Expand Key Derivation Function (HKDF)}. RFC 5869, 2010.
+\bibitem{krawczyk} H. Krawczyk. Cryptographic extraction and key derivation: the HKDF scheme. \emph{CRYPTO}, 2010.
 \bibitem{rfc8032} S. Josefsson and I. Liusvaara. \emph{Edwards-Curve Digital Signature Algorithm (EdDSA)}. RFC 8032, 2017.
-\bibitem{fips1865} NIST. \emph{Digital Signature Standard (DSS)}. FIPS 186-5, 2023.
 \bibitem{fips204} NIST. \emph{Module-Lattice-Based Digital Signature Standard}. FIPS 204, 2024.
+\bibitem{rfc8949} C. Bormann and P. Hoffman. \emph{Concise Binary Object Representation (CBOR)}. RFC 8949, 2020.
 \bibitem{schnorr} C.-P. Schnorr. Efficient signature generation by smart cards. \emph{Journal of Cryptology} 4(3), 1991.
 \bibitem{fiatshamir} A. Fiat and A. Shamir. How to prove yourself: practical solutions to identification and signature problems. \emph{CRYPTO}, 1986.
-\bibitem{pointcheval} D. Pointcheval and J. Stern. Security arguments for digital signatures and blind signatures. \emph{Journal of Cryptology} 13(3), 2000.
 \bibitem{taming} K. Chalkias, F. Garillot and V. Nikolaenko. Taming the many EdDSAs. \emph{SSR}, 2020.
+\bibitem{fips1865} NIST. \emph{Digital Signature Standard (DSS)}. FIPS 186-5, 2023.
+\bibitem{sec1} Certicom Research. \emph{SEC 1: Elliptic Curve Cryptography}, version 2.0. 2009.
+\bibitem{dilithium} L. Ducas, E. Kiltz, T. Lepoint, V. Lyubashevsky, P. Schwabe, G. Seiler and D. Stehlé. CRYSTALS-Dilithium: a lattice-based digital signature scheme. \emph{IACR Transactions on Cryptographic Hardware and Embedded Systems} 2018(1).
 \bibitem{lyubashevsky} V. Lyubashevsky. Fiat-Shamir with aborts: applications to lattice and factoring-based signatures. \emph{ASIACRYPT}, 2009.
+\bibitem{brendel} J. Brendel, C. Cremers, D. Jackson and M. Zhao. The provable security of Ed25519: theory and practice. \emph{IEEE Symposium on Security and Privacy}, 2021.
+\bibitem{brown} D. R. L. Brown. Generic groups, collision resistance, and ECDSA. \emph{Designs, Codes and Cryptography} 35(1), 2005.
+\bibitem{fersch} M. Fersch, E. Kiltz and B. Poettering. On the provable security of (EC)DSA signatures. \emph{ACM CCS}, 2016.
+\bibitem{kls} E. Kiltz, V. Lyubashevsky and C. Schaffner. A concrete treatment of Fiat-Shamir signatures in the quantum random-oracle model. \emph{EUROCRYPT}, 2018.
 \bibitem{bindel} N. Bindel, U. Herath, M. McKague and D. Stebila. Transitioning to a quantum-resistant public key infrastructure. \emph{PQCrypto}, 2017.
-\bibitem{opaque} D. Bourdrez, H. Krawczyk, K. Lewi and C. A. Wood. \emph{The OPAQUE augmented PAKE protocol}. IETF, 2025.
-\bibitem{composite} M. Ounsworth et al. \emph{Composite ML-DSA for use in X.509 public key infrastructure}. IETF Internet-Draft.
+\bibitem{shor} P. W. Shor. Polynomial-time algorithms for prime factorization and discrete logarithms on a quantum computer. \emph{SIAM Journal on Computing} 26(5), 1997.
+\bibitem{webauthn} W3C. \emph{Web Authentication: An API for accessing Public Key Credentials, Level 3}. 2025. \url{https://www.w3.org/TR/webauthn-3/}
+\bibitem{bonneau} J. Bonneau, C. Herley, P. C. van Oorschot and F. Stajano. The quest to replace passwords: a framework for comparative evaluation of web authentication schemes. \emph{IEEE Symposium on Security and Privacy}, 2012.
+\bibitem{rfc6749} D. Hardt (ed.). \emph{The OAuth 2.0 Authorization Framework}. RFC 6749, 2012.
+\bibitem{oidc} N. Sakimura, J. Bradley, M. Jones, B. de Medeiros and C. Mortimore. \emph{OpenID Connect Core 1.0}. OpenID Foundation, 2014.
+\bibitem{silver} D. Silver, S. Jana, D. Boneh, E. Chen and C. Jackson. Password managers: attacks and defenses. \emph{USENIX Security}, 2014.
+\bibitem{li} Z. Li, W. He, D. Akhawe and D. Song. The emperor's new password manager: security analysis of web-based password managers. \emph{USENIX Security}, 2014.
+\bibitem{opaque} D. Bourdrez, H. Krawczyk, K. Lewi and C. A. Wood. \emph{The OPAQUE Augmented Password-Authenticated Key Exchange (aPAKE) Protocol}. RFC 9807, 2025.
+\bibitem{sqrl} S. Gibson. \emph{SQRL: Secure Quick Reliable Login}. Gibson Research Corporation. \url{https://www.grc.com/sqrl/sqrl.htm}
+\bibitem{pwdhash} B. Ross, C. Jackson, N. Miyake, D. Boneh and J. C. Mitchell. Stronger password authentication using browser extensions. \emph{USENIX Security}, 2005.
+\bibitem{bip32} P. Wuille. \emph{Hierarchical Deterministic Wallets}. Bitcoin Improvement Proposal 32, 2012.
+\bibitem{u2f} Yubico. \emph{U2F key generation}. \url{https://developers.yubico.com/U2F/Protocol_details/Key_generation.html}
+\bibitem{rfc8471} A. Popov, M. Nystroem, D. Balfanz and J. Hodges. \emph{The Token Binding Protocol Version 1.0}. RFC 8471, 2018.
+\bibitem{rfc9449} D. Fett, B. Campbell, J. Bradley, T. Lodderstedt, M. Jones and D. Waite. \emph{OAuth 2.0 Demonstrating Proof of Possession (DPoP)}. RFC 9449, 2023.
+\bibitem{rfc9421} A. Backman, J. Richer and M. Sporny. \emph{HTTP Message Signatures}. RFC 9421, 2024.
+\bibitem{rfc9964} IETF. \emph{ML-DSA for JOSE and COSE}. RFC 9964, 2026.
+\bibitem{composite} M. Ounsworth, J. Gray, M. Pala, J. Klaußner and S. Fluhrer. \emph{Composite ML-DSA for use in X.509 public key infrastructure}. Internet-Draft \texttt{draft-ietf-lamps-pq-composite-sigs}, work in progress.
 \end{thebibliography}
 \endgroup
 
