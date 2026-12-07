@@ -74,13 +74,27 @@ impl SiteKey {
             Secret::Ed25519(_) => ed25519_sign(self, message, entropy).to_vec(),
             Secret::EcdsaP384(key) => p384_sign(key, message, entropy).to_vec(),
             Secret::P384MlDsa44(ec, pq) => {
+                // Independent randomness for each half, derived from one
+                // fresh draw under distinct labels.
+                let ec_entropy = entropy.map(|e| split_entropy(e, 1));
+                let pq_entropy = entropy.map(|e| split_entropy(e, 2));
                 let mut out = Vec::with_capacity(self.suite().proof_len());
-                out.extend_from_slice(&p384_sign(ec, message, entropy));
-                out.extend_from_slice(&ml_dsa_sign(pq, message, entropy));
+                out.extend_from_slice(&p384_sign(ec, message, ec_entropy.as_deref()));
+                out.extend_from_slice(&ml_dsa_sign(pq, message, pq_entropy.as_deref()));
                 out
             }
         }
     }
+}
+
+/// `SHA-256(HEDGE_TAG || 0x00 || label || entropy)`: one hedging input per
+/// signature of the hybrid suite.
+fn split_entropy(entropy: &[u8; 32], label: u8) -> zeroize::Zeroizing<[u8; 32]> {
+    let mut h = sha2::Sha256::new();
+    h.update(HEDGE_TAG);
+    h.update([0u8, label]);
+    h.update(entropy);
+    zeroize::Zeroizing::new(h.finalize().into())
 }
 
 fn ed25519_sign(key: &SiteKey, message: &[u8], entropy: Option<&[u8; 32]>) -> [u8; 64] {

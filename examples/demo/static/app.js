@@ -55,7 +55,8 @@ function renderKey() {
   $("create-key").hidden = !!k;
   $("prefer-wasm").parentElement.hidden = !!k;
   $("suite-pick").hidden = !!k;
-  $("pending-row").hidden = !client.pendingKey;
+  // An interrupted rotation (outcome unknown); a scheduled one is shown with the account.
+  $("pending-row").hidden = !client.pendingKey || client.pendingKey.effectiveAt !== undefined;
   $("forget-key").hidden = !k;
   for (const id of ["register", "login"]) $(id).disabled = !k;
   $("send").disabled = !k;
@@ -100,8 +101,41 @@ async function forgetKey() {
 
 let currentAccount = null;
 
+let settleTimer = null;
+
+function showRotation(account) {
+  const p = account?.pending_rotation;
+  $("rotation-banner").hidden = !p;
+  $("rotate-row").hidden = !!p;
+  clearTimeout(settleTimer);
+  if (!p) return;
+  const mine = client.pendingKey && toHex(client.pendingKey.keyId) === p.key_id;
+  const when = new Date(p.effective_at_ms).toLocaleTimeString();
+  $("rotation-text").textContent = mine
+    ? `Rotation to a new ${SUITES[p.suite].label} key is scheduled for ${when}. Until then this key keeps working and can cancel it.`
+    : `A rotation this browser did not start is pending: the account moves to key ${p.key_id.slice(0, 8)}… at ${when}. If it was not you, cancel it now.`;
+  // Switch keys when it takes effect.
+  settleTimer = setTimeout(async () => {
+    await client.settlePendingKey();
+    renderKey();
+    const me = await fetch("/api/me");
+    showAccount(me.ok ? (await me.json()).account : null);
+  }, Math.max(0, p.effective_at_ms - Date.now()) + 500);
+}
+
+async function cancelRotation() {
+  const el = $("account-status");
+  const res = await client.cancelRotation("/api/rotate/cancel");
+  status(el, res.ok ? "Rotation cancelled; the account keeps its current key." : `Cancel failed: ${res.status}.`, res.ok ? "ok" : "bad");
+  const me = await fetch("/api/me");
+  if (me.ok) showAccount((await me.json()).account);
+  renderKey();
+  refreshLog();
+}
+
 function showAccount(account) {
   currentAccount = account;
+  showRotation(account);
   $("signed-out").hidden = !!account;
   $("signed-in").hidden = !account;
   if (!account) return;
@@ -177,7 +211,11 @@ async function rotateKey() {
     });
     const total = performance.now() - started;
     const body = await res.json().catch(() => ({}));
-    if (client.pendingKey) {
+    if (res.ok && client.pendingKey?.effectiveAt !== undefined) {
+      showAccount(body.account);
+      showProof(body.proof, total);
+      status(el, `Rotation scheduled. The account moves to the new ${SUITES[suite].label} key when the cooling-off period ends.`, "ok");
+    } else if (client.pendingKey) {
       status(el, `Server answered ${res.status}; the outcome is unknown, so the new key is kept as pending.`, "warn");
     } else if (res.ok) {
       showAccount(body.account);
@@ -426,6 +464,7 @@ async function start() {
   $("login").addEventListener("click", () => authenticate("authenticate"));
   $("logout").addEventListener("click", logout);
   $("rotate").addEventListener("click", rotateKey);
+  $("cancel-rotation").addEventListener("click", cancelRotation);
   $("adopt-key").addEventListener("click", async () => {
     await client.adoptPendingKey();
     renderKey();

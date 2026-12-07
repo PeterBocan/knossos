@@ -164,37 +164,83 @@ await flow("skewed-clock", "", () => {
   await ctx.close();
 }
 
-// Rotation: an Ed25519 account moves to the hybrid suite and keeps working.
-{
-  const ctx = await browser.newContext({ viewport: { width: 1280, height: 1600 } });
-  const p = await page(ctx, "?suite=ed25519");
+// Shared helpers for the rotation flows. The demo applies a rotation after a
+// cooling-off period (10 s by default); during it the current key keeps working.
+const COOLING_OFF_MS = Number(process.env.COOLING_OFF_MS ?? 10_000);
+async function signIn(p) {
+  await p.click("#logout").catch(() => {});
+  await p.waitForSelector("#signed-out:not([hidden])");
+  await p.evaluate(() => (document.querySelector("#account-status").textContent = ""));
+  await p.click("#login");
+  await p.waitForFunction(() => /Signed in|401/.test(document.querySelector("#account-status").textContent));
+  return /Signed in/.test(await text(p, "#account-status"));
+}
+async function registered(ctx, query, name) {
+  const p = await page(ctx, query);
   await p.click("#create-key");
   await p.waitForSelector("#key-facts:not([hidden])");
-  await p.fill("#name", "Lin");
+  await p.fill("#name", name);
   await p.click("#register");
   await p.waitForSelector("#signed-in:not([hidden])");
+  return p;
+}
+
+// Rotation: an Ed25519 account moves to the hybrid suite after the cooling-off period.
+{
+  const ctx = await browser.newContext({ viewport: { width: 1280, height: 1600 } });
+  const p = await registered(ctx, "?suite=ed25519", "Lin");
   const before = await p.evaluate(() => window.knossos.key.keyId.join());
   await p.selectOption("#rotate-suite", "p384-mldsa44");
   await p.click("#rotate");
-  await p.waitForFunction(() => /Account moved/.test(document.querySelector("#account-status").textContent));
+  await p.waitForFunction(() => /Rotation scheduled/.test(document.querySelector("#account-status").textContent));
+  const rotateSize = await text(p, "#m-size");
+  assert.ok(await p.evaluate(() => window.knossos.pendingKey?.effectiveAt), "scheduled, not applied");
+  assert.equal(await p.evaluate(() => window.knossos.key.suite), "ed25519");
+  assert.match(await text(p, "#rotation-text"), /scheduled for/);
+  assert.equal(await signIn(p), true, "the current key works during the cooling-off period");
+  // The page switches keys when the period ends.
+  await p.waitForFunction(() => window.knossos.key.suite === "p384-mldsa44", null, { timeout: COOLING_OFF_MS + 10_000 });
   const after = await p.evaluate(() => ({ ...window.knossos.key, keyId: window.knossos.key.keyId.join() }));
-  assert.equal(after.suite, "p384-mldsa44");
   assert.equal(after.epoch, 1);
   assert.notEqual(after.keyId, before);
+  assert.equal(await signIn(p), true, "the new key signs in");
   assert.equal(await text(p, "#acct-name"), "Lin");
-  const rotateSize = await text(p, "#m-size");
   assert.match(await text(p, "#log"), /moved from ed25519 key .* to p384-mldsa44 key .* at epoch 1/);
-  // The new key persists and signs in.
   await p.reload();
   await p.waitForFunction(() => document.body.dataset.ready === "true");
   assert.equal(await p.evaluate(() => window.knossos.key.suite), "p384-mldsa44");
   assert.equal(await p.evaluate(() => window.knossos.pendingKey), null);
-  await p.click("#logout").catch(() => {});
-  await p.click("#login");
-  await p.waitForSelector("#signed-in:not([hidden])");
-  assert.equal(await text(p, "#acct-name"), "Lin");
   await p.screenshot({ path: new URL(`./${BROWSER}-rotation.png`, import.meta.url).pathname, fullPage: true });
-  results.push({ label: "rotation", status: `ed25519 -> p384-mldsa44, ${rotateSize} B request, signs in after reload` });
+  results.push({ label: "rotation", status: `ed25519 -> p384-mldsa44 after cooling-off, ${rotateSize} B request` });
+  await ctx.close();
+}
+
+// Injected script can sign a rotation to its own key; the user sees it and
+// cancels it with the current key before it takes effect.
+{
+  const ctx = await browser.newContext({ viewport: { width: 1280, height: 1600 } });
+  const p = await registered(ctx, "?suite=p384", "Mo");
+  await p.evaluate(async () => {
+    const r = await fetch("/api/challenge", { method: "POST" });
+    const c = (await r.json()).challenge;
+    const challenge = Uint8Array.from(atob(c.replace(/-/g, "+").replace(/_/g, "/")), (ch) => ch.charCodeAt(0));
+    const res = await window.knossos.rotateKey("/api/rotate", { suite: "p384", challenge });
+    if (res.status !== 202) throw new Error(`rotation answered ${res.status}`);
+    // The attacker keeps the new key; this browser never had it.
+    await window.knossos.discardPendingKey();
+  });
+  await p.reload();
+  await p.waitForFunction(() => document.body.dataset.ready === "true");
+  await p.waitForSelector("#rotation-banner:not([hidden])");
+  assert.match(await text(p, "#rotation-text"), /did not start/);
+  await p.click("#cancel-rotation");
+  await p.waitForFunction(() => /Rotation cancelled/.test(document.querySelector("#account-status").textContent));
+  await p.waitForTimeout(COOLING_OFF_MS + 1_000);
+  assert.equal(await signIn(p), true, "the account kept its key");
+  const me = await p.evaluate(async () => (await (await fetch("/api/me")).json()).account);
+  assert.equal(me.pending_rotation, null);
+  assert.match(await text(p, "#log"), /current key cancelled the pending rotation/);
+  results.push({ label: "injected rotation", status: "seen and cancelled with the current key" });
   await ctx.close();
 }
 
@@ -202,37 +248,19 @@ await flow("skewed-clock", "", () => {
 // tell what the server did, and the page lets the user resolve it.
 {
   const ctx = await browser.newContext();
-  const p = await page(ctx, "?suite=p384");
-  await p.click("#create-key");
-  await p.waitForSelector("#key-facts:not([hidden])");
-  await p.click("#register");
-  await p.waitForSelector("#signed-in:not([hidden])");
-  const login = async () => {
-    await p.click("#logout").catch(() => {});
-    await p.waitForSelector("#signed-out:not([hidden])");
-    await p.click("#login");
-    await p.waitForFunction(() => {
-      const t = document.querySelector("#account-status").textContent;
-      return /Signed in|401/.test(t);
-    });
-    const ok = /Signed in/.test(await text(p, "#account-status"));
-    await p.evaluate(() => (document.querySelector("#account-status").textContent = ""));
-    return ok;
-  };
+  const p = await registered(ctx, "?suite=p384", "Ana");
 
   // 1. The request never reaches the server.
   await ctx.route("**/api/rotate", (route) => route.abort());
   await p.click("#rotate");
   await p.waitForSelector("#pending-row:not([hidden])");
   assert.ok(await p.evaluate(() => window.knossos.pendingKey));
-  assert.equal(await login(), true, "the old key still works");
+  assert.equal(await signIn(p), true, "the old key still works");
   await p.click("#discard-key");
   await p.waitForSelector("#pending-row", { state: "hidden" });
   await ctx.unroute("**/api/rotate");
 
-  // 2. The server commits, but the answer is lost behind a 502.
-  await p.click("#login").catch(() => {});
-  await p.waitForSelector("#signed-in:not([hidden])");
+  // 2. The server schedules it, but the answer is lost behind a 502.
   await ctx.route("**/api/rotate", async (route) => {
     await route.fetch();
     await route.fulfill({ status: 502, body: "bad gateway" });
@@ -243,11 +271,13 @@ await flow("skewed-clock", "", () => {
   await p.reload();
   await p.waitForFunction(() => document.body.dataset.ready === "true");
   assert.ok(await p.evaluate(() => window.knossos.pendingKey), "pending survives a reload");
-  assert.equal(await login(), false, "the old key no longer works");
+  assert.equal(await signIn(p), true, "the old key works until the rotation takes effect");
+  await p.waitForTimeout(COOLING_OFF_MS + 1_000);
+  assert.equal(await signIn(p), false, "then it no longer works");
   await p.click("#adopt-key");
   await p.waitForSelector("#pending-row", { state: "hidden" });
   assert.equal(await p.evaluate(() => window.knossos.key.suite), "p384-mldsa44");
-  assert.equal(await login(), true, "the adopted key signs in");
+  assert.equal(await signIn(p), true, "the adopted key signs in");
   results.push({ label: "interrupted rotation", status: "lost request: kept old key; lost answer: adopted new key" });
   await ctx.close();
 }

@@ -32,6 +32,11 @@ pub const FORM_FIELD: &str = "knossos";
 /// lowercase hex of the key identifier.
 pub const KEY_ID_HEADER: &str = "Knossos-Key-Id";
 
+/// The response header that says a confirmed rotation takes effect only
+/// after a cooling-off period, in milliseconds (spec section 6.5). Until
+/// then the current key keeps working and can cancel the rotation.
+pub const ROTATION_DELAY_HEADER: &str = "Knossos-Rotation-Delay-Ms";
+
 /// The `Authorization` scheme that carries an envelope.
 pub const AUTH_SCHEME: &str = "Knossos";
 

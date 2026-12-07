@@ -33,14 +33,23 @@ fn site_key_for(suite: Suite) -> SiteKey {
     RootSecret::from_bytes([0x42; 32]).derive_site_key(suite, &rp(), 0)
 }
 
+/// The metadata a browser at https://example.com adds: the origin.
+fn with_origin(md: &Metadata) -> Metadata {
+    let mut md = md.clone();
+    md.origin
+        .get_or_insert_with(|| "https://example.com".into());
+    md
+}
+
 fn proof(key: &SiteKey, kind: ProofType, ts: u64, nonce: u8, md: &Metadata, ctx: &[u8]) -> Vec<u8> {
     let rp_id = rp();
+    let md = with_origin(md);
     let input = ProofInput {
         rp_id: &rp_id,
         kind,
         timestamp_ms: ts,
         nonce: [nonce; 16],
-        metadata: md,
+        metadata: &md,
         context: ctx,
     };
     if kind == ProofType::Register {
@@ -527,6 +536,7 @@ async fn stored_suite_must_match_envelope() {
 
 fn rotation(current: &SiteKey, next: &SiteKey, next_epoch: u32, md: &Metadata) -> Vec<u8> {
     let rp_id = rp();
+    let md = &with_origin(md);
     knossos_core::prove::rotate(
         current,
         next,
@@ -650,4 +660,59 @@ async fn rotate_proofs_only_through_rotate() {
         .await
         .unwrap_err();
     assert_eq!(err, Rejection::InvalidProof(Reason::WrongType));
+}
+
+/// The signed origin binds scheme and port; rp_id binds only the host.
+#[tokio::test]
+async fn origin_is_checked() {
+    let key = site_key();
+    let pk = key.public_key().clone();
+    for (origin, accepted) in [
+        (Some("https://example.com"), true),
+        (Some("http://example.com"), false),
+        (Some("https://example.com:8443"), false),
+        (None, false),
+    ] {
+        let v = verifier();
+        let rp_id = rp();
+        let md = Metadata {
+            origin: origin.map(Into::into),
+            ..Metadata::default()
+        };
+        let wire = prove(
+            &key,
+            &ProofInput {
+                rp_id: &rp_id,
+                kind: ProofType::Authenticate,
+                timestamp_ms: NOW,
+                nonce: [7; 16],
+                metadata: &md,
+                context: &[],
+            },
+        )
+        .unwrap()
+        .encode();
+        let result = v
+            .verify(
+                &wire,
+                ProofType::Authenticate,
+                &[],
+                NOW,
+                Freshness::Timestamp,
+                |_| found(pk.clone()),
+            )
+            .await;
+        if accepted {
+            result.unwrap();
+        } else {
+            assert_eq!(
+                result.unwrap_err(),
+                Rejection::InvalidProof(Reason::Origin),
+                "{origin:?}"
+            );
+        }
+    }
+    // A site on a non-default port lists it explicitly.
+    let v = verifier().with_origins(&["http://localhost:8080"]);
+    assert_eq!(v.origins(), ["http://localhost:8080"]);
 }

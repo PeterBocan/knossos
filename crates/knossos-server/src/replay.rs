@@ -68,6 +68,10 @@ pub struct MemoryReplayCache {
 
 #[derive(Debug, Default)]
 struct Inner {
+    /// The latest `now_ms` seen. Entries are swept against it, so a server
+    /// clock that steps backwards cannot sweep an entry early and accept
+    /// its proof again.
+    high_water_ms: u64,
     live: HashMap<[u8; 32], u64>,
     per_key: HashMap<[u8; 16], u32>,
     by_expiry: BinaryHeap<Reverse<(u64, [u8; 32])>>,
@@ -119,8 +123,10 @@ impl MemoryReplayCache {
     ) -> Result<Insert, CacheUnavailable> {
         let mut guard = self.lock();
         let inner = &mut *guard;
+        inner.high_water_ms = inner.high_water_ms.max(now_ms);
+        let sweep_before = inner.high_water_ms;
         while let Some(Reverse((expiry, k))) = inner.by_expiry.peek().copied() {
-            if expiry > now_ms {
+            if expiry > sweep_before {
                 break;
             }
             inner.by_expiry.pop();
@@ -135,7 +141,9 @@ impl MemoryReplayCache {
                 }
             }
         }
-        if inner.live.contains_key(&key) {
+        // An entry that would already have expired at the latest time seen
+        // may have been swept, so it can no longer be shown to be new.
+        if inner.live.contains_key(&key) || expires_at_ms <= sweep_before {
             return Ok(Insert::Seen);
         }
         let id = key_id_of(&key);
@@ -190,11 +198,12 @@ mod tests {
     fn sweeps_expired_entries() {
         let c = MemoryReplayCache::default();
         for i in 0..100u8 {
-            assert_eq!(c.insert_now(k(i, i), u64::from(i), 0), Ok(Insert::New));
+            assert_eq!(c.insert_now(k(i, i), u64::from(i) + 1, 0), Ok(Insert::New));
         }
+        // Expiries 1..=100; those at or before 50 go, 50 remain, plus one.
         assert_eq!(c.insert_now(k(200, 0), 1_000, 50), Ok(Insert::New));
-        assert_eq!(c.len(), 50);
-        assert_eq!(c.lock().per_key.len(), 50);
+        assert_eq!(c.len(), 51);
+        assert_eq!(c.lock().per_key.len(), 51);
     }
 
     #[test]
@@ -219,5 +228,20 @@ mod tests {
         assert_eq!(c.insert_now(k(2, 9), 10, 0), Ok(Insert::New));
         // The quota frees up as entries expire.
         assert_eq!(c.insert_now(k(1, 9), 20, 10), Ok(Insert::New));
+    }
+
+    /// A clock that steps backwards after an entry was swept must not let
+    /// its proof through again.
+    #[test]
+    fn backward_clock_step_does_not_reopen_a_proof() {
+        let c = MemoryReplayCache::default();
+        let key = k(1, 7);
+        assert_eq!(c.insert_now(key, 1_000, 0), Ok(Insert::New));
+        // The entry is swept once the clock passes 1_000 ...
+        assert_eq!(c.insert_now(k(2, 1), 5_000, 1_001), Ok(Insert::New));
+        // ... and a clock stepped back to 1 must still refuse the proof.
+        assert_eq!(c.insert_now(key, 1_000, 1), Ok(Insert::Seen));
+        // Fresh proofs are unaffected.
+        assert_eq!(c.insert_now(k(3, 1), 31_000, 1), Ok(Insert::New));
     }
 }

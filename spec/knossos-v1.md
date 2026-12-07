@@ -106,7 +106,7 @@ encoding.
 
 | Key | Name | Type | Constraint |
 | --- | --- | --- | --- |
-| 1 | `origin` | text | |
+| 1 | `origin` | text | the client's origin (scheme, host, port); required by verifiers, section 6.3 |
 | 2 | `platform` | text | `web`, `native` or `service` |
 | 3 | `device_id` | bytes | exactly 16 bytes |
 | 4 | `client_version` | text | |
@@ -186,7 +186,8 @@ request_context = SHA-256("knossos/v1/request" || 0x00
                           || SHA-256(body))
 ```
 
-`method` is the upper-case method. `target` is the request target exactly as
+`method` is the method exactly as on the request line (clients SHOULD send
+it in upper case). `target` is the request target exactly as
 sent on the request line, path and query together, so `/a`, `/a?` and `/a?b`
 differ. `body` is the body as sent, or zero bytes. Inputs longer than
 2^32 - 1 bytes MUST be rejected.
@@ -228,8 +229,13 @@ pass:
 
 1. Decode the envelope (section 5), including metadata (section 4).
 2. Check `type` is the type the endpoint expects, that `suite` is one the
-   verifier accepts (section 1.1), and that the verifier's own `context` has
-   the form that type requires (section 6.1).
+   verifier accepts (section 1.1), that the verifier's own `context` has
+   the form that type requires (section 6.1), and that metadata `origin` is
+   present and equal to one of the origins the verifier serves, serialised
+   as a browser serialises an origin (`https://example.com`,
+   `http://localhost:8080`). `rp_id` binds only the host; this check binds
+   scheme and port, so a proof made for `http://` or for another port of
+   the same host is refused.
 3. Check `|timestamp - now| <= max_skew`. The default `max_skew` is 30 000 ms.
 4. Look up the record by `key_id`. Check that the record's suite is the
    envelope's `suite`, and that
@@ -266,6 +272,9 @@ pass:
    a client-chosen timestamp. A verifier SHOULD limit live entries per
    `key_id`, and MUST rate-limit registration separately, since each
    registration brings a new `key_id`. If the cache cannot answer, reject.
+   A cache MUST treat an entry whose expiry is not after the latest time it
+   has seen as already present, so that a server clock stepping backwards
+   cannot reopen a proof whose entry was already removed.
 
 On a lookup miss at step 4 a verifier SHOULD still perform step 6 against a
 fixed dummy key, so that response time does not reveal which keys are
@@ -341,12 +350,25 @@ authentication path (section 6.3): that would skip the next key's proof of
 possession. Each rotation brings a fresh `key_id_next`, so per-key replay
 limits do not bound it; a verifier MUST rate-limit rotation, as registration.
 
+Rotation needs only the signing capability of the current key, not the
+user's presence: script injected into the site can request one, to a key it
+holds, and so take the account over permanently. A verifier SHOULD
+therefore apply a rotation only after a cooling-off period, during which:
+
+- the current key keeps working and the next key does not;
+- the site shows the pending rotation to the user (and SHOULD notify them
+  out of band where it can);
+- the current key can cancel the rotation with a request proof (type
+  request) bound to the site's cancellation endpoint; and
+- no further rotation of the record is accepted.
+
 A client SHOULD keep the next key until it learns the outcome: if the
 response is lost, only the server knows which key the record now has. Over
 HTTP a server SHOULD confirm a successful rotation with the response header
-`Knossos-Key-Id: <lowercase hex of key_id_next>`, and a client SHOULD switch
-to the next key only on that confirmation, and discard it only on a
-definitive rejection (`401` or `409`).
+`Knossos-Key-Id: <lowercase hex of key_id_next>`, plus, when a cooling-off
+period applies, `Knossos-Rotation-Delay-Ms: <milliseconds>`. A client SHOULD
+switch to the next key only on that confirmation, once the period has
+passed, and discard it only on a definitive rejection (`401` or `409`).
 
 ## 7. Domain-separation tags
 

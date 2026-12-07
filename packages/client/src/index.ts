@@ -97,8 +97,6 @@ export interface ProofRecord {
 }
 
 export interface OpenOptions {
-  /** Defaults to the page's host name. */
-  rpId?: string;
   /** URL of `knossos_wasm_bg.wasm`; defaults to the copy next to the SDK. */
   wasmUrl?: string | URL;
   /** IndexedDB database name. */
@@ -125,6 +123,12 @@ interface PendingKey {
   publicKey: Uint8Array;
   epoch: number;
   createdAt: number;
+  /**
+   * Set when the server confirmed the rotation but applies it only after a
+   * cooling-off period: local time (ms) after which the new key is used.
+   * Absent when the outcome of the rotation is unknown.
+   */
+  effectiveAt?: number;
 }
 
 interface StoredKey {
@@ -455,6 +459,9 @@ async function activateParts(
 /** The response header a server sets to confirm a rotation: lowercase hex of the new key id. */
 export const KEY_ID_HEADER = "Knossos-Key-Id";
 
+/** The response header with a confirmed rotation's cooling-off period, in milliseconds. */
+export const ROTATION_DELAY_HEADER = "Knossos-Rotation-Delay-Ms";
+
 function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
   return a.length === b.length && a.every((x, i) => x === b[i]);
 }
@@ -594,8 +601,10 @@ export class KnossosClient {
       location.href,
     ).href;
     await initWasm({ module_or_path: wasmUrl });
-    // Spec section 2: reject upper case rather than normalise it.
-    const rpId = options.rpId ?? location.hostname;
+    // Spec section 2: the relying party is always the host the page was
+    // loaded from, never a value the page or the server supplies. Upper case
+    // is rejected rather than normalised.
+    const rpId = location.hostname;
     check_rp_id(rpId);
     const db = await openDb(options.dbName ?? "knossos");
     const stored = await tx(db, "readonly", (s) => s.get(rpId) as IDBRequest<StoredKey | undefined>);
@@ -604,6 +613,7 @@ export class KnossosClient {
     if (!Object.hasOwn(SUITE_PARTS, suite)) throw new Error(`unknown suite ${suite}`);
     const client = new KnossosClient(rpId, db, options.preferWasmSigner ?? false, wasmUrl, suite, active);
     client.pending = stored?.pending ?? null;
+    await client.settlePendingKey();
     return client;
   }
 
@@ -675,6 +685,7 @@ export class KnossosClient {
     context?: Uint8Array,
     offsetMs: number = this.clockOffsetMs,
   ): Promise<Uint8Array> {
+    await this.settlePendingKey();
     const active = this.active;
     if (!active) throw new Error("no key for this site; call createKey() first");
     const started = performance.now();
@@ -692,9 +703,46 @@ export class KnossosClient {
   }
 
   /** The next key of a rotation whose outcome is unknown, if any. See {@link rotateKey}. */
-  get pendingKey(): { suite: Suite; publicKey: Uint8Array; epoch: number } | null {
+  get pendingKey(): {
+    suite: Suite;
+    publicKey: Uint8Array;
+    keyId: Uint8Array;
+    epoch: number;
+    /** Local time the server applies it, if the server confirmed a scheduled rotation. */
+    effectiveAt?: number;
+  } | null {
     const p = this.pending;
-    return p ? { suite: p.suite, publicKey: p.publicKey, epoch: p.epoch } : null;
+    if (!p) return null;
+    return {
+      suite: p.suite,
+      publicKey: p.publicKey,
+      keyId: key_id(p.suite, p.publicKey),
+      epoch: p.epoch,
+      ...(p.effectiveAt !== undefined ? { effectiveAt: p.effectiveAt } : {}),
+    };
+  }
+
+  /**
+   * Switches to a scheduled key once its cooling-off period has passed.
+   * Called before every proof and when the client opens.
+   */
+  async settlePendingKey(): Promise<void> {
+    const p = this.pending;
+    if (!p?.effectiveAt || Date.now() < p.effectiveAt || this.changing) return;
+    await this.adoptPendingKey().catch(() => undefined);
+  }
+
+  /**
+   * Cancels a pending rotation at `url` with a request proof from the
+   * current key, bound to that endpoint. Works whether or not this browser
+   * started the rotation: a rotation started by injected script shows up
+   * in the site's account data, and the current key can stop it until it
+   * takes effect. On success any pending key here is forgotten.
+   */
+  async cancelRotation(url: string, options: ProofOptions = {}): Promise<Response> {
+    const res = await this.fetch(url, { method: "POST" }, options);
+    if (res.ok) await this.discardPendingKey();
+    return res;
   }
 
   /**
@@ -797,6 +845,18 @@ export class KnossosClient {
 
     const confirmed =
       res.ok && !res.redirected && res.headers.get(KEY_ID_HEADER)?.toLowerCase() === toHex(nextActive.info.keyId);
+    const delayMs = Number(res.headers.get(ROTATION_DELAY_HEADER) ?? "0");
+    if (confirmed && Number.isSafeInteger(delayMs) && delayMs > 0) {
+      // Scheduled: the current key stays in use, and can cancel, until the
+      // server applies the rotation. Then settle() switches keys.
+      const scheduled: PendingKey = { ...next, effectiveAt: Date.now() + delayMs };
+      await updateRecord(this.db, this.rpId, (r) =>
+        r?.pending && sameBytes(r.pending.publicKey, next.publicKey) ? { ...r, pending: scheduled } : undefined,
+      ).catch(() => undefined);
+      this.pending = scheduled;
+      nextActive.dispose();
+      return res;
+    }
     if (confirmed) {
       this.active = nextActive;
       current.dispose();

@@ -97,7 +97,10 @@ fn key() -> SiteKey {
 
 fn wire(kind: ProofType, nonce: u8, ctx: &[u8]) -> String {
     let rp_id = rp();
-    let md = Metadata::default();
+    let md = Metadata {
+        origin: Some(format!("https://{}", rp_id.as_str())),
+        ..Metadata::default()
+    };
     let input = ProofInput {
         rp_id: &rp_id,
         kind,

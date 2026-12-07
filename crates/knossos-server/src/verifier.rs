@@ -56,6 +56,8 @@ pub enum Reason {
     WrongType,
     /// The proof's suite is not one this verifier accepts.
     Suite(Suite),
+    /// The metadata `origin` is missing or not one this verifier accepts.
+    Origin,
     /// No record exists for the key identifier.
     UnknownKey,
     /// The proof did not verify.
@@ -143,12 +145,15 @@ pub struct Verifier<C> {
     /// Lifetime of issued challenges, in milliseconds.
     pub challenge_ttl_ms: u64,
     suites: Vec<Suite>,
+    origins: Vec<String>,
 }
 
 impl<C: ReplayCache> Verifier<C> {
     /// A verifier with the default 30-second window and 60-second
-    /// challenges, accepting every suite.
+    /// challenges, accepting every suite, and accepting proofs only from the
+    /// origin `https://<rp_id>`.
     pub fn new(rp_id: RpId, cache: C, challenge_key: ChallengeKey) -> Self {
+        let origin = format!("https://{rp_id}");
         Self {
             rp_id,
             cache,
@@ -156,6 +161,34 @@ impl<C: ReplayCache> Verifier<C> {
             max_skew_ms: knossos_core::DEFAULT_MAX_SKEW_MS,
             challenge_ttl_ms: DEFAULT_CHALLENGE_TTL_MS,
             suites: Suite::ALL.to_vec(),
+            origins: vec![origin],
+        }
+    }
+
+    /// Accepts proofs only from `origins`, each written as a browser writes
+    /// `location.origin`: scheme, host and a port only when it is not the
+    /// scheme's default, e.g. `https://example.com` or
+    /// `http://localhost:8080`.
+    ///
+    /// `rp_id` binds only the host name. Checking the signed `origin`
+    /// metadata as well binds scheme and port, so a proof made for
+    /// `http://example.com`, or for another port of the same host, is not
+    /// accepted at `https://example.com` (spec section 6.3, step 2).
+    #[must_use]
+    pub fn with_origins(mut self, origins: &[&str]) -> Self {
+        self.origins = origins.iter().map(|o| (*o).to_owned()).collect();
+        self
+    }
+
+    /// The origins this verifier accepts.
+    pub fn origins(&self) -> &[String] {
+        &self.origins
+    }
+
+    fn check_origin(&self, env: &Envelope) -> Result<(), Rejection> {
+        match &env.metadata().origin {
+            Some(o) if self.origins.iter().any(|a| a == o) => Ok(()),
+            _ => Err(reject(Reason::Origin)),
         }
     }
 
@@ -216,6 +249,7 @@ impl<C: ReplayCache> Verifier<C> {
         let reg = Registration::decode(wire).map_err(|e| reject(Reason::Malformed(e)))?;
         let env = reg.envelope();
         self.check_suite(env.suite())?;
+        self.check_origin(env)?;
         let (max_skew_ms, challenged, expiry) = self.freshness(env, now_ms, freshness)?;
         let input = VerifyInput {
             max_skew_ms,
@@ -261,6 +295,7 @@ impl<C: ReplayCache> Verifier<C> {
             return Err(reject(Reason::WrongType));
         }
         self.check_suite(env.suite())?;
+        self.check_origin(&env)?;
         // 2. Freshness, before the lookup, so clock_skew replies reveal
         // nothing about which keys exist.
         let (max_skew_ms, challenged, expiry) = self.freshness(&env, now_ms, freshness)?;
@@ -317,6 +352,8 @@ impl<C: ReplayCache> Verifier<C> {
         let (current, next) = (req.current(), req.next());
         self.check_suite(current.suite())?;
         self.check_suite(next.suite())?;
+        self.check_origin(current)?;
+        self.check_origin(next)?;
         let (max_skew_ms, current_challenged, current_expiry) =
             self.freshness(current, now_ms, freshness)?;
         let (_, next_challenged, next_expiry) = self.freshness(next, now_ms, freshness)?;

@@ -68,6 +68,20 @@ struct Account {
     created_at_ms: u64,
     name: String,
     balance: i64,
+    /// A verified rotation waiting out its cooling-off period.
+    pending: Option<PendingRotation>,
+}
+
+/// A rotation that takes effect at `effective_at_ms` unless the current key
+/// cancels it first. Until then the current key keeps working and the next
+/// key does not, so script that briefly ran in the page cannot take the
+/// account over without the user having a chance to notice and cancel.
+#[derive(Clone)]
+struct PendingRotation {
+    key_id: KeyId,
+    public_key: PublicKey,
+    epoch: u32,
+    effective_at_ms: u64,
 }
 
 impl Account {
@@ -82,6 +96,12 @@ impl Account {
             "stored_bytes": 16 + 16 + 1 + self.public_key.as_bytes().len() + 4 + 8,
             "name": self.name,
             "balance": self.balance,
+            "pending_rotation": self.pending.as_ref().map(|p| json!({
+                "key_id": hex(&p.key_id.0),
+                "suite": p.public_key.suite().name(),
+                "epoch": p.epoch,
+                "effective_at_ms": p.effective_at_ms,
+            })),
         })
     }
 }
@@ -106,6 +126,8 @@ struct App {
     registration_window: Mutex<(u64, u32)>,
     /// (second, rotations in it), for the rotation rate limit.
     rotation_window: Mutex<(u64, u32)>,
+    /// Cooling-off period before a rotation takes effect; 0 applies it at once.
+    rotation_delay_ms: u64,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -156,6 +178,42 @@ impl App {
         r.into_response()
     }
 
+    /// The accounts, after applying every rotation whose cooling-off period
+    /// has ended.
+    fn accounts(&self) -> MutexGuard<'_, HashMap<KeyId, Account>> {
+        let mut accounts = lock(&self.accounts);
+        let now = now_ms();
+        let due: Vec<KeyId> = accounts
+            .iter()
+            .filter(|(_, a)| a.pending.as_ref().is_some_and(|p| p.effective_at_ms <= now))
+            .map(|(id, _)| *id)
+            .collect();
+        for old_id in due {
+            let mut account = accounts.remove(&old_id).expect("listed above");
+            let p = account.pending.take().expect("filtered above");
+            let from = account.public_key.suite().name();
+            account.key_id = p.key_id;
+            account.public_key = p.public_key;
+            account.epoch = p.epoch;
+            self.log(
+                "rotate",
+                "applied",
+                format!(
+                    "{} moved from {from} key {} to {} key {} at epoch {} after the cooling-off period",
+                    account.name,
+                    hex(&old_id.0[..4]),
+                    account.public_key.suite().name(),
+                    hex(&account.key_id.0[..4]),
+                    account.epoch,
+                ),
+            );
+            // Sessions of the old key end with it: they are looked up by
+            // key id, which no longer exists.
+            accounts.insert(account.key_id, account);
+        }
+        accounts
+    }
+
     fn allow_registration(&self) -> bool {
         let second = now_ms() / 1000;
         let mut w = lock(&self.registration_window);
@@ -163,7 +221,7 @@ impl App {
             *w = (second, 0);
         }
         w.1 += 1;
-        w.1 <= REGISTRATIONS_PER_SECOND && lock(&self.accounts).len() < MAX_ACCOUNTS
+        w.1 <= REGISTRATIONS_PER_SECOND && self.accounts().len() < MAX_ACCOUNTS
     }
 
     /// Every rotation brings fresh key ids into the replay cache, which
@@ -186,7 +244,7 @@ impl App {
             lock(&self.sessions).remove(&token);
             return None;
         }
-        lock(&self.accounts).get(&key_id).cloned()
+        self.accounts().get(&key_id).cloned()
     }
 
     fn start_session(&self, key_id: KeyId) -> String {
@@ -222,21 +280,6 @@ impl App {
                 .into_response(),
         )
     }
-
-    /// Site policy on top of the proof: the origin the client signed must
-    /// be this site's.
-    fn bad_claimed_origin(&self, action: &'static str, accepted: &Accepted) -> Option<Response> {
-        let claimed = accepted.envelope.metadata().origin.as_deref();
-        if claimed == Some(self.origin.as_str()) {
-            return None;
-        }
-        self.log(
-            action,
-            "401 invalid_proof",
-            format!("proof valid, but it claims origin {claimed:?}"),
-        );
-        Some(Rejection::InvalidProof(Reason::Carrier("origin policy")).into_response())
-    }
 }
 
 impl ProofVerifier for App {
@@ -247,16 +290,15 @@ impl ProofVerifier for App {
     }
 
     fn public_key(&self, key_id: KeyId) -> impl Future<Output = Option<PublicKey>> + Send {
-        let pk = lock(&self.accounts)
-            .get(&key_id)
-            .map(|a| a.public_key.clone());
+        let pk = self.accounts().get(&key_id).map(|a| a.public_key.clone());
         std::future::ready(pk)
     }
 }
 
 impl RotationVerifier for App {
     fn record(&self, key_id: KeyId) -> impl Future<Output = Option<(PublicKey, u32)>> + Send {
-        let record = lock(&self.accounts)
+        let record = self
+            .accounts()
             .get(&key_id)
             .map(|a| (a.public_key.clone(), a.epoch));
         std::future::ready(record)
@@ -269,6 +311,9 @@ fn describe(reason: &Reason) -> String {
         Reason::Malformed(e) => format!("malformed envelope: {e}"),
         Reason::WrongType => "wrong proof type for this endpoint".into(),
         Reason::Suite(s) => format!("suite {} is not accepted here", s.name()),
+        Reason::Origin => {
+            "the signed origin is missing or not this site's (scheme, host and port)".into()
+        }
         Reason::UnknownKey => "no account for this key_id".into(),
         Reason::Proof(e) => format!("proof check failed: {e}"),
         Reason::Challenge => "challenge missing, forged or expired".into(),
@@ -370,9 +415,6 @@ async fn register<const CHALLENGE: bool>(
         Ok(Registered(a)) => a,
         Err(r) => return app.reject("register", r),
     };
-    if let Some(r) = app.bad_claimed_origin("register", &accepted) {
-        return r;
-    }
     let server_us = started.elapsed().as_micros();
     let key_id = accepted.verified.key_id;
     let name = accepted
@@ -383,7 +425,7 @@ async fn register<const CHALLENGE: bool>(
         .map(|n| n.trim().chars().take(MAX_NAME).collect::<String>())
         .filter(|n| !n.is_empty());
     let account = {
-        let mut accounts = lock(&app.accounts);
+        let mut accounts = app.accounts();
         if accounts.contains_key(&key_id) {
             drop(accounts);
             app.log(
@@ -415,6 +457,7 @@ async fn register<const CHALLENGE: bool>(
             created_at_ms: now_ms(),
             name: name.unwrap_or_else(|| format!("Persona {n}")),
             balance: 1_000,
+            pending: None,
         };
         accounts.insert(key_id, account.clone());
         account
@@ -449,12 +492,9 @@ async fn login<const CHALLENGE: bool>(
         Ok(Authenticated(a)) => a,
         Err(r) => return app.reject("login", r),
     };
-    if let Some(r) = app.bad_claimed_origin("login", &accepted) {
-        return r;
-    }
     let server_us = started.elapsed().as_micros();
     let key_id = accepted.verified.key_id;
-    let Some(account) = lock(&app.accounts).get(&key_id).cloned() else {
+    let Some(account) = app.accounts().get(&key_id).cloned() else {
         return app.reject("login", Rejection::InvalidProof(Reason::UnknownKey));
     };
     app.log(
@@ -476,7 +516,9 @@ async fn login<const CHALLENGE: bool>(
 }
 
 /// Moves the account to a new key, possibly of another suite. Requires a
-/// server challenge (`Rotation` defaults to challenge mode).
+/// server challenge (`Rotation` defaults to challenge mode). With a
+/// cooling-off period the rotation is scheduled: the current key keeps
+/// working, and can cancel it, until it takes effect.
 async fn rotate(
     State(app): State<Arc<App>>,
     Extension(Started(started)): Extension<Started>,
@@ -487,11 +529,6 @@ async fn rotate(
         Ok(Rotation(r)) => r,
         Err(r) => return app.reject("rotate", r),
     };
-    for half in [&rotated.current, &rotated.next] {
-        if let Some(r) = app.bad_claimed_origin("rotate", half) {
-            return r;
-        }
-    }
     let server_us = started.elapsed().as_micros();
     let old_id = rotated.current.verified.key_id;
     let new_id = rotated.next.verified.key_id;
@@ -499,56 +536,126 @@ async fn rotate(
         app.log("rotate", "409", format!("proof valid, but {detail}"));
         (StatusCode::CONFLICT, Json(json!({ "error": "conflict" }))).into_response()
     };
-    let account = {
-        let mut accounts = lock(&app.accounts);
-        if accounts.contains_key(&new_id) {
+    let delay = app.rotation_delay_ms;
+    let (account, effective_at_ms) = {
+        let mut accounts = app.accounts();
+        let taken = accounts.contains_key(&new_id)
+            || accounts
+                .values()
+                .any(|a| a.pending.as_ref().is_some_and(|p| p.key_id == new_id));
+        if taken {
             drop(accounts);
-            return conflict("the new key already has an account");
+            return conflict("the new key already belongs to an account");
         }
         // The record must still be the one the proof was checked against.
-        let unchanged = accounts.get(&old_id).is_some_and(|a| {
+        let Some(account) = accounts.get_mut(&old_id).filter(|a| {
             a.public_key == rotated.current.public_key
                 && a.epoch.checked_add(1) == Some(rotated.next_epoch)
-        });
-        if !unchanged {
+        }) else {
             drop(accounts);
             return conflict("the account changed while the rotation was checked");
+        };
+        if account.pending.is_some() {
+            drop(accounts);
+            return conflict("a rotation is already pending for this account");
         }
-        let mut account = accounts.remove(&old_id).expect("checked above");
-        account.key_id = new_id;
-        account.public_key = rotated.next.public_key.clone();
-        account.epoch = rotated.next_epoch;
-        accounts.insert(new_id, account.clone());
-        account
+        let effective_at_ms = now_ms() + delay;
+        account.pending = Some(PendingRotation {
+            key_id: new_id,
+            public_key: rotated.next.public_key.clone(),
+            epoch: rotated.next_epoch,
+            effective_at_ms,
+        });
+        (account.clone(), effective_at_ms)
     };
-    // Sessions of the old key end with it.
-    lock(&app.sessions).retain(|_, (k, _)| *k != old_id);
     app.log(
         "rotate",
-        "200",
+        if delay == 0 { "200" } else { "202" },
         format!(
-            "{} moved from {} key {} to {} key {} at epoch {} ({server_us} us on the server)",
+            "{}: rotation from {} key {} to {} key {} at epoch {} scheduled; takes effect in {} s unless the current key cancels it ({server_us} us on the server)",
             account.name,
             rotated.current.public_key.suite().name(),
             hex(&old_id.0[..4]),
             rotated.next.public_key.suite().name(),
             hex(&new_id.0[..4]),
-            account.epoch,
+            rotated.next_epoch,
+            delay / 1000,
         ),
     );
-    let cookie = app.start_session(new_id);
     let proof = inspect(&rotated.next.envelope, &rotated.next, &headers, server_us);
-    (
-        [
-            (header::SET_COOKIE, cookie),
+    let mut response = if delay == 0 {
+        // Applied at once: the next read settles it; the session moves to
+        // the new key.
+        let account = app.accounts().get(&new_id).cloned().unwrap_or(account);
+        let cookie = app.start_session(new_id);
+        let mut r = Json(json!({ "account": account.json(), "effective_at_ms": effective_at_ms, "proof": proof }))
+            .into_response();
+        if let Ok(v) = header::HeaderValue::from_str(&cookie) {
+            r.headers_mut().insert(header::SET_COOKIE, v);
+        }
+        r
+    } else {
+        let mut r = Json(json!({ "account": account.json(), "effective_at_ms": effective_at_ms, "proof": proof }))
+            .into_response();
+        *r.status_mut() = StatusCode::ACCEPTED;
+        r
+    };
+    let headers_out = response.headers_mut();
+    headers_out.insert(
+        header::HeaderName::from_static("knossos-key-id"),
+        header::HeaderValue::from_str(&rotated.key_id_header())
+            .expect("hex is a valid header value"),
+    );
+    headers_out.insert(
+        header::HeaderName::from_static("knossos-rotation-delay-ms"),
+        header::HeaderValue::from(delay),
+    );
+    response
+}
+
+/// Cancels a pending rotation. Authorised by a request proof from the
+/// current key, bound to this endpoint, so neither a login proof nor the
+/// next key can be used for it.
+async fn cancel_rotation(
+    State(app): State<Arc<App>>,
+    signed: Result<SignedRequest, Rejection>,
+) -> Response {
+    let accepted = match signed {
+        Ok(s) => s.proof,
+        Err(r) => return app.reject("rotate-cancel", r),
+    };
+    let cancelled = {
+        let mut accounts = app.accounts();
+        accounts
+            .get_mut(&accepted.verified.key_id)
+            .and_then(|a| a.pending.take().map(|p| (a.name.clone(), p)))
+    };
+    match cancelled {
+        Some((name, p)) => {
+            app.log(
+                "rotate-cancel",
+                "200",
+                format!(
+                    "{name}: the current key cancelled the pending rotation to {} key {}",
+                    p.public_key.suite().name(),
+                    hex(&p.key_id.0[..4])
+                ),
+            );
+            Json(json!({ "cancelled": true })).into_response()
+        }
+        None => {
+            app.log(
+                "rotate-cancel",
+                "409",
+                "proof valid, but no rotation is pending",
+            );
             (
-                header::HeaderName::from_static("knossos-key-id"),
-                rotated.key_id_header(),
-            ),
-        ],
-        Json(json!({ "account": account.json(), "proof": proof })),
-    )
-        .into_response()
+                StatusCode::CONFLICT,
+                Json(json!({ "error": "nothing_pending" })),
+            )
+                .into_response()
+        }
+    }
 }
 
 async fn me(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
@@ -598,9 +705,6 @@ async fn transfer(
         Ok(s) => s,
         Err(r) => return app.reject("transfer", r),
     };
-    if let Some(r) = app.bad_claimed_origin("transfer", &accepted) {
-        return r;
-    }
     let server_us = started.elapsed().as_micros();
     // Only now, with the body proven to be what the key holder signed, is
     // it worth parsing.
@@ -618,7 +722,7 @@ async fn transfer(
     let to: String = t.to.trim().chars().take(MAX_NAME).collect();
     let key_id = accepted.verified.key_id;
     let account = {
-        let mut accounts = lock(&app.accounts);
+        let mut accounts = app.accounts();
         let Some(a) = accounts.get_mut(&key_id) else {
             drop(accounts);
             return app.reject("transfer", Rejection::InvalidProof(Reason::UnknownKey));
@@ -671,6 +775,7 @@ async fn guard(State(app): State<Arc<App>>, mut req: Request, next: Next) -> Res
             "/api/challenge" => "challenge",
             "/api/logout" => "logout",
             "/api/rotate" => "rotate",
+            "/api/rotate/cancel" => "rotate-cancel",
             _ => "post",
         };
         if let Some(r) = app.bad_origin(action, req.headers()) {
@@ -708,7 +813,7 @@ async fn events(State(app): State<Arc<App>>) -> Json<Value> {
         .collect();
     Json(json!({
         "events": list,
-        "accounts": lock(&app.accounts).len(),
+        "accounts": app.accounts().len(),
         "replay_cache_entries": app.verifier.cache().len(),
     }))
 }
@@ -718,6 +823,7 @@ struct Args {
     rp_id: String,
     origin: Option<String>,
     suites: Vec<Suite>,
+    rotation_delay_secs: u64,
 }
 
 fn args() -> Result<Args, String> {
@@ -726,6 +832,7 @@ fn args() -> Result<Args, String> {
         rp_id: "localhost".into(),
         origin: None,
         suites: Suite::ALL.to_vec(),
+        rotation_delay_secs: 10,
     };
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
@@ -734,6 +841,11 @@ fn args() -> Result<Args, String> {
             "--addr" => out.addr = value()?.parse().map_err(|e| format!("--addr: {e}"))?,
             "--rp-id" => out.rp_id = value()?,
             "--origin" => out.origin = Some(value()?),
+            "--rotation-delay-secs" => {
+                out.rotation_delay_secs = value()?
+                    .parse()
+                    .map_err(|e| format!("--rotation-delay-secs: {e}"))?;
+            }
             "--suites" => {
                 out.suites = value()?
                     .split(',')
@@ -745,7 +857,7 @@ fn args() -> Result<Args, String> {
             }
             "-h" | "--help" => {
                 return Err(
-                    "usage: knossos-demo [--addr 127.0.0.1:8080] [--rp-id localhost] [--origin http://localhost:8080] [--suites ed25519,p384,p384-mldsa44]".into(),
+                    "usage: knossos-demo [--addr 127.0.0.1:8080] [--rp-id localhost] [--origin http://localhost:8080] [--suites ed25519,p384,p384-mldsa44] [--rotation-delay-secs 10]".into(),
                 );
             }
             other => return Err(format!("unknown argument {other}")),
@@ -789,13 +901,15 @@ async fn main() {
             MemoryReplayCache::default(),
             ChallengeKey::generate().expect("operating system randomness"),
         )
-        .with_suites(&args.suites),
+        .with_suites(&args.suites)
+        .with_origins(&[&origin]),
         accounts: Mutex::default(),
         sessions: Mutex::default(),
         events: Mutex::default(),
         accounts_created: AtomicU64::new(0),
         registration_window: Mutex::default(),
         rotation_window: Mutex::default(),
+        rotation_delay_ms: args.rotation_delay_secs * 1000,
     });
     let router = Router::new()
         .route("/api/config", get(config))
@@ -807,6 +921,7 @@ async fn main() {
         .route("/api/me", get(me))
         .route("/api/logout", post(logout))
         .route("/api/rotate", post(rotate))
+        .route("/api/rotate/cancel", post(cancel_rotation))
         .route("/api/transfer", post(transfer))
         .route("/api/events", get(events))
         .route_layer(middleware::from_fn_with_state(app.clone(), guard))
