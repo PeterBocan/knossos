@@ -493,6 +493,7 @@ to native code everywhere else, so every platform runs the same implementation.
 | `knonos-wasm` | WASM build plus TypeScript SDK; browser key storage | Browsers, Node, edge runtimes |
 | `knonos-ffi` | C interface and generated Swift, Kotlin and Python bindings | iOS, Android, desktop, services |
 | `knonos-server` | Verifier, replay-cache interface with in-memory and Redis backends, HTTP middleware | Rust servers; Node through WASM |
+| `go/` | The same verifier pipeline in Go, on the standard library's Ed25519, ECDSA and ML-DSA; shares vectors, challenge format and Redis layout with `knonos-server` | Go servers |
 | `knonos-agent` | Root custody as a browser extension and a CLI | Desktop browsers, terminals |
 | `spec/` | Normative specification and JSON test vectors every implementation must pass | Documentation |
 

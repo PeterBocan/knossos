@@ -132,4 +132,4 @@ tagged.
 | --- | --- | --- |
 | A-1 | Hybrid suite 2: Ed25519 plus ML-DSA-44, both must verify; migration by rotation | Default next step |
 | A-2 | SNARK-based suite for anonymous membership or attribute proofs | Only if it becomes a requirement |
-| A-3 | Server libraries for more languages (Go, Node native, Python) | Integrator demand |
+| A-3 | Server libraries for more languages (Go done before 1.0; Node native, Python) | Integrator demand |

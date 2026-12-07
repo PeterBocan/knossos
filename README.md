@@ -30,6 +30,7 @@ protect real accounts.
 | `crates/knonos-wasm` | wasm-bindgen bindings for the browser |
 | `packages/client` | TypeScript SDK: non-extractable WebCrypto keys per algorithm, WebAssembly fallback signer in a worker for algorithms WebCrypto lacks, request proofs, bounded clock-skew retry |
 | `examples/demo` | Demo site: registration, login, challenge mode, signed requests, replay and tamper attempts |
+| `go/` | Go server library: all three suites, verifier pipeline, rotation, `net/http` helpers, Redis replay cache, and a Go port of the demo server. Passes the shared vectors and the browser tests. See [go/README.md](go/README.md) |
 | `knonos-ffi`, `knonos-agent` | Not started |
 
 ## Demo

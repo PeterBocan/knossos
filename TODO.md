@@ -120,3 +120,5 @@ Core functions done in `crates/knonos-core`.
 - [x] A-1 Hybrid suite: shipped before 1.0 as `0x03` (P-384 plus ML-DSA-44, not Ed25519, after the December 2026 advisory)
 - [ ] A-2 SNARK suite, only if anonymous or attribute proofs are required
 - [ ] A-3 Server libraries for more languages
+    - [x] Go (`go/`, 2026-12-07): core, server, Redis cache, demo port; shared vectors and three-browser tests pass; CI job
+    - [ ] Node native, Python
