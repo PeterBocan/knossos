@@ -1,8 +1,11 @@
 # Knossos
 
 A proof of concept for passwordless authentication by non-interactive proof
-of key possession. A user holds one 32-byte secret that never leaves their
-device; each site stores a public key and checks a proof sent in one request.
+of key possession. Each site stores only a public key and checks a proof sent
+in one request, so a leaked database holds nothing to crack and no third party
+takes part in a login. The prototype's browser client keeps one
+non-extractable key per site; the full design (see the paper) derives every
+site key from one root secret held by a trusted client.
 Proofs can be post-quantum: the default suite pairs ECDSA P-384 with
 ML-DSA-44 and needs both to verify.
 
@@ -51,7 +54,9 @@ to the host name). Then:
 3. Send a signed transfer, then replay it or tamper with it. The server log
    on the page shows why each rejected request failed.
 4. "Rotate key" moves the account to a new key, for example from Ed25519 to
-   the post-quantum hybrid.
+   the post-quantum hybrid. The rotation takes effect after a cooling-off
+   period (`--rotation-delay-secs`, default 10), during which the current key
+   keeps working and can cancel it.
 
 `?signer=wasm` in the URL uses the WebAssembly signer instead of WebCrypto.
 Starting the server with `--suites p384-mldsa44` makes the site refuse the
@@ -85,9 +90,9 @@ proofs. More in the whitepaper.
 
 | | `ed25519` | `p384` | `p384-mldsa44` |
 | --- | --- | --- | --- |
-| Login request with SDK metadata | 173 B | 205 B | 2625 B |
+| Login request with SDK metadata | 174 B | 206 B | 2626 B |
 | Verify on the server (AWS-LC for P-384) | 0.035 ms | 0.17 ms | 0.22 ms |
-| Prove in Chrome 158 | 0.2 / 0.4 ms | 2.9 / 3.4 ms | 3.6 / 4.4 ms |
-| Prove in Firefox 159 and WebKit 27.2 | under 1 / 1 ms | 3 / 5 ms | 4 / 10 ms |
+| Prove in Chrome 158 | 0.2 / 0.4 ms | 2.8 / 3.2 ms | 3.4 / 4.1 ms |
+| Prove in Firefox 159 and WebKit 27.2 | under 1 / 1 ms | 3 / 3 ms | 4 / 9 ms |
 
 The WebAssembly module is 136 kB compressed.
