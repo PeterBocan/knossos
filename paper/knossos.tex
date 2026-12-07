@@ -10,8 +10,9 @@
 \newcolumntype{Y}{>{\raggedright\arraybackslash}X}
 \newcolumntype{L}[1]{>{\raggedright\arraybackslash}p{#1}}
 \usepackage{float}
+\usepackage{needspace}
 \usepackage{tikz}
-\usetikzlibrary{arrows.meta,positioning}
+\usetikzlibrary{arrows.meta,positioning,fit}
 \usepackage[hidelinks]{hyperref}
 \usepackage{xurl}
 
@@ -248,7 +249,7 @@ instead of the client's clock. Challenge mode suits clients without a
 reliable clock and sensitive actions such as rotation. Which endpoints
 require it is the site's decision, never the client's.
 
-\paragraph{A signed request} authorises one HTTP request, for an API call
+\paragraph{A signed request} authorises one HTTP request (Figure~\ref{fig:request}), for an API call
 without a session or as a step-up for a sensitive action.
 \begin{enumerate}
   \item The client hashes the request's method, path with query, and body,
@@ -259,6 +260,31 @@ without a session or as a step-up for a sensitive action.
   verifies the proof against it. Any change to the method, path, query or
   body, and any replay, makes the request fail.
 \end{enumerate}
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[>=Stealth, every node/.style={font=\footnotesize}]
+  \node at (0,0) {\textbf{Client}};
+  \node at (7.4,0) {\textbf{Site}};
+  \draw[gray] (0,-0.3) -- (0,-6.6);
+  \draw[gray] (7.4,-0.3) -- (7.4,-6.6);
+  \node[align=right, anchor=east] at (-0.2,-1.0) {$d \gets \mathrm{H}(\mathit{method}, \mathit{target}, \mathit{body})$\\ $\pi \gets \mathrm{Sign}_x(M)$, $c = d$};
+  \draw[->, thick] (0,-1.9) -- node[above, align=center]{\texttt{POST /pay}, \texttt{\{"amount":10\}},\\\texttt{Authorization: Knossos} $\pi$} (7.4,-1.9);
+  \node[align=left, anchor=west] at (7.6,-2.1) {$d' \gets \mathrm{H}$(as received)\\verify $\pi$, $c = d'$\\nonce once; run it};
+  \draw[<-, thick] (0,-3.0) -- node[above]{\texttt{200}} (7.4,-3.0);
+  \draw[gray, dashed] (-3.6,-3.6) -- (10.8,-3.6);
+  \node[fill=white, font=\footnotesize, text=gray] at (3.7,-3.6) {an attacker who captured the request};
+  \draw[->, thick] (0,-4.4) -- node[above]{same $\pi$, body changed to \texttt{\{"amount":9000\}}} (7.4,-4.4);
+  \node[align=left, anchor=west] at (7.6,-4.4) {$d' \neq d$: \texttt{401}};
+  \draw[->, thick] (0,-5.5) -- node[above]{same $\pi$ and body, sent again} (7.4,-5.5);
+  \node[align=left, anchor=west] at (7.6,-5.5) {nonce seen: \texttt{401}};
+\end{tikzpicture}
+\caption{A signed request. Both sides compute the digest $d$ of method,
+target and body, the site from what it actually received, so a changed
+request no longer matches the signature, and an unchanged copy is a
+replay.}
+\label{fig:request}
+\end{figure}
 
 \paragraph{Rotation} moves an account to a new key, possibly of another
 suite, for example from Ed25519 to the post-quantum hybrid (Figure~\ref{fig:rotation}).
@@ -364,7 +390,35 @@ where $d$ is the P-384 secret scalar and the ML-DSA-44 key comes from
 $\mathrm{KeyGen\_internal}(\xi)$~\cite{fips204}. The suite byte in
 $\mathit{info}$ gives each suite an independent key; Ed25519 omits it, so keys
 derived before suites existed are unchanged. The prototype's browser keys
-are generated, not derived.
+are generated, not derived. Figure~\ref{fig:derive} shows the tree.
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[>=Stealth, every node/.style={font=\small},
+  box/.style={draw, rounded corners=2pt, align=center, inner sep=4pt},
+  lbl/.style={font=\footnotesize, text=gray, align=center}]
+  \node[box, fill=gray!15] (k) at (0,0) {root secret $k$\\32 bytes, never sent};
+  \node[box] (s1) at (-5.2,-2.4) {seed\\\texttt{bank.com}, $e=0$, \texttt{0x03}};
+  \node[box] (s2) at (0,-2.4) {seed\\\texttt{mail.com}, $e=0$, \texttt{0x01}};
+  \node[box] (s3) at (5.2,-2.4) {seed\\\texttt{bank.com}, $e=1$, \texttt{0x03}};
+  \foreach \t in {s1,s2,s3} \draw[->] (k) -- (\t);
+  \node[lbl, fill=white, inner sep=2pt] at (0,-1.25) {HKDF-SHA-512 with $\mathit{info} = (\mathit{rp}, e, s)$};
+  \node[box] (p) at (-6.6,-4.8) {P-384 key\\$d$, $X_{\mathrm{ec}}$};
+  \node[box] (q) at (-3.8,-4.8) {ML-DSA-44 key\\from $\xi$};
+  \draw[->] (s1) -- node[lbl, left]{HMAC} (p);
+  \draw[->] (s1) -- node[lbl, right]{HMAC} (q);
+  \node[box] (e) at (0,-4.8) {Ed25519 key\\seed $=$ secret key};
+  \draw[->] (s2) -- (e);
+  \node[lbl] at (5.2,-4.2) {the next key after a rotation;\\same shape as \texttt{bank.com}, $e=0$};
+  \node[lbl] at (-5.2,-5.9) {site stores $X = X_{\mathrm{ec}} \cat X_{\mathrm{pq}}$};
+  \node[lbl] at (0,-5.9) {site stores $X$};
+\end{tikzpicture}
+\caption{Key derivation in the root-secret client. Every site, generation and
+suite gets an independent seed, so the public keys sites store cannot be
+linked to each other or to $k$; the hybrid suite derives its two halves under
+separate labels.}
+\label{fig:derive}
+\end{figure}
 
 \subsection{Transcript and envelope}
 Every proof is a signature over the transcript
@@ -390,6 +444,7 @@ signed origin in $\mathit{md}$ to be one it serves (scheme, host and port, as
 a browser serialises an origin), so a proof made for \texttt{http://} or for
 another port of the same host is refused.
 
+\needspace{12\baselineskip}
 \subsection{Suites}
 \label{sec:suites}
 
@@ -669,6 +724,40 @@ the origin it loaded, isolates sites from each other, stores credentials in
 the operating system's keystore, synchronises them between a user's devices,
 and can show prompts that page script cannot draw or dismiss. WebAuthn
 showed that browsers will take on exactly this role for passkeys.
+Figure~\ref{fig:trust} contrasts the prototype with such a browser.
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[>=Stealth, every node/.style={font=\small},
+  box/.style={draw, rounded corners=2pt, align=center, inner sep=4pt},
+  zone/.style={draw, dashed, rounded corners=4pt, inner sep=7pt},
+  lbl/.style={font=\footnotesize, align=center}]
+  % Prototype.
+  \node[font=\small\bfseries] at (-4.2,0.6) {Prototype};
+  \node[box] (js1) at (-4.2,-0.4) {page script\\(site's, or injected)};
+  \node[box, fill=red!8] (wc) at (-6.0,-2.6) {WebCrypto key\\non-extractable};
+  \node[box, fill=red!8] (wk) at (-2.4,-2.6) {worker:\\sealed ML-DSA seed};
+  \draw[->] (js1) -- node[lbl, left, pos=0.45]{sign anything} (wc);
+  \draw[->] (js1) -- node[lbl, right, pos=0.45]{sign, or unseal} (wk);
+  \node[zone, fit=(js1)(wc)(wk)] (z1) {};
+  \node[lbl, anchor=north] at (z1.south) {the site's origin};
+  % Browser-built client.
+  \node[font=\small\bfseries] at (4.2,0.6) {Built into the browser};
+  \node[box] (js2) at (4.2,-0.4) {page script\\(site's, or injected)};
+  \node[zone, fit=(js2)] (z2) {};
+  \node[box, fill=green!8] (api) at (4.2,-2.6) {browser client: root $k$,\\derivation, presence prompt};
+  \draw[->] (z2.south) -- node[lbl, right, xshift=2pt]{purpose, challenge\\or request digest} (api);
+  \node[box] (ks) at (4.2,-4.1) {platform keystore};
+  \draw[<->] (api) -- (ks);
+  \draw[gray] (0,0.8) -- (0,-4.5);
+\end{tikzpicture}
+\caption{Where keys live. In the prototype any script in the site's page can
+ask its keys to sign anything, and can unseal the WebAssembly-held ML-DSA
+seed. Built into the browser, page script only names a purpose; the browser
+holds the root, derives the site key from the origin it loaded, and asks for
+the user's presence before rotations and sensitive requests.}
+\label{fig:trust}
+\end{figure}
 
 \paragraph{Shape.} The browser would hold the root secret, sealed by the
 platform keystore where one exists, and derive each site key from the origin
