@@ -21,6 +21,7 @@
       <h2 id="identity-h"><span class="step">1</span> This browser's identity</h2>
       <p class="muted">A key for <code id="rp-id">…</code> only. It never leaves this browser, and other sites get nothing they can link.</p>
       <dl class="facts" id="key-facts" hidden>
+        <dt>Suite</dt><dd id="key-suite"></dd>
         <dt>Stored in</dt><dd id="key-storage"></dd>
         <dt>Key ID</dt><dd><code id="key-id"></code></dd>
         <dt>Public key</dt><dd><code id="key-pub" class="wrapcode"></code></dd>
@@ -29,6 +30,13 @@
       <p id="no-key" class="empty">No identity yet.</p>
       <div class="row">
         <button id="create-key" class="primary">Create identity</button>
+        <label class="check" id="suite-pick">Suite
+          <select id="suite">
+            <option value="p384-mldsa44">P-384 + ML-DSA-44 (post-quantum hybrid)</option>
+            <option value="p384">ECDSA P-384</option>
+            <option value="ed25519">Ed25519</option>
+          </select>
+        </label>
         <label class="check"><input type="checkbox" id="prefer-wasm"> Use the WebAssembly signer</label>
         <button id="forget-key" class="danger" hidden>Forget identity</button>
       </div>

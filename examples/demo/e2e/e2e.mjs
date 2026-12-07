@@ -1,5 +1,6 @@
-// Drives the demo in Chrome: both signers, challenge mode, replay and
-// tampering, clock-skew recovery and proving time. Start the demo first.
+// Drives the demo in a browser: every suite, both signers, challenge mode,
+// replay and tampering, clock-skew recovery, keys stored by SDK 0.1, and
+// proving time. Start the demo first.
 //
 //   cd examples/demo/e2e && npm install && node e2e.mjs
 //
@@ -77,11 +78,14 @@ async function flow(label, query, initScript) {
   await p.click("#login");
   await p.waitForSelector("#signed-in:not([hidden])");
   await p.screenshot({ path: new URL(`./${BROWSER}-${label}.png`, import.meta.url).pathname, fullPage: true });
-  results.push({ label, storage, regSize, loginSize, proveMs: proveMs.toFixed(2), log: log.split("\n").length });
+  const suite = await p.evaluate(() => window.knonos.key.suite);
+  results.push({ label, suite, storage: storage.replace(/ \(.*?\)/g, ""), regSize, loginSize, proveMs: proveMs.toFixed(2) });
   await ctx.close();
 }
 
 await flow("webcrypto", "");
+await flow("p384", "?suite=p384");
+await flow("ed25519", "?suite=ed25519");
 await flow("wasm", "?signer=wasm");
 // A client clock five minutes fast: the SDK must recover from clock_skew.
 await flow("skewed-clock", "", () => {
@@ -160,8 +164,47 @@ await flow("skewed-clock", "", () => {
   await ctx.close();
 }
 
-// Proving time over many proofs, both signers.
-for (const q of ["", "?signer=wasm"]) {
+// A key stored by SDK 0.1 (Ed25519, no suite field) still loads and logs in.
+{
+  const ctx = await browser.newContext();
+  const p = await page(ctx);
+  await p.evaluate(async () => {
+    const pair = await crypto.subtle.generateKey({ name: "Ed25519" }, false, ["sign", "verify"]);
+    const publicKey = new Uint8Array(await crypto.subtle.exportKey("raw", pair.publicKey));
+    const db = await new Promise((res, rej) => {
+      const r = indexedDB.open("knonos", 1);
+      r.onsuccess = () => res(r.result);
+      r.onerror = () => rej(r.error);
+    });
+    await new Promise((res, rej) => {
+      const t = db.transaction("keys", "readwrite");
+      t.objectStore("keys").put({
+        rpId: location.hostname,
+        storage: "webcrypto",
+        privateKey: pair.privateKey,
+        publicKey,
+        deviceId: crypto.getRandomValues(new Uint8Array(16)),
+        createdAt: Date.now(),
+      });
+      t.oncomplete = res;
+      t.onerror = () => rej(t.error);
+    });
+    db.close();
+  });
+  await p.reload();
+  await p.waitForFunction(() => document.body.dataset.ready === "true");
+  assert.equal(await p.evaluate(() => window.knonos.key.suite), "ed25519");
+  await p.click("#register");
+  await p.waitForSelector("#signed-in:not([hidden])");
+  await p.click("#logout");
+  await p.click("#login");
+  await p.waitForSelector("#signed-in:not([hidden])");
+  results.push({ label: "SDK 0.1 key", status: "loaded as ed25519, registered and logged in" });
+  await ctx.close();
+}
+
+// Proving time over many proofs, every suite and both signers.
+for (const q of ["?suite=ed25519", "?suite=p384", "", "?suite=ed25519&signer=wasm", "?suite=p384&signer=wasm", "?signer=wasm"]) {
   const ctx = await browser.newContext();
   const p = await page(ctx, q);
   await p.click("#create-key");
@@ -173,9 +216,13 @@ for (const q of ["", "?signer=wasm"]) {
       xs.push(window.knonos.lastProof.proveMs);
     }
     xs.sort((a, b) => a - b);
-    return { median: xs[150], p99: xs[296], storage: window.knonos.key.storage };
+    return { median: xs[150], p99: xs[296], storage: window.knonos.key.storage, suite: window.knonos.key.suite };
   });
-  results.push({ label: `prove x300 ${t.storage}`, median_ms: t.median.toFixed(3), p99_ms: t.p99.toFixed(3) });
+  results.push({
+    label: `prove x300 ${t.suite} ${t.storage}`,
+    median_ms: t.median.toFixed(3),
+    p99_ms: t.p99.toFixed(3),
+  });
   await ctx.close();
 }
 

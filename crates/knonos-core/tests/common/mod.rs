@@ -1,6 +1,7 @@
 //! Helpers shared by the integration tests.
 #![allow(dead_code)]
 
+use knonos_core::envelope::Suite;
 use knonos_core::{
     Error, Signer,
     envelope::{Envelope, ProofType},
@@ -18,7 +19,7 @@ impl Signer for Deterministic {
     fn public_key(&self) -> &PublicKey {
         self.0.public_key()
     }
-    fn sign(&self, message: &[u8]) -> Result<[u8; 64], Error> {
+    fn sign(&self, message: &[u8]) -> Result<Vec<u8>, Error> {
         Ok(self.0.sign_deterministic(message))
     }
 }
@@ -28,7 +29,7 @@ pub fn rp() -> RpId {
 }
 
 pub fn key() -> Deterministic {
-    Deterministic(RootSecret::from_bytes([0x42; 32]).derive_site_key(&rp(), 0))
+    Deterministic(RootSecret::from_bytes([0x42; 32]).derive_site_key(Suite::Ed25519, &rp(), 0))
 }
 
 pub fn input<'a>(

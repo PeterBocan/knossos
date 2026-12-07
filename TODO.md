@@ -13,7 +13,7 @@ These block the specification freeze.
 - [ ] D-4 Is `rp_id` the registrable domain or the full origin?
 - [ ] D-5 Is losing a persona with no backup acceptable, or must sites offer a fallback?
 - [ ] D-6 Confirm defaults: 30-second freshness window, 1 kB metadata cap
-- [ ] D-7 Does hybrid post-quantum suite 2 ship with 1.0 or after?
+- [x] D-7 Does a hybrid post-quantum suite ship with 1.0 or after? Decided 2026-12-07 after the NSA advisory: with 1.0, as suite `0x03` (ECDSA P-384 + ML-DSA-44), default for new keys; Ed25519 (`0x01`) kept, ECDSA P-384 (`0x02`) added. DESIGN.md section 4.1
 - [ ] D-8 Open source or not, and which licence?
 
 ## Phase 0: Specification
@@ -26,9 +26,10 @@ These block the specification freeze.
 - [x] P0-4 Specify the request digest (`context`) and the form-field and header carriers
 - [x] P0-5 Specify challenge mode (spec section 6.4)
 - [ ] P0-6 Confirm the proof-system comparison figures against primary sources
-- [ ] P0-7 Build the Ed25519 keystore support matrix (WebCrypto, Android Keystore)
+- [ ] P0-7 Build the keystore support matrix for Ed25519, P-384 and ML-DSA-44 (WebCrypto, Keychain/Secure Enclave, Android Keystore)
+    - [x] Desktop WebCrypto, 2026-12-07: Ed25519 and P-384 in Chrome 158, Firefox 159, WebKit 27.2; ML-DSA-44 in Chrome only; Ed448 in none
 - [ ] P0-8 Set up the Rust workspace, continuous integration and licence
-    - [x] Workspace and GitHub Actions workflow (test on 3 OSes, fmt, clippy, MSRV 1.85, wasm32 build); not yet run on GitHub
+    - [x] Workspace and GitHub Actions workflow (test on 3 OSes, fmt, clippy, MSRV 1.87, wasm32 build); not yet run on GitHub
     - [ ] Licence, after D-8
 - [ ] P0-9 Book an audit window
 - [ ] Gate: spec and threat model frozen
@@ -52,7 +53,14 @@ Core functions done in `crates/knonos-core`.
     - [x] Native benchmark example; smoke run in CI
     - [x] One-off WASM measurement in Node (32 µs prove, 91 µs verify, 94 kB gzip)
     - [ ] Fail CI when a threshold is exceeded; keep a WASM benchmark in the repo
-- [ ] Rotation request wire layout and the new key's own proof of possession (spec section 8; needed by P3-8)
+- [ ] Rotation request wire layout and the new key's own proof of possession (spec section 8; needed by P3-8). Now also the path from Ed25519 to a post-quantum suite, so it is more urgent; the rotate context already names the next key's suite
+- [x] Suites `0x02` ECDSA P-384 and `0x03` P-384 + ML-DSA-44: core, vectors, server suite policy, WASM, SDK, demo, three-browser tests (2026-12-07)
+    - [ ] Review the `ml-dsa` crate (0.1.x, unaudited) or switch to an audited implementation when one exists for Rust
+    - [ ] P-384 verification throughput: about 5,800 per second per core with AWS-LC, below the 10,000 threshold; decide whether to accept or change the threshold for P-384 suites
+    - [ ] CI: `aws-lc` needs a C compiler, and on Windows possibly NASM; confirm the test matrix builds
+    - [ ] MSRV raised to 1.87 by `ml-dsa` and `crypto-bigint`; not yet tested locally
+    - [ ] Rotation (P3-8) must apply the verifier's suite policy to the next key, not only to the proof
+    - [ ] wasm-bindgen copies seeds and entropy into the WASM heap and frees them without zeroing; zero the buffers (pre-existing, now covers P-384 and ML-DSA seeds)
 - [x] Address the first security review: own `s < l` check, context checked per proof type, `#[must_use]` verify result with replay key, HKDF intermediates erased, unambiguous request digest, redacted metadata `Debug`
 - [ ] Gate: vectors pass, performance thresholds met
 
@@ -106,6 +114,6 @@ Core functions done in `crates/knonos-core`.
 
 ## After 1.0
 
-- [ ] A-1 Hybrid suite 2 (Ed25519 plus ML-DSA-44)
+- [x] A-1 Hybrid suite: shipped before 1.0 as `0x03` (P-384 plus ML-DSA-44, not Ed25519, after the December 2026 advisory)
 - [ ] A-2 SNARK suite, only if anonymous or attribute proofs are required
 - [ ] A-3 Server libraries for more languages

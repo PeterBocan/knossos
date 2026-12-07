@@ -5,6 +5,8 @@
 //!
 //! - [`identity`]: the root secret, per-site key derivation, public keys and
 //!   key identifiers.
+//! - [`envelope::Suite`]: the three proof systems: Ed25519, ECDSA P-384, and
+//!   ECDSA P-384 together with ML-DSA-44 (post-quantum).
 //! - [`metadata`]: the request metadata map and its deterministic CBOR codec.
 //! - [`envelope`]: the fixed-layout proof envelope and the registration
 //!   request.
@@ -25,12 +27,13 @@
 //!     metadata::Metadata,
 //!     prove::{ProofInput, register},
 //!     verify::{VerifyInput, verify_registration},
-//!     envelope::ProofType,
+//!     envelope::{ProofType, Suite},
 //! };
 //!
 //! let root = RootSecret::from_bytes([7u8; 32]);
 //! let rp_id = RpId::new("example.com")?;
-//! let site_key = root.derive_site_key(&rp_id, 0);
+//! // P-384 + ML-DSA-44: both signatures must verify.
+//! let site_key = root.derive_site_key(Suite::P384MlDsa44, &rp_id, 0);
 //!
 //! let metadata = Metadata::default();
 //! let registration = register(

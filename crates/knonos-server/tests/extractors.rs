@@ -88,7 +88,11 @@ fn router() -> Router {
 }
 
 fn key() -> SiteKey {
-    RootSecret::from_bytes([0x42; 32]).derive_site_key(&rp(), 0)
+    RootSecret::from_bytes([0x42; 32]).derive_site_key(
+        knonos_core::envelope::Suite::P384MlDsa44,
+        &rp(),
+        0,
+    )
 }
 
 fn wire(kind: ProofType, nonce: u8, ctx: &[u8]) -> String {

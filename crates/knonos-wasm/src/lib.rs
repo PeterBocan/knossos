@@ -1,23 +1,30 @@
 //! WebAssembly bindings for `knonos-core`, used by the browser SDK.
 //!
-//! Signing is split in two so that the key can stay inside `WebCrypto`:
-//! [`prepare`] builds the transcript, the SDK signs it with a
-//! non-extractable Ed25519 key, and [`PreparedProof::finish`] checks the
-//! signature and produces the envelope. [`WasmKey`] is the fallback signer
-//! for browsers without `WebCrypto` Ed25519.
+//! Signing is split in two so that keys can stay inside `WebCrypto`:
+//! [`prepare`] builds the transcript, the SDK signs it with non-extractable
+//! keys, and [`PreparedProof::finish`] checks the proof and produces the
+//! envelope. [`WasmKey`] is the fallback signer for an algorithm the
+//! browser's `WebCrypto` lacks (Ed25519 in older browsers, ML-DSA-44 in all
+//! but Chromium).
+//!
+//! Suites are named as in [`Suite::name`]: `ed25519`, `p384` and
+//! `p384-mldsa44`. A hybrid proof is the P-384 signature followed by the
+//! ML-DSA-44 signature, each over the same transcript.
 //!
 //! Randomness comes from the caller (`crypto.getRandomValues`), so the
 //! module has no imports beyond what wasm-bindgen generates.
 
 use knonos_core::{
-    envelope::ProofType,
+    envelope::{ProofType, Suite},
     identity::{PublicKey, RpId, SiteKey},
     metadata::{Metadata, Platform},
     prove::{self, Prepared, ProofInput},
     transcript,
 };
+use ml_dsa::{ExpandedSigningKey, MlDsa44};
+use p384::ecdsa::VerifyingKey as P384Key;
 use wasm_bindgen::prelude::*;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 fn js_err(e: knonos_core::Error) -> JsError {
     JsError::new(&e.to_string())
@@ -27,6 +34,10 @@ fn array<const N: usize>(bytes: &[u8], what: &str) -> Result<[u8; N], JsError> {
     bytes
         .try_into()
         .map_err(|_| JsError::new(&format!("{what} must be {N} bytes")))
+}
+
+fn suite(name: &str) -> Result<Suite, JsError> {
+    Suite::from_name(name).map_err(|_| JsError::new("unknown suite"))
 }
 
 fn proof_type(name: &str) -> Result<ProofType, JsError> {
@@ -132,7 +143,8 @@ impl PreparedProof {
 
 #[wasm_bindgen]
 impl PreparedProof {
-    /// The bytes to sign with plain Ed25519.
+    /// The bytes to sign: with Ed25519 (RFC 8032), ECDSA P-384 with
+    /// SHA-384, and ML-DSA-44 with an empty context, as the suite requires.
     ///
     /// # Errors
     ///
@@ -144,27 +156,39 @@ impl PreparedProof {
             .ok_or_else(|| JsError::new("proof already finished"))
     }
 
-    /// Checks the 64-byte signature and returns the encoded envelope.
+    /// The suite name.
     ///
     /// # Errors
     ///
-    /// If the signature is malformed or does not verify.
-    pub fn finish(&mut self, signature: &[u8]) -> Result<Vec<u8>, JsError> {
-        let sig = array(signature, "signature")?;
-        Ok(self.take()?.finish(sig).map_err(js_err)?.encode())
+    /// If the proof was already finished.
+    pub fn suite(&self) -> Result<String, JsError> {
+        self.inner
+            .as_ref()
+            .map(|p| p.suite().name().into())
+            .ok_or_else(|| JsError::new("proof already finished"))
     }
 
-    /// Like `finish`, for registration: returns the public key followed by
-    /// the envelope.
+    /// Checks the proof (for the hybrid suite, the P-384 signature followed
+    /// by the ML-DSA-44 signature) and returns the encoded envelope. A
+    /// high-`s` ECDSA signature from `WebCrypto` is normalised first.
+    ///
+    /// # Errors
+    ///
+    /// If the proof is malformed or does not verify.
+    pub fn finish(&mut self, proof: &[u8]) -> Result<Vec<u8>, JsError> {
+        Ok(self.take()?.finish(proof).map_err(js_err)?.encode())
+    }
+
+    /// Like `finish`, for registration: returns the envelope followed by
+    /// the public key.
     ///
     /// # Errors
     ///
     /// If this is not a registration proof, or as for `finish`.
-    pub fn finish_registration(&mut self, signature: &[u8]) -> Result<Vec<u8>, JsError> {
-        let sig = array(signature, "signature")?;
+    pub fn finish_registration(&mut self, proof: &[u8]) -> Result<Vec<u8>, JsError> {
         Ok(self
             .take()?
-            .finish_registration(sig)
+            .finish_registration(proof)
             .map_err(js_err)?
             .encode())
     }
@@ -172,16 +196,19 @@ impl PreparedProof {
 
 /// Builds the transcript for a proof.
 ///
-/// `kind` is `register`, `authenticate`, `request` or `rotate`. `context` is
-/// empty except for request and rotation proofs.
+/// `kind` is `register`, `authenticate`, `request` or `rotate`. `suite` is
+/// `ed25519`, `p384` or `p384-mldsa44`, and `public_key` that suite's
+/// encoding. `context` is empty except for request and rotation proofs.
 ///
 /// # Errors
 ///
 /// If any input is malformed, or the context does not suit the proof type.
 #[wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
 pub fn prepare(
     kind: &str,
     rp_id: &str,
+    suite_name: &str,
     public_key: &[u8],
     timestamp_ms: f64,
     nonce: &[u8],
@@ -189,7 +216,7 @@ pub fn prepare(
     context: &[u8],
 ) -> Result<PreparedProof, JsError> {
     let rp_id = RpId::new(rp_id).map_err(js_err)?;
-    let public_key = PublicKey::from_bytes(&array(public_key, "public key")?).map_err(js_err)?;
+    let public_key = PublicKey::from_bytes(suite(suite_name)?, public_key).map_err(js_err)?;
     let prepared = prove::prepare(
         &public_key,
         &ProofInput {
@@ -220,15 +247,27 @@ pub fn request_context(method: &str, target: &str, body: &[u8]) -> Result<Vec<u8
         .map_err(js_err)
 }
 
-/// The 16-byte key identifier for a public key.
+/// The 16-byte key identifier for a `suite` public key.
 ///
 /// # Errors
 ///
-/// If the key is malformed or weak.
+/// If the suite is unknown or the key is malformed or weak.
 #[wasm_bindgen]
-pub fn key_id(public_key: &[u8]) -> Result<Vec<u8>, JsError> {
-    let pk = PublicKey::from_bytes(&array(public_key, "public key")?).map_err(js_err)?;
+pub fn key_id(suite_name: &str, public_key: &[u8]) -> Result<Vec<u8>, JsError> {
+    let pk = PublicKey::from_bytes(suite(suite_name)?, public_key).map_err(js_err)?;
     Ok(pk.key_id().0.to_vec())
+}
+
+/// The 49-byte compressed form of a P-384 public key, from the 97-byte
+/// uncompressed form `WebCrypto` exports as `raw`.
+///
+/// # Errors
+///
+/// If the bytes are not a point on P-384.
+#[wasm_bindgen]
+pub fn p384_compress(sec1: &[u8]) -> Result<Vec<u8>, JsError> {
+    let key = P384Key::from_sec1_bytes(sec1).map_err(|_| JsError::new("invalid P-384 key"))?;
+    Ok(key.to_sec1_point(true).as_bytes().to_vec())
 }
 
 /// Checks that `rp_id` is a valid relying-party identifier.
@@ -241,43 +280,77 @@ pub fn check_rp_id(rp_id: &str) -> Result<(), JsError> {
     RpId::new(rp_id).map(|_| ()).map_err(js_err)
 }
 
-/// A site key held in WebAssembly memory: the fallback for browsers whose
-/// `WebCrypto` lacks Ed25519. Call `free()` when done; the key is erased then.
+/// One algorithm's key held in WebAssembly memory: the fallback for an
+/// algorithm the browser's `WebCrypto` lacks. Call `free()` when done; the
+/// key is erased then.
 #[wasm_bindgen]
 pub struct WasmKey {
-    key: SiteKey,
+    inner: Key,
+}
+
+enum Key {
+    /// Ed25519 or ECDSA P-384, as a one-algorithm site key.
+    Site(Box<SiteKey>),
+    /// ML-DSA-44, the post-quantum half of the hybrid suite.
+    MlDsa44(Box<ExpandedSigningKey<MlDsa44>>, Vec<u8>),
 }
 
 #[wasm_bindgen]
 impl WasmKey {
-    /// A key from a 32-byte seed taken from `crypto.getRandomValues`.
+    /// A key for `algorithm` (`ed25519`, `p384` or `ml-dsa-44`) from 32
+    /// random bytes taken from `crypto.getRandomValues`. For ML-DSA-44 the
+    /// bytes are the key-generation seed ξ of FIPS 204.
     ///
     /// # Errors
     ///
-    /// If the seed is not 32 bytes.
+    /// If the algorithm is unknown or the seed is not 32 bytes.
     #[wasm_bindgen(js_name = fromSeed)]
-    pub fn from_seed(seed: &[u8]) -> Result<WasmKey, JsError> {
+    pub fn from_seed(algorithm: &str, seed: &[u8]) -> Result<WasmKey, JsError> {
         let seed = Zeroizing::new(array::<32>(seed, "seed")?);
-        Ok(Self {
-            key: SiteKey::from_seed(&seed),
-        })
+        let inner = match algorithm {
+            "ed25519" => Key::Site(Box::new(SiteKey::from_seed(Suite::Ed25519, &seed))),
+            "p384" => Key::Site(Box::new(SiteKey::from_seed(Suite::EcdsaP384, &seed))),
+            "ml-dsa-44" => {
+                let mut xi = ml_dsa::Seed::default();
+                xi.copy_from_slice(&seed[..]);
+                let key = Box::new(ExpandedSigningKey::<MlDsa44>::from_seed(&xi));
+                xi.zeroize();
+                let public = key.verifying_key().encode().to_vec();
+                Key::MlDsa44(key, public)
+            }
+            _ => return Err(JsError::new("unknown algorithm")),
+        };
+        Ok(Self { inner })
     }
 
-    /// The 32-byte public key.
+    /// The public key: 32 bytes for Ed25519, 49 (compressed) for P-384,
+    /// 1312 for ML-DSA-44.
     #[wasm_bindgen(js_name = publicKey)]
     #[must_use]
     pub fn public_key(&self) -> Vec<u8> {
-        self.key.public_key().as_bytes().to_vec()
+        match &self.inner {
+            Key::Site(k) => k.public_key().as_bytes().to_vec(),
+            Key::MlDsa44(_, public) => public.clone(),
+        }
     }
 
-    /// Signs a transcript with a hedged nonce; `entropy` is 32 fresh random
-    /// bytes.
+    /// Signs a transcript, hedged with `entropy`, 32 fresh random bytes.
     ///
     /// # Errors
     ///
     /// If `entropy` is not 32 bytes.
     pub fn sign(&self, transcript: &[u8], entropy: &[u8]) -> Result<Vec<u8>, JsError> {
         let entropy = Zeroizing::new(array::<32>(entropy, "entropy")?);
-        Ok(self.key.sign_hedged(transcript, &entropy).to_vec())
+        Ok(match &self.inner {
+            Key::Site(k) => k.sign_hedged(transcript, &entropy),
+            Key::MlDsa44(k, _) => {
+                let mut rnd = ml_dsa::B32::default();
+                rnd.copy_from_slice(&entropy[..]);
+                // ML-DSA.Sign with an empty context string.
+                let sig = k.sign_internal(&[&[0u8, 0u8], transcript], &rnd);
+                rnd.zeroize();
+                sig.encode().to_vec()
+            }
+        })
     }
 }

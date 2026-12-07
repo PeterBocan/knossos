@@ -1,19 +1,23 @@
 # Knonos: Zero-Knowledge Non-Interactive Authentication Protocol
 
-Design document. As of 2026-11-29. Living copy with drawings and comments:
+Design document. As of 2026-11-29; proof suites revised 2026-12-07 (section 4.1). Living copy with drawings and comments:
 https://claude.ai/artifact/QZTFiVF7voKaPDXxDxu72p
 
 Related files: [PLAN.md](PLAN.md) (work breakdown), [TODO.md](TODO.md) (task checklist).
 
 ## 1. Summary
 
-Knonos replaces passwords with a 108-byte non-interactive zero-knowledge proof
-that the client knows a secret key, sent in one round trip.
+Knonos replaces passwords with a non-interactive proof that the client knows a
+secret key, sent in one round trip.
 
-The proof is a Schnorr proof of knowledge of a discrete logarithm, made
-non-interactive with the Fiat-Shamir transform. It is encoded to be
-byte-compatible with Ed25519, so audited libraries and platform keystores can
-produce and verify it.
+The proof system is chosen per key by a suite byte. Suite `0x01` is a Schnorr
+proof of knowledge of a discrete logarithm, made non-interactive with the
+Fiat-Shamir transform and byte-compatible with Ed25519 (108 bytes). Suite
+`0x02` is ECDSA over P-384 (140 bytes). Suite `0x03`, the default for new keys,
+pairs ECDSA P-384 with the post-quantum ML-DSA-44 over the same transcript and
+needs both to verify (about 2.6 kB). Each is built from standard algorithms
+that audited libraries and platform keystores can produce and verify. Section
+4.1 explains why there are three.
 
 Each user holds one 32-byte root secret that never leaves their environment. A
 separate key is derived from it for every website, so sites cannot link a user
@@ -23,10 +27,10 @@ bookkeeping, nothing secret.
 | Property | Target | Design |
 | --- | --- | --- |
 | Round trips to authenticate | 1 (2 at most) | 1 by default; 2 in optional challenge mode |
-| Proof size | units of kilobytes | 108 bytes plus metadata, capped at 1 kB |
-| Verifier storage per user | units of kilobytes | about 80 bytes |
-| Client proving time | under 100 ms | under 1 ms expected, WASM or native |
-| Server verification time | under 100 ms | under 1 ms expected |
+| Proof size | units of kilobytes | 108 B (Ed25519), 140 B (P-384) or 2.6 kB (hybrid), plus metadata capped at 1 kB |
+| Verifier storage per user | units of kilobytes | about 80 bytes, or about 1.4 kB for the hybrid |
+| Client proving time | under 100 ms | measured 0.1 to 4 ms median in desktop browsers |
+| Server verification time | under 100 ms | measured 0.04 to 0.23 ms native |
 | Server-side secrets | none | none; a database leak yields public keys only |
 
 Timing and size figures for other proof systems in this document are estimates
@@ -71,7 +75,8 @@ against network, server-side and phishing adversaries.
 | Phishing site | Tricks the user into authenticating to a look-alike origin | Receives a proof bound to its own origin and a different derived key; useless at the real site |
 | Malicious or colluding sites | Compare stored records to track a user | Per-site keys are unlinkable without the root secret |
 | Script injected into the page (XSS) | Runs code in the site's origin | Can request proofs while it runs; cannot export a non-extractable key. See section 8 |
-| Quantum adversary | Solves discrete logarithms | Breaks suite 1; the planned hybrid suite covers it. Recorded proofs have no later value, so migration is not urgent |
+| Quantum adversary | Solves discrete logarithms | Breaks suites `0x01` and `0x02`; suite `0x03` also needs ML-DSA-44 broken. Recorded proofs have no later value, but a stored public key lets a future attacker forge proofs, so keys must move before then |
+| Classical advance against elliptic curves | Solves discrete logarithms on some curves faster than believed | See section 4.1. Suite `0x03` survives a break of P-384 alone |
 
 ### Trust assumptions
 
@@ -95,14 +100,53 @@ it is needed for the stated requirements.
 
 | System | Proof size | Client proving (WASM) | Verifier state | Setup | Verdict |
 | --- | --- | --- | --- | --- | --- |
-| Schnorr NIZK (Ed25519-compatible) | 64 B | under 1 ms | 32 B key | none | Chosen for suite 1 |
+| Schnorr NIZK (Ed25519-compatible) | 64 B | 0.1 ms | 32 B key | none | Suite `0x01` |
+| ECDSA P-384 | 96 B | 2.6 ms (0.4 ms of it signing) | 49 B key | none | Suite `0x02`, and half of `0x03` |
 | Groth16 SNARK | 128 to 192 B | 100s of ms to seconds | key of about 1 kB, shared | trusted, per circuit | Only if richer statements are needed |
 | PLONK-family SNARK | 0.4 to 1 kB | seconds | key of about 1 kB, shared | universal | Same, with easier setup |
 | Bulletproofs | 0.7 to 1.5 kB | 10s to 100s of ms | none | none | Slow verification; no benefit here |
 | STARK | 40 to 200 kB | seconds | none | none | Exceeds the size budget |
-| ML-DSA-44 (post-quantum signature) | 2.4 kB | about 1 ms | 1.3 kB key | none | Planned as hybrid suite 2 |
+| ML-DSA-44 (post-quantum signature) | 2.4 kB | 0.1 ms in WebCrypto, about 3 ms in WASM | 1.3 kB key | none | With ECDSA P-384, suite `0x03` |
 
-Figures are approximate and are to be confirmed in Phase 0.
+Proving times for the three suites were measured in Chrome 158 (section 9);
+the others are approximate.
+
+### 4.1 Three suites, and the December 2026 advisory
+
+On 1 December 2026 the NSA advised an immediate move to post-quantum
+cryptography and asked operators to inventory elliptic curves other than
+P-384 and P-521, and EdDSA. The government and the AI companies whose
+findings prompted it said the weaknesses are in the underlying mathematics,
+do not affect NIST's post-quantum standards, and are not an immediate threat.
+No algorithm or attack has been published. Some cryptographers read the
+advisory as a sign that 256-bit curves, Ed25519 among them, are weaker than
+believed; others call that speculation. Hash functions, HMAC and HKDF are not
+implicated by anyone.
+
+Knonos therefore offers three suites rather than one:
+
+- **`0x01` Ed25519** stays for compatibility and for sites that accept the
+  risk. Nothing about it changed.
+- **`0x02` ECDSA P-384** is the advisory's interim choice and the larger
+  curve cryptographers suggested. Every major browser can hold it as a
+  non-extractable WebCrypto key. It does not resist a quantum computer.
+- **`0x03` ECDSA P-384 + ML-DSA-44**, the default for new keys, needs both
+  signatures. It stays secure if either algorithm falls: P-384 to a classical
+  or quantum attack, or ML-DSA, which is young and whose implementations are
+  new. ML-DSA-44 is itself a Fiat-Shamir proof of knowledge (lattice-based,
+  "with aborts"), so the protocol's design carries over.
+
+Choices not taken: P-521 is two to three times slower than P-384 and adds
+little; Ed448 is in no browser's WebCrypto; ML-DSA-65 raises the security level but adds about 900 bytes to each proof and 640 to each key;
+pure ML-DSA loses the protection against an ML-DSA flaw; SLH-DSA signatures
+are 8 to 17 kB and slow to produce.
+
+ECDSA is a signature, not a Schnorr proof. That does not weaken
+authentication, which rests on unforgeability, but the zero-knowledge argument
+of section 8 is specific to suite `0x01`. ECDSA signatures are malleable
+(`s` and `n - s` both verify), so Knonos accepts only the low `s`; replay
+protection does not depend on this, since the replay key is
+`(key_id, nonce)`.
 
 ### Why Ed25519 encoding rather than a custom Schnorr variant
 
@@ -146,9 +190,12 @@ site_seed   = HKDF-SHA-512(ikm = root,
                            salt = "knonos/v1/site-seed",
                            info = u16(len(rp_id)) || rp_id || u32(epoch),
                            length = 32)
-(x, X)      = Ed25519 key pair from site_seed     // X = x * B
+(x, X)      = the suite's key pair from site_seed  // see spec section 3
 key_id      = SHA-256("knonos/v1/key-id" || X)[0..16]
 ```
+
+For suites other than `0x01` the suite byte is appended to `info`, so each
+suite gets an independent key from the same root.
 
 The client computes `rp_id` from the origin it is actually talking to, never
 from a value the server supplies. This is what makes proofs useless to a
@@ -163,13 +210,13 @@ suspected compromise. The root, and so the persona, stays the same.
 | --- | --- | --- |
 | `user_id` | 16 | The site's own account identifier |
 | `key_id` | 16 | Lookup index; lets the client authenticate without a username |
-| `public_key` X | 32 | Verifies proofs |
+| `public_key` X | 32, 49 or 1361 | Verifies proofs; size by suite |
 | `suite` | 1 | Proof system in use |
 | `epoch` | 4 | Current key generation |
 | `created_at` | 8 | Audit |
 
-The total is 77 bytes. With hybrid suite 2 it grows to about 1.4 kB because of
-the post-quantum public key.
+The total is 77 bytes for Ed25519, 94 for P-384 and 1406 for the hybrid
+suite, almost all of it the ML-DSA-44 public key.
 
 ### Where the root lives
 
@@ -211,17 +258,19 @@ and a record written instead of read.
 
 | Field | Bytes | Content |
 | --- | --- | --- |
-| `suite` | 1 | `0x01` = Ed25519-compatible Schnorr |
+| `suite` | 1 | `0x01` Ed25519, `0x02` ECDSA P-384, `0x03` P-384 + ML-DSA-44 |
 | `type` | 1 | `0x01` register, `0x02` authenticate, `0x03` request proof, `0x04` rotate |
 | `key_id` | 16 | Identifies the verifier record |
 | `timestamp` | 8 | Milliseconds since the Unix epoch, big-endian |
 | `nonce` | 16 | Fresh random bytes per proof |
 | `metadata_len` | 2 | 0 to 1024 |
 | `metadata` | variable | Deterministic CBOR map; see section 7 |
-| `proof` | 64 | `R` (32) and `s` (32) |
+| `proof` | 64, 96 or 2516 | Ed25519 `R || s`; ECDSA `r || s`; ECDSA then ML-DSA-44 signature |
 
-The fixed part is 108 bytes. Over HTTP it travels as base64url, about 144
-characters plus metadata, in one of two places. Login and registration forms
+The fixed part is 108, 140 or 2560 bytes. A registration is the envelope
+followed by the public key. Over HTTP it travels as base64url (about 144
+characters plus metadata for Ed25519, about 3.5 kB for the hybrid) in one of
+two places. Login and registration forms
 send it in the form data as a `knonos=<base64url(envelope)>` field. Any request
 can instead send it as `Authorization: Knonos <base64url(envelope)>`. Request
 proofs (`type = 0x03`) must use the header, because the body digest is part of
@@ -242,7 +291,7 @@ M = "knonos/v1/proof" || 0x00
     || u16(metadata_len) || metadata
     || u16(len(context)) || context
 
-(R, s) = Ed25519.Sign(x, M)        // challenge c = SHA-512(R || X || M)
+proof  = the suite's signature(s) of M    // Ed25519: c = SHA-512(R || X || M)
 ```
 
 `context` is empty for register and authenticate. For a request proof it is the
@@ -331,18 +380,22 @@ this, and is recommended for actions such as payments or key rotation.
 
 ## 8. Security analysis
 
-The proof inherits the well-studied security of Schnorr and Ed25519; the
-residual risks sit in key custody on the client, not in the cryptography.
+The proof inherits the well-studied security of Schnorr and Ed25519, ECDSA,
+and ML-DSA; the residual risks sit in key custody on the client and in the
+open questions about elliptic curves (section 4.1).
 
 ### Properties
 
-- **Zero knowledge.** A proof can be simulated without the secret in the
-  random-oracle model, so transcripts reveal nothing about `x` beyond the public
-  key.
-- **Soundness.** Producing a valid proof without `x` requires solving a discrete
-  logarithm on Curve25519, about 128-bit security.
+- **Zero knowledge.** For suite `0x01`, a proof can be simulated without the
+  secret in the random-oracle model, so transcripts reveal nothing about `x`
+  beyond the public key. ECDSA has no such proof, though no attack learns the
+  key from honest signatures.
+- **Soundness.** Producing a valid proof without the key requires forging the
+  suite's signature: a discrete logarithm on Curve25519 (`0x01`) or P-384
+  (`0x02`), or both a P-384 forgery and an ML-DSA-44 forgery (`0x03`).
 - **Non-malleability.** Strict verification makes each proof unique to its
-  transcript; it cannot be altered into another valid proof.
+  transcript: canonical encodings, low-`s` ECDSA, and ML-DSA's own encoding
+  checks.
 - **Phishing resistance.** The key and the transcript both depend on the origin
   the client actually reached.
 - **Unlinkability.** Site keys are outputs of HKDF under the root and are
@@ -362,7 +415,9 @@ residual risks sit in key custody on the client, not in the cryptography.
 | Pre-computed future proofs | Challenge mode for sensitive actions | Present in default mode |
 | Account enumeration and flooding | Uniform errors; rate limits per address and per `key_id`; verification costs microseconds | Low |
 | Root secret stolen | OS keystore, biometric gate, encrypted backups | Affects every site until each key is rotated |
-| Quantum attack on discrete logarithms | Hybrid suite 2 | Open until suite 2 ships |
+| Quantum attack on discrete logarithms | Hybrid suite `0x03`; verifiers can refuse the other suites | Records on suites `0x01` and `0x02` must rotate to `0x03` while their keys are still trusted |
+| Undisclosed weakness in 256-bit curves (December 2026 advisory) | Suites `0x02` and `0x03` avoid 256-bit curves | Ed25519 records remain exposed until rotated |
+| Flaw in ML-DSA or its young implementations | Suite `0x03` also requires ECDSA P-384 | Low |
 
 ### Assurance work
 
@@ -383,8 +438,31 @@ Cryptographic work is expected to total under 2 ms across both sides, so the
 | Replay cache insert | 0.2 to 1 ms | same |
 | Load the WASM module, once per page | not applicable | 5 to 20 ms |
 
-These are estimates, not measurements. The acceptance thresholds below are what
-Phase 1 and Phase 2 must demonstrate.
+These were estimates for Ed25519; measured figures for all three suites follow.
+The acceptance thresholds below are what Phase 1 and Phase 2 must demonstrate.
+
+### Measured, 2026-12-07
+
+Native figures are one core of an Apple Silicon laptop, release build, with
+AWS-LC verifying P-384 (the `aws-lc` feature, on by default in
+`knonos-server`; pure Rust is about four times slower). Browser figures are
+the median and 99th percentile of 300 proofs, including the SDK's own check of
+each signature.
+
+| | Ed25519 | ECDSA P-384 | P-384 + ML-DSA-44 |
+| --- | --- | --- | --- |
+| Envelope with typical metadata | 189 B | 221 B | 2641 B |
+| Prove, native | 0.014 ms | 0.16 ms | 0.50 ms |
+| Verify, native (key parsed) | 0.035 ms | 0.17 ms | 0.22 ms |
+| Verifications per second per core | 28,000 | 5,800 | 4,400 |
+| Prove in Chrome 158, WebCrypto keys | 0.1 / 0.4 ms | 2.9 / 3.4 ms | 3.6 / 4.4 ms |
+| Prove in Firefox 159 and WebKit 27.2 (ML-DSA in the worker) | 0 / 1 ms | 3 / 5 ms | 4 / 10 ms |
+
+P-384 and the hybrid meet every threshold except verification throughput:
+no library measured reaches 10,000 P-384 verifications per second per core
+(AWS-LC about 5,800, pure Rust about 1,400, ring about 1,600). Servers that
+need more throughput per core should budget more cores, or accept Ed25519
+with its risk.
 
 ### Acceptance thresholds
 
@@ -396,12 +474,13 @@ Phase 1 and Phase 2 must demonstrate.
 
 ### Sizes on the wire and at rest
 
-| Item | Suite 1 | Hybrid suite 2 (planned) |
-| --- | --- | --- |
-| Proof envelope, no metadata | 108 B | about 2.5 kB |
-| Typical metadata | about 100 B | about 100 B |
-| Registration request | about 240 B | about 4 kB |
-| Verifier record | 77 B | about 1.4 kB |
+| Item | `0x01` Ed25519 | `0x02` P-384 | `0x03` P-384 + ML-DSA-44 |
+| --- | --- | --- | --- |
+| Proof envelope, no metadata | 108 B | 140 B | 2560 B |
+| Typical metadata | about 80 B | about 80 B | about 80 B |
+| Registration request, no metadata | 140 B | 189 B | 3921 B |
+| Verifier record | 77 B | 94 B | 1406 B |
+| WASM module, all suites | 135 kB compressed | | |
 
 ## 10. Implementation architecture
 
@@ -422,15 +501,18 @@ a small `Signer` interface with two implementations: the built-in one, and one
 that delegates to a platform keystore so the key never enters application
 memory.
 
-Planned dependencies are `curve25519-dalek`, `ed25519-dalek`, `sha2`, `hkdf`,
-`zeroize`, `getrandom` and a small CBOR codec. No new elliptic-curve arithmetic
-is written.
+Dependencies are `curve25519-dalek` and `ed25519-dalek`, `p384` and `ecdsa`,
+`ml-dsa` (all RustCrypto, pure Rust), optionally `aws-lc-rs` for faster P-384
+verification on servers, plus `sha2`, `hmac`, `zeroize`, `getrandom` and a
+small CBOR codec. No new elliptic-curve or lattice arithmetic is written. The
+`ml-dsa` crate is at version 0.1 and unaudited; the hybrid suite exists partly
+so that a flaw in it is not enough to forge a proof.
 
 ### Key storage by platform
 
 | Platform | Storage | Note |
 | --- | --- | --- |
-| Browser page | Non-extractable WebCrypto Ed25519 key in IndexedDB | Fallback: key held by WASM in a dedicated worker where WebCrypto lacks Ed25519 |
+| Browser page | Non-extractable WebCrypto keys in IndexedDB, one per algorithm of the suite | Fallback per algorithm: key held by WASM in a dedicated worker. As of December 2026 every desktop browser tested has P-384 and Ed25519 in WebCrypto; only Chromium has ML-DSA-44, so Firefox and Safari hold the hybrid's ML-DSA half in the worker |
 | Browser extension | Extension storage, root wrapped by a passphrase-derived key | Pages talk to it by message passing |
 | macOS and iOS | Keychain item gated by biometrics | The Secure Enclave has no Curve25519 signing, so the key is Keychain-protected, not enclave-bound |
 | Android | Android Keystore | Ed25519 support depends on API level; to be confirmed |
@@ -456,8 +538,11 @@ compromised keys, algorithms) is handled at the site-key level.
   replaces the record.
 - **Revocation.** The site deletes the record. The user can do this from any
   authenticated session.
-- **Algorithm agility.** The suite byte selects the proof system. Moving to
-  suite 2 is a rotation in which the old key authorises the new one.
+- **Algorithm agility.** The suite byte selects the proof system, and the
+  verifier is configured with the suites it accepts. Moving a record to
+  another suite is a rotation in which the old key authorises the new one; the
+  rotate context names the next key's suite. This must happen while the old
+  suite is still trusted.
 - **Versioning.** Every hash input starts with a `knonos/v1` tag, so a future
   version cannot be confused with this one.
 
@@ -479,13 +564,18 @@ specification is frozen in Phase 0. They are tracked in [TODO.md](TODO.md).
 5. Is losing a persona when no backup exists acceptable, or must sites provide a
    fallback?
 6. Are the defaults right: a 30-second freshness window and a 1 kB metadata cap?
-7. Should hybrid post-quantum suite 2 ship with version 1.0 or after it?
+7. ~~Should hybrid post-quantum suite 2 ship with version 1.0 or after it?~~
+   Decided 2026-12-07: it ships as suite `0x03` and is the default (section 4.1).
 8. Will the specification and code be open source, and under which licence?
 
 ### Main risks to the plan
 
-- Browser support for non-extractable Ed25519 keys may be uneven; the WASM-held
-  fallback is weaker against script injection.
+- Browser support for non-extractable ML-DSA keys is limited to Chromium;
+  elsewhere the WASM-held fallback is weaker against script injection, though
+  the hybrid's P-384 half stays non-extractable.
+- The elliptic-curve news of December 2026 is unexplained. If it turns out to
+  affect P-384 as well, suite `0x03` still holds, but suites `0x01` and `0x02`
+  would have to be refused.
 - An external audit can surface changes late. Freezing the wire format in
   Phase 0 and modelling it early reduces this.
 - The performance figures here are unmeasured. They have a margin of roughly 50

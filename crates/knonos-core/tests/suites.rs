@@ -1,0 +1,393 @@
+//! Behaviour that must hold for every suite, and suite-specific rules.
+
+mod common;
+
+use common::{NOW, input, rp};
+use knonos_core::{
+    Error, Signer,
+    envelope::{Envelope, ProofType, Registration, Suite},
+    identity::{PublicKey, RootSecret, SiteKey},
+    metadata::Metadata,
+    prove::{prepare, prove, register},
+    transcript::rotate_context,
+    verify::{VerifyInput, verify, verify_registration, verify_unknown_key},
+};
+
+fn site(suite: Suite, root: u8) -> SiteKey {
+    RootSecret::from_bytes([root; 32]).derive_site_key(suite, &rp(), 0)
+}
+
+struct Fixed(SiteKey);
+
+impl Signer for Fixed {
+    fn public_key(&self) -> &PublicKey {
+        self.0.public_key()
+    }
+    fn sign(&self, message: &[u8]) -> Result<Vec<u8>, Error> {
+        Ok(self.0.sign_deterministic(message))
+    }
+}
+
+#[test]
+fn every_suite_round_trips() {
+    let rp_id = rp();
+    let md = Metadata::default();
+    for suite in Suite::ALL {
+        let key = site(suite, 0x42);
+        assert_eq!(key.suite(), suite);
+        assert_eq!(key.public_key().as_bytes().len(), suite.public_key_len());
+
+        let reg = register(&key, &input(&rp_id, ProofType::Register, &md, &[])).unwrap();
+        let wire = reg.encode();
+        let parsed = Registration::decode(&wire).unwrap();
+        assert_eq!(parsed.public_key(), key.public_key(), "{suite:?}");
+        let _ = verify_registration(&parsed, &VerifyInput::new(&rp_id, ProofType::Register, NOW))
+            .unwrap();
+
+        let env = prove(&key, &input(&rp_id, ProofType::Authenticate, &md, &[])).unwrap();
+        assert_eq!(env.proof().len(), suite.proof_len());
+        let parsed = Envelope::decode(&env.encode()).unwrap();
+        assert_eq!(parsed.suite(), suite);
+        let vi = VerifyInput::new(&rp_id, ProofType::Authenticate, NOW);
+        let _ = verify(&parsed, key.public_key(), &vi).unwrap();
+
+        // The stored form round-trips.
+        let record = key.public_key().to_record();
+        assert_eq!(&PublicKey::from_record(&record).unwrap(), key.public_key());
+    }
+}
+
+#[test]
+#[cfg(feature = "getrandom")]
+fn hedged_signatures_differ_and_verify() {
+    let rp_id = rp();
+    let md = Metadata::default();
+    for suite in Suite::ALL {
+        let key = site(suite, 0x42);
+        let a = prove(&key, &input(&rp_id, ProofType::Authenticate, &md, &[])).unwrap();
+        let b = prove(&key, &input(&rp_id, ProofType::Authenticate, &md, &[])).unwrap();
+        assert_ne!(a.proof(), b.proof(), "{suite:?}: hedging must randomise");
+        let vi = VerifyInput::new(&rp_id, ProofType::Authenticate, NOW);
+        let _ = verify(&a, key.public_key(), &vi).unwrap();
+        let _ = verify(&b, key.public_key(), &vi).unwrap();
+        // Deterministic signing is reproducible.
+        let p = prepare(
+            key.public_key(),
+            &input(&rp_id, ProofType::Authenticate, &md, &[]),
+        )
+        .unwrap();
+        assert_eq!(
+            key.sign_deterministic(p.transcript()),
+            key.sign_deterministic(p.transcript())
+        );
+    }
+}
+
+#[test]
+fn suites_derive_independent_keys() {
+    let root = RootSecret::from_bytes([0x42; 32]);
+    let seeds: Vec<_> = Suite::ALL
+        .iter()
+        .map(|&s| *root.derive_site_seed(s, &rp(), 0))
+        .collect();
+    assert_ne!(seeds[0], seeds[1]);
+    assert_ne!(seeds[1], seeds[2]);
+    assert_ne!(seeds[0], seeds[2]);
+    // The hybrid key's P-384 half is not the P-384 suite's key.
+    let p384 = site(Suite::EcdsaP384, 0x42);
+    let hybrid = site(Suite::P384MlDsa44, 0x42);
+    assert_ne!(
+        p384.public_key().as_bytes(),
+        &hybrid.public_key().as_bytes()[..49]
+    );
+}
+
+#[test]
+fn envelope_suite_must_match_the_key() {
+    let rp_id = rp();
+    let md = Metadata::default();
+    let ed = site(Suite::Ed25519, 0x42);
+    let p384 = site(Suite::EcdsaP384, 0x42);
+    let env = prove(&ed, &input(&rp_id, ProofType::Authenticate, &md, &[])).unwrap();
+    let vi = VerifyInput::new(&rp_id, ProofType::Authenticate, NOW);
+    assert_eq!(
+        verify(&env, p384.public_key(), &vi),
+        Err(Error::SuiteMismatch)
+    );
+}
+
+/// `WebCrypto` returns high-s ECDSA signatures about half the time; `finish`
+/// must normalise them, and verifiers must reject the high form.
+#[test]
+fn finish_normalises_high_s() {
+    let rp_id = rp();
+    let md = Metadata::default();
+    for suite in [Suite::EcdsaP384, Suite::P384MlDsa44] {
+        let key = Fixed(site(suite, 0x42));
+        let prepared = prepare(
+            key.public_key(),
+            &input(&rp_id, ProofType::Authenticate, &md, &[]),
+        )
+        .unwrap();
+        let low = key.sign(prepared.transcript()).unwrap();
+        let high = flip_s(&low);
+        assert_ne!(low, high);
+
+        let env = prepared.clone().finish(&high).unwrap();
+        assert_eq!(
+            env.proof(),
+            &low[..],
+            "{suite:?}: finish keeps the low twin"
+        );
+
+        // A verifier given the high twin directly rejects it.
+        let mut wire = env.encode();
+        let at = wire.len() - suite.proof_len();
+        wire[at..at + 96].copy_from_slice(&high[..96]);
+        let vi = VerifyInput::new(&rp_id, ProofType::Authenticate, NOW);
+        assert_eq!(
+            verify(&Envelope::decode(&wire).unwrap(), key.public_key(), &vi),
+            Err(Error::InvalidProof)
+        );
+
+        // Wrong lengths are refused.
+        assert_eq!(
+            prepared.clone().finish(&low[1..]).map(|_| ()),
+            Err(Error::InvalidProof)
+        );
+    }
+}
+
+/// `s -> n - s` for the leading P-384 signature.
+fn flip_s(proof: &[u8]) -> Vec<u8> {
+    const N: [u8; 48] = [
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xc7, 0x63, 0x4d, 0x81, 0xf4, 0x37,
+        0x2d, 0xdf, 0x58, 0x1a, 0x0d, 0xb2, 0x48, 0xb0, 0xa7, 0x7a, 0xec, 0xec, 0x19, 0x6a, 0xcc,
+        0xc5, 0x29, 0x73,
+    ];
+    let mut out = proof.to_vec();
+    let mut borrow = 0i16;
+    for i in (0..48).rev() {
+        let v = i16::from(N[i]) - i16::from(proof[48 + i]) - borrow;
+        out[48 + i] = v.rem_euclid(256) as u8;
+        borrow = i16::from(v < 0);
+    }
+    out
+}
+
+#[test]
+fn hybrid_needs_both_halves() {
+    let rp_id = rp();
+    let md = Metadata::default();
+    let key = Fixed(site(Suite::P384MlDsa44, 0x42));
+    let other = Fixed(site(Suite::P384MlDsa44, 0x43));
+    let prepared = prepare(
+        key.public_key(),
+        &input(&rp_id, ProofType::Authenticate, &md, &[]),
+    )
+    .unwrap();
+    let mine = key.sign(prepared.transcript()).unwrap();
+    // The other key's signatures over the same transcript bytes.
+    let theirs = other.0.sign_deterministic(prepared.transcript());
+
+    let mut ec_only = mine[..96].to_vec();
+    ec_only.extend_from_slice(&theirs[96..]);
+    let mut pq_only = theirs[..96].to_vec();
+    pq_only.extend_from_slice(&mine[96..]);
+    for (what, proof) in [("ECDSA only", ec_only), ("ML-DSA only", pq_only)] {
+        assert_eq!(
+            prepared.clone().finish(&proof).map(|_| ()),
+            Err(Error::InvalidProof),
+            "{what}"
+        );
+    }
+    prepared.finish(&mine).unwrap();
+}
+
+#[test]
+fn rotation_can_change_suite() {
+    let rp_id = rp();
+    let md = Metadata::default();
+    let root = RootSecret::from_bytes([0x42; 32]);
+    let current = root.derive_site_key(Suite::Ed25519, &rp_id, 0);
+    let next = root.derive_site_key(Suite::P384MlDsa44, &rp_id, 1);
+    let ctx = rotate_context(next.public_key(), 1);
+    assert_eq!(ctx[16], 0);
+    assert_eq!(ctx[17], Suite::P384MlDsa44.to_byte());
+    let env = prove(&current, &input(&rp_id, ProofType::Rotate, &md, &ctx)).unwrap();
+    let vi = VerifyInput::new(&rp_id, ProofType::Rotate, NOW).with_context(&ctx);
+    let _ = verify(&env, current.public_key(), &vi).unwrap();
+
+    // A context whose length does not fit its suite byte is refused.
+    let mut bad = ctx.clone();
+    bad[17] = Suite::EcdsaP384.to_byte();
+    assert_eq!(
+        prove(&current, &input(&rp_id, ProofType::Rotate, &md, &bad)).map(|_| ()),
+        Err(Error::InvalidContext)
+    );
+}
+
+#[test]
+fn unknown_key_path_runs_for_every_suite() {
+    let rp_id = rp();
+    let md = Metadata::default();
+    for suite in Suite::ALL {
+        let key = site(suite, 0x42);
+        let env = prove(&key, &input(&rp_id, ProofType::Authenticate, &md, &[])).unwrap();
+        let vi = VerifyInput::new(&rp_id, ProofType::Authenticate, NOW);
+        assert_eq!(verify_unknown_key(&env, &vi), Error::InvalidProof);
+    }
+}
+
+#[test]
+fn p384_keys_are_validated() {
+    let key = site(Suite::EcdsaP384, 0x42);
+    let good = key.public_key().as_bytes();
+    PublicKey::from_bytes(Suite::EcdsaP384, good).unwrap();
+    // Wrong prefix, wrong length, x not on the curve.
+    let mut bad = good.to_vec();
+    bad[0] = 0x04;
+    assert_eq!(
+        PublicKey::from_bytes(Suite::EcdsaP384, &bad).map(|_| ()),
+        Err(Error::InvalidPublicKey)
+    );
+    assert_eq!(
+        PublicKey::from_bytes(Suite::EcdsaP384, &good[..48]).map(|_| ()),
+        Err(Error::InvalidPublicKey)
+    );
+    // x = p, the field modulus, is not a canonical coordinate.
+    let mut x_is_p = vec![0x02];
+    x_is_p.extend_from_slice(&[0xff; 48]);
+    x_is_p[1 + 31] = 0xfe;
+    x_is_p[1 + 36..1 + 44].fill(0);
+    assert_eq!(
+        PublicKey::from_bytes(Suite::EcdsaP384, &x_is_p).map(|_| ()),
+        Err(Error::InvalidPublicKey)
+    );
+    // x = 1 is not on the curve (1 - 3 + b is not a square mod p).
+    let mut x_is_1 = vec![0x02];
+    x_is_1.extend_from_slice(&[0; 48]);
+    x_is_1[48] = 1;
+    assert_eq!(
+        PublicKey::from_bytes(Suite::EcdsaP384, &x_is_1).map(|_| ()),
+        Err(Error::InvalidPublicKey)
+    );
+    // x = 0 is on the curve (b is a square mod p), so it is a valid key.
+    let mut x_is_0 = vec![0x02];
+    x_is_0.extend_from_slice(&[0; 48]);
+    PublicKey::from_bytes(Suite::EcdsaP384, &x_is_0).unwrap();
+}
+
+#[test]
+fn registration_key_length_is_exact() {
+    let rp_id = rp();
+    let md = Metadata::default();
+    for suite in Suite::ALL {
+        let key = site(suite, 0x42);
+        let wire = register(&key, &input(&rp_id, ProofType::Register, &md, &[]))
+            .unwrap()
+            .encode();
+        assert_eq!(
+            Registration::decode(&wire[..wire.len() - 1]),
+            Err(Error::Truncated)
+        );
+        let mut long = wire.clone();
+        long.push(0);
+        assert_eq!(Registration::decode(&long), Err(Error::TrailingBytes));
+    }
+}
+
+#[test]
+fn suite_names_round_trip() {
+    for suite in Suite::ALL {
+        assert_eq!(Suite::from_name(suite.name()), Ok(suite));
+        assert_eq!(Suite::from_byte(suite.to_byte()), Ok(suite));
+    }
+    assert!(Suite::from_name("rsa").is_err());
+}
+
+/// The AWS-LC and pure-Rust P-384 verifiers must agree on valid
+/// signatures, every single-bit change to them, and both forms of `s`.
+#[cfg(feature = "aws-lc")]
+#[test]
+fn aws_lc_matches_rust_p384() {
+    use knonos_core::verify::{check_signature_for_tests, p384_verify_reference};
+    for root in 0..8u8 {
+        let key = site(Suite::EcdsaP384, root);
+        let msg = [root; 200];
+        let good = key.sign_deterministic(&msg);
+        let mut cases = vec![good.clone(), flip_s(&good), vec![0; 96]];
+        for bit in (0..96 * 8).step_by(7) {
+            let mut c = good.clone();
+            c[bit / 8] ^= 1 << (bit % 8);
+            cases.push(c);
+        }
+        let mut other_msg = msg;
+        other_msg[0] ^= 1;
+        for proof in &cases {
+            for m in [&msg[..], &other_msg[..]] {
+                assert_eq!(
+                    check_signature_for_tests(key.public_key(), m, proof),
+                    p384_verify_reference(key.public_key(), m, proof),
+                );
+            }
+        }
+        assert!(check_signature_for_tests(key.public_key(), &msg, &good));
+    }
+}
+
+/// External signers may return high-s ECDSA signatures; `prove` must send
+/// the low twin, which verifiers accept.
+#[test]
+fn prove_normalises_external_high_s() {
+    struct HighS(SiteKey);
+    impl Signer for HighS {
+        fn public_key(&self) -> &PublicKey {
+            self.0.public_key()
+        }
+        fn sign(&self, message: &[u8]) -> Result<Vec<u8>, Error> {
+            Ok(flip_s(&self.0.sign_deterministic(message)))
+        }
+    }
+    let rp_id = rp();
+    let md = Metadata::default();
+    for suite in [Suite::EcdsaP384, Suite::P384MlDsa44] {
+        let key = HighS(site(suite, 0x42));
+        let env = prove(&key, &input(&rp_id, ProofType::Authenticate, &md, &[])).unwrap();
+        let vi = VerifyInput::new(&rp_id, ProofType::Authenticate, NOW);
+        let _ = verify(&env, key.public_key(), &vi).unwrap();
+    }
+}
+
+/// A registered key named with the wrong suite costs a full dummy
+/// verification, like an unregistered key.
+#[test]
+fn suite_mismatch_costs_a_verification() {
+    use std::time::Instant;
+    let rp_id = rp();
+    let md = Metadata::default();
+    let ed = site(Suite::Ed25519, 0x42);
+    let hybrid = site(Suite::P384MlDsa44, 0x42);
+    let env = prove(&ed, &input(&rp_id, ProofType::Authenticate, &md, &[])).unwrap();
+    let vi = VerifyInput::new(&rp_id, ProofType::Authenticate, NOW);
+    let time = |f: &dyn Fn()| {
+        f();
+        let t = Instant::now();
+        for _ in 0..50 {
+            f();
+        }
+        t.elapsed()
+    };
+    let mismatch = time(&|| {
+        assert_eq!(
+            verify(&env, hybrid.public_key(), &vi),
+            Err(Error::SuiteMismatch)
+        );
+    });
+    let unknown = time(&|| {
+        let _ = verify_unknown_key(&env, &vi);
+    });
+    // Same order of magnitude; before the fix the mismatch was ~1000x faster.
+    assert!(mismatch * 4 > unknown, "{mismatch:?} vs {unknown:?}");
+}

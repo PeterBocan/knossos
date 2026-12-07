@@ -4,6 +4,7 @@
 mod common;
 
 use common::{Deterministic, NOW, authenticate, input, key, rp};
+use knonos_core::envelope::Suite;
 use knonos_core::{
     Error, Signer,
     envelope::{Envelope, ProofType, Registration},
@@ -59,7 +60,7 @@ fn authentication_round_trip_and_size() {
 #[test]
 #[cfg(feature = "getrandom")]
 fn hedged_proofs_verify_and_differ() {
-    let site = RootSecret::from_bytes([0x42; 32]).derive_site_key(&rp(), 0);
+    let site = RootSecret::from_bytes([0x42; 32]).derive_site_key(Suite::Ed25519, &rp(), 0);
     let a = authenticate(&site, &Metadata::default());
     let b = authenticate(&site, &Metadata::default());
     assert_ne!(a.proof(), b.proof(), "hedged nonces must differ");
@@ -124,7 +125,7 @@ fn freshness_window_boundaries() {
 fn wrong_public_key_is_rejected() {
     let signer = key();
     let env = authenticate(&signer, &Metadata::default());
-    let other = RootSecret::from_bytes([0x43; 32]).derive_site_key(&rp(), 0);
+    let other = RootSecret::from_bytes([0x43; 32]).derive_site_key(Suite::Ed25519, &rp(), 0);
     assert_eq!(
         verify(
             &env,
@@ -249,14 +250,14 @@ fn metadata_debug_redacts_tokens() {
 fn rotation_binds_the_next_key() {
     let root = RootSecret::from_bytes([0x42; 32]);
     let rp_id = rp();
-    let current = Deterministic(root.derive_site_key(&rp_id, 0));
-    let next = root.derive_site_key(&rp_id, 1);
+    let current = Deterministic(root.derive_site_key(Suite::Ed25519, &rp_id, 0));
+    let next = root.derive_site_key(Suite::Ed25519, &rp_id, 1);
     let ctx = rotate_context(next.public_key(), 1);
     let md = Metadata::default();
     let env = prove(&current, &input(&rp_id, ProofType::Rotate, &md, &ctx)).unwrap();
     let vi = VerifyInput::new(&rp_id, ProofType::Rotate, NOW);
     assert!(verify(&env, current.public_key(), &vi.with_context(&ctx)).is_ok());
-    let attacker = RootSecret::from_bytes([0x99; 32]).derive_site_key(&rp_id, 0);
+    let attacker = RootSecret::from_bytes([0x99; 32]).derive_site_key(Suite::Ed25519, &rp_id, 0);
     let swapped = rotate_context(attacker.public_key(), 1);
     assert_eq!(
         verify(&env, current.public_key(), &vi.with_context(&swapped)),
@@ -267,10 +268,10 @@ fn rotation_binds_the_next_key() {
 #[test]
 fn site_keys_are_separated() {
     let root = RootSecret::from_bytes([0x42; 32]);
-    let a = root.derive_site_key(&RpId::new("a.example").unwrap(), 0);
-    let b = root.derive_site_key(&RpId::new("b.example").unwrap(), 0);
-    let a1 = root.derive_site_key(&RpId::new("a.example").unwrap(), 1);
-    let again = root.derive_site_key(&RpId::new("a.example").unwrap(), 0);
+    let a = root.derive_site_key(Suite::Ed25519, &RpId::new("a.example").unwrap(), 0);
+    let b = root.derive_site_key(Suite::Ed25519, &RpId::new("b.example").unwrap(), 0);
+    let a1 = root.derive_site_key(Suite::Ed25519, &RpId::new("a.example").unwrap(), 1);
+    let again = root.derive_site_key(Suite::Ed25519, &RpId::new("a.example").unwrap(), 0);
     assert_ne!(a.public_key(), b.public_key());
     assert_ne!(a.public_key(), a1.public_key());
     assert_eq!(
@@ -284,8 +285,8 @@ fn site_keys_are_separated() {
 fn registration_rejects_other_types() {
     let signer = key();
     let env = authenticate(&signer, &Metadata::default());
-    let mut wire = signer.public_key().as_bytes().to_vec();
-    wire.extend_from_slice(&env.encode());
+    let mut wire = env.encode();
+    wire.extend_from_slice(signer.public_key().as_bytes());
     assert_eq!(Registration::decode(&wire), Err(Error::UnexpectedType));
 }
 
@@ -331,13 +332,13 @@ fn external_signer_matches_prove() {
     let inp = input(&rp_id, ProofType::Authenticate, &md, &[]);
     let prepared = prepare(signer.public_key(), &inp).unwrap();
     let sig = signer.0.sign_deterministic(prepared.transcript());
-    let env = prepared.finish(sig).unwrap();
+    let env = prepared.finish(&sig).unwrap();
     assert_eq!(env, prove(&signer, &inp).unwrap());
 
     let reg_input = input(&rp_id, ProofType::Register, &md, &[]);
     let prepared = prepare(signer.public_key(), &reg_input).unwrap();
     let sig = signer.0.sign_deterministic(prepared.transcript());
-    let reg = prepared.finish_registration(sig).unwrap();
+    let reg = prepared.finish_registration(&sig).unwrap();
     assert_eq!(reg, register(&signer, &reg_input).unwrap());
 }
 
@@ -351,13 +352,13 @@ fn external_signer_output_is_checked() {
     let prepared = prepare(signer.public_key(), &inp).unwrap();
     let mut sig = signer.0.sign_deterministic(prepared.transcript());
     sig[0] ^= 1;
-    assert_eq!(prepared.clone().finish(sig), Err(Error::InvalidProof));
-    let other = RootSecret::from_bytes([0x43; 32]).derive_site_key(&rp_id, 0);
+    assert_eq!(prepared.clone().finish(&sig), Err(Error::InvalidProof));
+    let other = RootSecret::from_bytes([0x43; 32]).derive_site_key(Suite::Ed25519, &rp_id, 0);
     let foreign = other.sign_deterministic(prepared.transcript());
-    assert_eq!(prepared.clone().finish(foreign), Err(Error::InvalidProof));
+    assert_eq!(prepared.clone().finish(&foreign), Err(Error::InvalidProof));
     let good = signer.0.sign_deterministic(prepared.transcript());
     assert_eq!(
-        prepared.finish_registration(good).map(|_| ()),
+        prepared.finish_registration(&good).map(|_| ()),
         Err(Error::UnexpectedType)
     );
 }

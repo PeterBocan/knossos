@@ -5,7 +5,7 @@ members = ["crates/knonos-core", "crates/knonos-wasm", "crates/knonos-server", "
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.87"
 publish = false
 
 [workspace.lints.rust]
@@ -19,7 +19,7 @@ all = { level = "warn", priority = -1 }
 # gzipped, so speed wins.
 [profile.wasm-release]
 inherits = "release"
-opt-level = 3
+opt-level = "s"
 lto = true
 codegen-units = 1
 panic = "abort"

@@ -9,6 +9,7 @@
 
 use std::{hint::black_box, time::Instant};
 
+use knonos_core::envelope::Suite;
 use knonos_core::{
     envelope::{Envelope, ProofType},
     identity::{PublicKey, RootSecret, RpId},
@@ -42,7 +43,6 @@ fn measure(name: &str, iterations: usize, mut f: impl FnMut()) {
 fn main() {
     let root = RootSecret::from_bytes([0x42; 32]);
     let rp_id = RpId::new("example.com").unwrap();
-    let key = root.derive_site_key(&rp_id, 0);
     let mut md = Metadata {
         origin: Some("https://app.example.com".into()),
         platform: Some(Platform::Web),
@@ -59,32 +59,47 @@ fn main() {
         metadata: &md,
         context: &[],
     };
-    let env = prove(&key, &input).unwrap();
-    let wire = env.encode();
-    let pk_bytes = *key.public_key().as_bytes();
     let vi = VerifyInput::new(&rp_id, ProofType::Authenticate, 1_764_400_000_000);
 
-    println!("envelope with typical metadata: {} bytes", wire.len());
-    measure("derive site key", 20_000, || {
-        black_box(root.derive_site_key(black_box(&rp_id), 0));
-    });
-    measure("prove (hedged, incl. getrandom)", 20_000, || {
-        black_box(prove(&key, black_box(&input)).unwrap());
-    });
-    measure("parse key + envelope, verify", 20_000, || {
-        let pk = PublicKey::from_bytes(black_box(&pk_bytes)).unwrap();
-        let e = Envelope::decode(black_box(&wire)).unwrap();
-        let _ = black_box(verify(&e, &pk, &vi).unwrap());
-    });
-    let n = 50_000;
-    let t = Instant::now();
-    for _ in 0..n {
-        let pk = PublicKey::from_bytes(black_box(&pk_bytes)).unwrap();
-        let e = Envelope::decode(black_box(&wire)).unwrap();
-        let _ = black_box(verify(&e, &pk, &vi).unwrap());
+    for suite in Suite::ALL {
+        let key = root.derive_site_key(suite, &rp_id, 0);
+        let env = prove(&key, &input).unwrap();
+        let wire = env.encode();
+        let pk_bytes = key.public_key().as_bytes().to_vec();
+        let pk = PublicKey::from_bytes(suite, &pk_bytes).unwrap();
+        let n = if suite == Suite::P384MlDsa44 {
+            2_000
+        } else {
+            20_000
+        };
+
+        println!(
+            "\n{}: envelope with typical metadata {} bytes, public key {} bytes",
+            suite.name(),
+            wire.len(),
+            pk_bytes.len()
+        );
+        measure("derive site key", n, || {
+            black_box(root.derive_site_key(suite, black_box(&rp_id), 0));
+        });
+        measure("prove (hedged, incl. getrandom)", n, || {
+            black_box(prove(&key, black_box(&input)).unwrap());
+        });
+        measure("parse key", n, || {
+            black_box(PublicKey::from_bytes(suite, black_box(&pk_bytes)).unwrap());
+        });
+        measure("parse envelope, verify (key parsed)", n, || {
+            let e = Envelope::decode(black_box(&wire)).unwrap();
+            let _ = black_box(verify(&e, &pk, &vi).unwrap());
+        });
+        let t = Instant::now();
+        for _ in 0..n {
+            let e = Envelope::decode(black_box(&wire)).unwrap();
+            let _ = black_box(verify(&e, &pk, &vi).unwrap());
+        }
+        println!(
+            "verification throughput: {:.0} per second on one core",
+            n as f64 / t.elapsed().as_secs_f64()
+        );
     }
-    println!(
-        "verification throughput: {:.0} per second on one core",
-        n as f64 / t.elapsed().as_secs_f64()
-    );
 }

@@ -1,7 +1,7 @@
 //! The verifier pipeline end to end.
 
 use knonos_core::{
-    envelope::ProofType,
+    envelope::{ProofType, Suite},
     identity::{PublicKey, RootSecret, RpId, SiteKey},
     metadata::Metadata,
     prove::{ProofInput, prove, register},
@@ -26,7 +26,11 @@ fn verifier() -> Verifier<MemoryReplayCache> {
 }
 
 fn site_key() -> SiteKey {
-    RootSecret::from_bytes([0x42; 32]).derive_site_key(&rp(), 0)
+    site_key_for(Suite::Ed25519)
+}
+
+fn site_key_for(suite: Suite) -> SiteKey {
+    RootSecret::from_bytes([0x42; 32]).derive_site_key(suite, &rp(), 0)
 }
 
 fn proof(key: &SiteKey, kind: ProofType, ts: u64, nonce: u8, md: &Metadata, ctx: &[u8]) -> Vec<u8> {
@@ -415,4 +419,108 @@ async fn far_future_timestamps_do_not_pin_cache_entries() {
         .is_ok()
     );
     assert_eq!(v.cache().len(), 1);
+}
+
+#[tokio::test]
+async fn every_suite_through_the_pipeline() {
+    let v = verifier();
+    let md = Metadata::default();
+    for suite in Suite::ALL {
+        let key = site_key_for(suite);
+        let reg = proof(&key, ProofType::Register, NOW, 1, &md, &[]);
+        let accepted = v.register(&reg, NOW, Freshness::Timestamp).await.unwrap();
+        assert_eq!(accepted.envelope.suite(), suite);
+        let stored = accepted.public_key.to_record();
+
+        let auth = proof(&key, ProofType::Authenticate, NOW, 2, &md, &[]);
+        let lookup = |_| {
+            let pk = PublicKey::from_record(&stored).ok();
+            async move { pk }
+        };
+        v.verify(
+            &auth,
+            ProofType::Authenticate,
+            &[],
+            NOW,
+            Freshness::Timestamp,
+            lookup,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            v.verify(
+                &auth,
+                ProofType::Authenticate,
+                &[],
+                NOW,
+                Freshness::Timestamp,
+                lookup
+            )
+            .await
+            .unwrap_err(),
+            Rejection::InvalidProof(Reason::Replay),
+            "{suite:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn suite_policy_is_enforced() {
+    let v = verifier().with_suites(&[Suite::P384MlDsa44]);
+    let md = Metadata::default();
+    for suite in [Suite::Ed25519, Suite::EcdsaP384] {
+        let key = site_key_for(suite);
+        let reg = proof(&key, ProofType::Register, NOW, 1, &md, &[]);
+        assert_eq!(
+            v.register(&reg, NOW, Freshness::Timestamp)
+                .await
+                .unwrap_err(),
+            Rejection::InvalidProof(Reason::Suite(suite))
+        );
+        let auth = proof(&key, ProofType::Authenticate, NOW, 2, &md, &[]);
+        let pk = key.public_key().clone();
+        assert_eq!(
+            v.verify(
+                &auth,
+                ProofType::Authenticate,
+                &[],
+                NOW,
+                Freshness::Timestamp,
+                |_| { found(pk.clone()) }
+            )
+            .await
+            .unwrap_err(),
+            Rejection::InvalidProof(Reason::Suite(suite))
+        );
+    }
+    let key = site_key_for(Suite::P384MlDsa44);
+    let reg = proof(&key, ProofType::Register, NOW, 1, &md, &[]);
+    v.register(&reg, NOW, Freshness::Timestamp).await.unwrap();
+}
+
+/// A record stored under one suite cannot be used with an envelope that
+/// claims another, even if the key identifier is forced to match.
+#[tokio::test]
+async fn stored_suite_must_match_envelope() {
+    let v = verifier();
+    let md = Metadata::default();
+    let ed = site_key_for(Suite::Ed25519);
+    let p384 = site_key_for(Suite::EcdsaP384);
+    let auth = proof(&p384, ProofType::Authenticate, NOW, 3, &md, &[]);
+    let pk = ed.public_key().clone();
+    let err = v
+        .verify(
+            &auth,
+            ProofType::Authenticate,
+            &[],
+            NOW,
+            Freshness::Timestamp,
+            |_| found(pk.clone()),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err,
+        Rejection::InvalidProof(Reason::Proof(knonos_core::Error::SuiteMismatch))
+    );
 }

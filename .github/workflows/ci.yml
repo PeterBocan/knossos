@@ -21,6 +21,10 @@ jobs:
       - run: cargo test --workspace --all-targets
       - run: cargo test --workspace --doc
       - run: cargo test -p knonos-core --no-default-features
+      # AWS-LC and pure-Rust P-384 must agree (tests/suites.rs).
+      - run: cargo test -p knonos-core --features aws-lc --test suites
+      # Servers that cannot build AWS-LC use pure-Rust P-384.
+      - run: cargo test -p knonos-server --no-default-features --features axum
 
   redis:
     runs-on: ubuntu-latest
@@ -50,7 +54,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.85
+      - uses: dtolnay/rust-toolchain@1.87
       - run: cargo build -p knonos-core -p knonos-server -p knonos-demo
 
   web:

@@ -4,7 +4,7 @@ use core::{fmt, future::Future};
 
 use knonos_core::{
     Error,
-    envelope::{Envelope, ProofType, Registration},
+    envelope::{Envelope, ProofType, Registration, Suite},
     identity::{KeyId, PublicKey, RpId},
     verify::{Verified, VerifyInput, verify, verify_registration, verify_unknown_key},
 };
@@ -52,6 +52,8 @@ pub enum Reason {
     Malformed(Error),
     /// The proof type is not the one this endpoint accepts.
     WrongType,
+    /// The proof's suite is not one this verifier accepts.
+    Suite(Suite),
     /// No record exists for the key identifier.
     UnknownKey,
     /// The proof did not verify.
@@ -106,11 +108,12 @@ pub struct Verifier<C> {
     pub max_skew_ms: u64,
     /// Lifetime of issued challenges, in milliseconds.
     pub challenge_ttl_ms: u64,
+    suites: Vec<Suite>,
 }
 
 impl<C: ReplayCache> Verifier<C> {
     /// A verifier with the default 30-second window and 60-second
-    /// challenges.
+    /// challenges, accepting every suite.
     pub fn new(rp_id: RpId, cache: C, challenge_key: ChallengeKey) -> Self {
         Self {
             rp_id,
@@ -118,6 +121,32 @@ impl<C: ReplayCache> Verifier<C> {
             challenge_key,
             max_skew_ms: knonos_core::DEFAULT_MAX_SKEW_MS,
             challenge_ttl_ms: DEFAULT_CHALLENGE_TTL_MS,
+            suites: Suite::ALL.to_vec(),
+        }
+    }
+
+    /// Accepts only `suites`, for registration and for every proof.
+    ///
+    /// Use this to stop accepting a suite once it is no longer trusted, for
+    /// example `&[Suite::P384MlDsa44]` to require post-quantum proofs.
+    /// Records of a dropped suite can then no longer authenticate, or
+    /// authorise their own rotation, so move them to a kept suite first.
+    #[must_use]
+    pub fn with_suites(mut self, suites: &[Suite]) -> Self {
+        self.suites = suites.to_vec();
+        self
+    }
+
+    /// The suites this verifier accepts.
+    pub fn suites(&self) -> &[Suite] {
+        &self.suites
+    }
+
+    fn check_suite(&self, suite: Suite) -> Result<(), Rejection> {
+        if self.suites.contains(&suite) {
+            Ok(())
+        } else {
+            Err(reject(Reason::Suite(suite)))
         }
     }
 
@@ -138,7 +167,7 @@ impl<C: ReplayCache> Verifier<C> {
             .issue(&self.rp_id, now_ms, self.challenge_ttl_ms)
     }
 
-    /// Checks a registration request (`X || envelope`). The caller stores
+    /// Checks a registration request (`envelope || X`). The caller stores
     /// the record if it accepts the account.
     ///
     /// # Errors
@@ -152,6 +181,7 @@ impl<C: ReplayCache> Verifier<C> {
     ) -> Result<Accepted, Rejection> {
         let reg = Registration::decode(wire).map_err(|e| reject(Reason::Malformed(e)))?;
         let env = reg.envelope();
+        self.check_suite(env.suite())?;
         let (max_skew_ms, challenged, expiry) = self.freshness(env, now_ms, freshness)?;
         let input = VerifyInput {
             max_skew_ms,
@@ -194,6 +224,7 @@ impl<C: ReplayCache> Verifier<C> {
         if env.kind() != kind {
             return Err(reject(Reason::WrongType));
         }
+        self.check_suite(env.suite())?;
         // 2. Freshness, before the lookup, so clock_skew replies reveal
         // nothing about which keys exist.
         let (max_skew_ms, challenged, expiry) = self.freshness(&env, now_ms, freshness)?;

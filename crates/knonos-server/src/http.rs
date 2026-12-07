@@ -31,8 +31,9 @@ pub const FORM_FIELD: &str = "knonos";
 /// The `Authorization` scheme that carries an envelope.
 pub const AUTH_SCHEME: &str = "Knonos";
 
-/// Upper bound on an encoded envelope or registration, in characters.
-const MAX_ENCODED: usize = 2048;
+/// Upper bound on an encoded envelope or registration, in characters: the
+/// largest registration of any suite in base64url.
+const MAX_ENCODED: usize = (knonos_core::envelope::MAX_REGISTRATION_LEN * 4).div_ceil(3);
 
 fn carrier_err(what: &'static str) -> Rejection {
     Rejection::InvalidProof(Reason::Carrier(what))
@@ -198,6 +199,11 @@ pub trait ProofVerifier: Send + Sync {
     fn verifier(&self) -> &Verifier<Self::Cache>;
 
     /// The stored public key for `key_id`, if an account has it.
+    ///
+    /// Return an already parsed key, for example from an in-memory cache.
+    /// Parsing a stored record costs up to about 70 µs for the hybrid suite
+    /// (ML-DSA key expansion), and a lookup miss does no parsing, so parsing
+    /// here would let response times reveal which keys are registered.
     fn public_key(&self, key_id: KeyId) -> impl Future<Output = Option<PublicKey>> + Send;
 }
 

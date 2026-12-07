@@ -17,6 +17,31 @@ function status(el, text, kind = "") {
   el.className = `status ${kind}`;
 }
 
+const SUITES = {
+  ed25519: { byte: 1, label: "Ed25519", proof: [["proof", "Proof R ‖ s", 64]], key: [["pk", "Public key X", 32]] },
+  p384: { byte: 2, label: "ECDSA P-384", proof: [["proof", "ECDSA r ‖ s", 96]], key: [["pk", "Public key X (P-384)", 49]] },
+  "p384-mldsa44": {
+    byte: 3,
+    label: "ECDSA P-384 + ML-DSA-44, both must verify",
+    proof: [
+      ["proof", "ECDSA r ‖ s", 96],
+      ["pq", "ML-DSA-44 signature", 2420],
+    ],
+    key: [
+      ["pk", "Public key (P-384)", 49],
+      ["pq", "Public key (ML-DSA-44)", 1312],
+    ],
+  },
+};
+const SUITE_BY_BYTE = Object.fromEntries(Object.entries(SUITES).map(([name, s]) => [s.byte, name]));
+const ALGORITHMS = { ed25519: "Ed25519", p384: "P-384", "ml-dsa-44": "ML-DSA-44" };
+
+/** Hex, shortened in the middle when long. */
+function shortHex(bytes, keep = 48) {
+  if (bytes.length <= keep) return toHex(bytes);
+  return `${toHex(bytes.subarray(0, keep))}… (${bytes.length} bytes)`;
+}
+
 function ms(x) {
   return x < 1 ? `${(x * 1000).toFixed(0)} µs` : `${x.toFixed(x < 10 ? 2 : 0)} ms`;
 }
@@ -29,16 +54,23 @@ function renderKey() {
   $("no-key").hidden = !!k;
   $("create-key").hidden = !!k;
   $("prefer-wasm").parentElement.hidden = !!k;
+  $("suite-pick").hidden = !!k;
   $("forget-key").hidden = !k;
   for (const id of ["register", "login"]) $(id).disabled = !k;
   $("send").disabled = !k;
   if (!k) return;
-  $("key-storage").textContent =
-    k.storage === "webcrypto"
-      ? "WebCrypto, non-extractable: page scripts can use it but not read it"
-      : "WebAssembly signer in a worker; the key is sealed under a non-extractable AES key";
+  $("key-suite").textContent = SUITES[k.suite].label;
+  $("key-storage").textContent = k.parts
+    .map(
+      (p) =>
+        `${ALGORITHMS[p.algorithm]}: ` +
+        (p.storage === "webcrypto"
+          ? "WebCrypto, non-extractable (page scripts can use it but not read it)"
+          : "WebAssembly worker, sealed under a non-extractable AES key (injected script could steal it)"),
+    )
+    .join(" · ");
   $("key-id").textContent = toHex(k.keyId);
-  $("key-pub").textContent = toHex(k.publicKey);
+  $("key-pub").textContent = shortHex(k.publicKey, 64);
   $("key-device").textContent = toHex(k.deviceId);
 }
 
@@ -76,8 +108,8 @@ function showAccount(account) {
   $("acct-record").textContent = [
     `user_id     ${account.user_id}   16 B`,
     `key_id      ${account.key_id}   16 B`,
-    `public_key  ${account.public_key}   32 B`,
     `suite       ${account.suite}   1 B`,
+    `public_key  ${account.public_key.length > 128 ? `${account.public_key.slice(0, 96)}…` : account.public_key}   ${account.public_key.length / 2} B`,
     `epoch       ${account.epoch}   4 B`,
     `created_at  ${new Date(account.created_at_ms).toISOString()}   8 B`,
   ].join("\n");
@@ -196,27 +228,24 @@ async function resend(tamper) {
 
 // ---- proof inspector ------------------------------------------------------
 
-const FIELDS = [
+const HEADER = [
   ["suite", "Suite", 1],
   ["type", "Type", 1],
   ["key_id", "Key ID", 16],
   ["ts", "Timestamp", 8],
   ["nonce", "Nonce", 16],
   ["mlen", "Metadata length", 2],
-  ["md", "Metadata (CBOR)", null],
-  ["proof", "Proof R ‖ s", 64],
 ];
 
+/** Splits an envelope (followed, for registration, by the public key) into labelled fields. */
 function segments(bytes, isRegistration) {
+  const suite = SUITES[SUITE_BY_BYTE[bytes[0]]];
+  const mlen = (bytes[42] << 8) | bytes[43];
+  const fields = [...HEADER, ["md", "Metadata (CBOR)", mlen], ...suite.proof];
+  if (isRegistration) fields.push(...suite.key);
   const segs = [];
   let at = 0;
-  if (isRegistration) {
-    segs.push(["pk", "Public key X", bytes.subarray(0, 32)]);
-    at = 32;
-  }
-  const mlen = (bytes[at + 42] << 8) | bytes[at + 43];
-  for (const [cls, label, len] of FIELDS) {
-    const n = len ?? mlen;
+  for (const [cls, label, n] of fields) {
     segs.push([cls, label, bytes.subarray(at, at + n)]);
     at += n;
   }
@@ -241,7 +270,8 @@ function showProof(proof, totalMs) {
     const span = document.createElement("span");
     span.className = `seg ${cls}`;
     span.title = `${label}: ${bytes.length} bytes`;
-    span.textContent = toHex(bytes);
+    // Post-quantum fields run to kilobytes; show their start.
+    span.textContent = bytes.length > 96 ? `${toHex(bytes.subarray(0, 96))}… ${bytes.length - 96} more bytes ` : toHex(bytes);
     dump.append(span);
     const li = document.createElement("li");
     li.innerHTML = `<span class="swatch ${cls}"></span>`;
@@ -255,9 +285,10 @@ function showProof(proof, totalMs) {
   const md = proof.metadata;
   const skew = proof.server_time_ms - proof.timestamp_ms;
   const rows = [
+    ["Suite", SUITES[proof.suite]?.label ?? proof.suite],
     ["Type", proof.type],
     ["Freshness", proof.challenged ? "server challenge" : `timestamp, ${skew} ms behind server clock`],
-    ["Envelope", `${proof.envelope_len} bytes (108 fixed + ${proof.metadata_len} metadata)`],
+    ["Envelope", `${proof.envelope_len} bytes (44 header + ${proof.metadata_len} metadata + ${proof.proof_len} proof)`],
     ["Origin claimed", md.origin ?? "–"],
     ["Origin observed", proof.observed_origin ?? "–"],
     ["Origins match", proof.origin_matches === null ? "–" : proof.origin_matches ? "yes" : "NO: risk signal"],
@@ -313,7 +344,9 @@ async function refreshLog() {
 async function start() {
   const prefer = params.get("signer") === "wasm";
   $("prefer-wasm").checked = prefer;
-  client = await KnonosClient.open({ preferWasmSigner: prefer });
+  const suite = params.get("suite") ?? "p384-mldsa44";
+  $("suite").value = suite;
+  client = await KnonosClient.open({ preferWasmSigner: prefer, suite });
   window.knonos = client; // for poking at in the console and in tests
   $("rp-id").textContent = client.rpId;
   renderKey();
@@ -325,6 +358,11 @@ async function start() {
     const url = new URL(location.href);
     if (e.target.checked) url.searchParams.set("signer", "wasm");
     else url.searchParams.delete("signer");
+    location.replace(url);
+  });
+  $("suite").addEventListener("change", (e) => {
+    const url = new URL(location.href);
+    url.searchParams.set("suite", e.target.value);
     location.replace(url);
   });
   $("register").addEventListener("click", () => authenticate("register"));

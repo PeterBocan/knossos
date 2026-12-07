@@ -34,6 +34,8 @@ pub enum Error {
     WeakPublicKey,
     /// The envelope's key identifier does not belong to the public key.
     KeyIdMismatch,
+    /// The envelope's suite is not the stored key's suite.
+    SuiteMismatch,
     /// The proof timestamp is outside the verifier's freshness window.
     ClockSkew,
     /// The proof does not verify.
@@ -60,6 +62,7 @@ impl fmt::Display for Error {
             Self::InvalidPublicKey => f.write_str("invalid public key encoding"),
             Self::WeakPublicKey => f.write_str("weak public key"),
             Self::KeyIdMismatch => f.write_str("key identifier does not match public key"),
+            Self::SuiteMismatch => f.write_str("suite does not match public key"),
             Self::ClockSkew => f.write_str("timestamp outside freshness window"),
             Self::InvalidProof => f.write_str("invalid proof"),
             Self::Signer => f.write_str("signer failed"),

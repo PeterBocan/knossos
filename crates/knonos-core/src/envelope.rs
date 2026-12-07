@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! offset  size  field
-//!      0     1  suite          0x01 = Ed25519-compatible Schnorr
+//!      0     1  suite          see [`Suite`]
 //!      1     1  type           0x01 register, 0x02 authenticate,
 //!                              0x03 request proof, 0x04 rotate
 //!      2    16  key_id
@@ -10,11 +10,11 @@
 //!     26    16  nonce
 //!     42     2  metadata_len   0 to 1024, big-endian
 //!     44     n  metadata       deterministic CBOR
-//!   44+n    64  proof          R (32) || s (32)
+//!   44+n     p  proof          p = Suite::proof_len()
 //! ```
 //!
-//! A registration request is the 32-byte public key followed by an envelope
-//! of type register.
+//! A registration request is an envelope of type register followed by the
+//! public key being registered, whose length the envelope's suite fixes.
 
 use alloc::vec::Vec;
 
@@ -26,22 +26,47 @@ use crate::{
 
 /// Length of the fixed fields before the metadata.
 pub const HEADER_LEN: usize = 44;
-/// Length of the proof.
-pub const PROOF_LEN: usize = 64;
-/// Length of an envelope with no metadata.
-pub const MIN_ENVELOPE_LEN: usize = HEADER_LEN + PROOF_LEN;
-/// Length of an envelope with the largest permitted metadata.
-pub const MAX_ENVELOPE_LEN: usize = MIN_ENVELOPE_LEN + MAX_METADATA_LEN;
+/// Length of the longest proof of any suite.
+pub const MAX_PROOF_LEN: usize = Suite::P384MlDsa44.proof_len();
+/// Length of the longest public key of any suite.
+pub const MAX_PUBLIC_KEY_LEN: usize = Suite::P384MlDsa44.public_key_len();
+/// Length of the shortest possible envelope: Ed25519, no metadata.
+pub const MIN_ENVELOPE_LEN: usize = HEADER_LEN + Suite::Ed25519.proof_len();
+/// Length of the longest possible envelope of any suite.
+pub const MAX_ENVELOPE_LEN: usize = HEADER_LEN + MAX_METADATA_LEN + MAX_PROOF_LEN;
+/// Length of the longest possible registration request of any suite.
+pub const MAX_REGISTRATION_LEN: usize = MAX_ENVELOPE_LEN + MAX_PUBLIC_KEY_LEN;
 
-/// The proof system an envelope uses.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// Length of a P-384 public key: a compressed SEC1 point.
+pub const P384_PUBLIC_KEY_LEN: usize = 49;
+/// Length of a P-384 ECDSA signature: `r || s`, 48 bytes each.
+pub const P384_SIGNATURE_LEN: usize = 96;
+/// Length of an ML-DSA-44 public key.
+pub const ML_DSA_44_PUBLIC_KEY_LEN: usize = 1312;
+/// Length of an ML-DSA-44 signature.
+pub const ML_DSA_44_SIGNATURE_LEN: usize = 2420;
+
+/// The proof system an envelope uses. The suite is part of the transcript,
+/// so a proof made under one suite cannot be presented as another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[non_exhaustive]
 pub enum Suite {
-    /// Schnorr proof over Curve25519 in the Ed25519 encoding.
+    /// Schnorr proof over Curve25519 in the Ed25519 encoding (RFC 8032).
+    /// Public key 32 bytes, proof 64 bytes.
     Ed25519 = 0x01,
+    /// ECDSA over NIST P-384 with SHA-384 (FIPS 186-5), low-`s` only.
+    /// Public key 49 bytes (compressed SEC1), proof 96 bytes (`r || s`).
+    EcdsaP384 = 0x02,
+    /// ECDSA P-384 and ML-DSA-44 (FIPS 204) over the same transcript; both
+    /// must verify. Public key `P-384 key || ML-DSA-44 key`, 1361 bytes;
+    /// proof `ECDSA signature || ML-DSA-44 signature`, 2516 bytes.
+    P384MlDsa44 = 0x03,
 }
 
 impl Suite {
+    /// Every suite this implementation knows, oldest first.
+    pub const ALL: [Self; 3] = [Self::Ed25519, Self::EcdsaP384, Self::P384MlDsa44];
+
     /// Parses the suite byte.
     ///
     /// # Errors
@@ -50,14 +75,58 @@ impl Suite {
     pub fn from_byte(b: u8) -> Result<Self, Error> {
         match b {
             0x01 => Ok(Self::Ed25519),
+            0x02 => Ok(Self::EcdsaP384),
+            0x03 => Ok(Self::P384MlDsa44),
             other => Err(Error::UnsupportedSuite(other)),
         }
     }
 
     /// The suite byte.
     #[must_use]
-    pub fn to_byte(self) -> u8 {
+    pub const fn to_byte(self) -> u8 {
         self as u8
+    }
+
+    /// Length of this suite's public-key encoding.
+    #[must_use]
+    pub const fn public_key_len(self) -> usize {
+        match self {
+            Self::Ed25519 => 32,
+            Self::EcdsaP384 => P384_PUBLIC_KEY_LEN,
+            Self::P384MlDsa44 => P384_PUBLIC_KEY_LEN + ML_DSA_44_PUBLIC_KEY_LEN,
+        }
+    }
+
+    /// Length of this suite's proof.
+    #[must_use]
+    pub const fn proof_len(self) -> usize {
+        match self {
+            Self::Ed25519 => 64,
+            Self::EcdsaP384 => P384_SIGNATURE_LEN,
+            Self::P384MlDsa44 => P384_SIGNATURE_LEN + ML_DSA_44_SIGNATURE_LEN,
+        }
+    }
+
+    /// A short lowercase name: `ed25519`, `p384` or `p384-mldsa44`.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Ed25519 => "ed25519",
+            Self::EcdsaP384 => "p384",
+            Self::P384MlDsa44 => "p384-mldsa44",
+        }
+    }
+
+    /// Parses [`Suite::name`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::UnsupportedSuite`] (with value 0) for an unknown name.
+    pub fn from_name(name: &str) -> Result<Self, Error> {
+        Self::ALL
+            .into_iter()
+            .find(|s| s.name() == name)
+            .ok_or(Error::UnsupportedSuite(0))
     }
 }
 
@@ -111,7 +180,7 @@ pub struct Envelope {
     pub(crate) nonce: [u8; 16],
     pub(crate) metadata_bytes: Vec<u8>,
     pub(crate) metadata: Metadata,
-    pub(crate) proof: [u8; PROOF_LEN],
+    pub(crate) proof: Vec<u8>,
 }
 
 impl Envelope {
@@ -158,16 +227,16 @@ impl Envelope {
         &self.metadata_bytes
     }
 
-    /// The 64-byte proof `R || s`.
+    /// The proof, [`Suite::proof_len`] bytes.
     #[must_use]
-    pub fn proof(&self) -> &[u8; PROOF_LEN] {
+    pub fn proof(&self) -> &[u8] {
         &self.proof
     }
 
     /// The encoded length in bytes.
     #[must_use]
     pub fn encoded_len(&self) -> usize {
-        MIN_ENVELOPE_LEN + self.metadata_bytes.len()
+        HEADER_LEN + self.metadata_bytes.len() + self.proof.len()
     }
 
     /// Serialises the envelope.
@@ -199,7 +268,18 @@ impl Envelope {
     /// [`Error::UnsupportedSuite`], [`Error::UnsupportedType`],
     /// [`Error::MetadataTooLong`] or [`Error::InvalidMetadata`].
     pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
-        if bytes.len() < MIN_ENVELOPE_LEN {
+        let (envelope, used) = Self::decode_prefix(bytes)?;
+        if used == bytes.len() {
+            Ok(envelope)
+        } else {
+            Err(Error::TrailingBytes)
+        }
+    }
+
+    /// Parses the envelope at the start of `bytes` and returns it with its
+    /// length. The suite and the metadata length fix where it ends.
+    fn decode_prefix(bytes: &[u8]) -> Result<(Self, usize), Error> {
+        if bytes.len() < HEADER_LEN {
             return Err(Error::Truncated);
         }
         let suite = Suite::from_byte(bytes[0])?;
@@ -211,16 +291,14 @@ impl Envelope {
         if metadata_len > MAX_METADATA_LEN {
             return Err(Error::MetadataTooLong);
         }
-        let total = MIN_ENVELOPE_LEN + metadata_len;
+        let proof_at = HEADER_LEN + metadata_len;
+        let total = proof_at + suite.proof_len();
         if bytes.len() < total {
             return Err(Error::Truncated);
         }
-        if bytes.len() > total {
-            return Err(Error::TrailingBytes);
-        }
-        let metadata_bytes = &bytes[HEADER_LEN..HEADER_LEN + metadata_len];
+        let metadata_bytes = &bytes[HEADER_LEN..proof_at];
         let metadata = Metadata::decode(metadata_bytes)?;
-        Ok(Self {
+        let envelope = Self {
             suite,
             kind,
             key_id,
@@ -228,8 +306,9 @@ impl Envelope {
             nonce,
             metadata_bytes: metadata_bytes.into(),
             metadata,
-            proof: array(&bytes[HEADER_LEN + metadata_len..]),
-        })
+            proof: bytes[proof_at..total].into(),
+        };
+        Ok((envelope, total))
     }
 }
 
@@ -253,12 +332,13 @@ impl Registration {
         &self.envelope
     }
 
-    /// Serialises as `public_key || envelope`.
+    /// Serialises as `envelope || public_key`.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(32 + self.envelope.encoded_len());
-        out.extend_from_slice(self.public_key.as_bytes());
+        let key = self.public_key.as_bytes();
+        let mut out = Vec::with_capacity(self.envelope.encoded_len() + key.len());
         self.envelope.encode_into(&mut out);
+        out.extend_from_slice(key);
         out
     }
 
@@ -266,18 +346,25 @@ impl Registration {
     ///
     /// # Errors
     ///
-    /// Any [`Envelope::decode`] error, [`Error::InvalidPublicKey`] or
-    /// [`Error::WeakPublicKey`] for a bad key, and [`Error::UnexpectedType`]
-    /// if the envelope is not of type register.
+    /// Any [`Envelope::decode`] error, [`Error::UnexpectedType`] if the
+    /// envelope is not of type register, [`Error::Truncated`] or
+    /// [`Error::TrailingBytes`] if the key is not exactly the suite's key
+    /// length, and [`Error::InvalidPublicKey`] or [`Error::WeakPublicKey`]
+    /// for a bad key.
     pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
-        if bytes.len() < 32 + MIN_ENVELOPE_LEN {
-            return Err(Error::Truncated);
-        }
-        let public_key = PublicKey::from_bytes(&array(&bytes[..32]))?;
-        let envelope = Envelope::decode(&bytes[32..])?;
+        let (envelope, used) = Envelope::decode_prefix(bytes)?;
         if envelope.kind != ProofType::Register {
             return Err(Error::UnexpectedType);
         }
+        let key = &bytes[used..];
+        let want = envelope.suite.public_key_len();
+        if key.len() < want {
+            return Err(Error::Truncated);
+        }
+        if key.len() > want {
+            return Err(Error::TrailingBytes);
+        }
+        let public_key = PublicKey::from_bytes(envelope.suite, key)?;
         Ok(Self {
             public_key,
             envelope,

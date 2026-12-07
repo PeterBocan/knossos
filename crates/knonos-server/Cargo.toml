@@ -8,7 +8,7 @@ publish.workspace = true
 
 [dependencies]
 axum = { version = "0.8.9", default-features = false, features = ["original-uri"], optional = true }
-base64 = "0.23.1"
+base64 = { version = "0.23.1", optional = true }
 getrandom = "0.4"
 hmac = "0.13"
 knonos-core = { path = "../knonos-core" }
@@ -21,8 +21,11 @@ zeroize = "1.9"
 workspace = true
 
 [features]
-default = ["axum"]
-axum = ["dep:axum", "dep:serde_json"]
+default = ["axum", "aws-lc"]
+axum = ["dep:axum", "dep:base64", "dep:serde_json"]
+# Verify P-384 (suites 2 and 3) with AWS-LC, about four times faster than
+# pure Rust. Needs a C compiler; turn off default features to avoid it.
+aws-lc = ["knonos-core/aws-lc"]
 redis = ["dep:redis"]
 
 [dev-dependencies]

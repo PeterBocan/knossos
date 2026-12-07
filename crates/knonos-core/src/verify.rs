@@ -8,12 +8,16 @@
 //! only after verification stops forged proofs from filling the cache.
 
 use curve25519_dalek::{Scalar, constants::ED25519_BASEPOINT_COMPRESSED};
-use ed25519_dalek::Signature;
+use ed25519_dalek::{Signature, VerifyingKey};
+use ml_dsa::MlDsa44;
+use p384::ecdsa as p384_ecdsa;
+use p384::elliptic_curve::scalar::IsHigh as _;
+use signature::Verifier as _;
 
 use crate::{
     DEFAULT_MAX_SKEW_MS, Error,
-    envelope::{Envelope, ProofType, Registration},
-    identity::{KeyId, PublicKey, RpId},
+    envelope::{Envelope, P384_SIGNATURE_LEN, ProofType, Registration, Suite},
+    identity::{Inner, KeyId, PublicKey, RpId},
     transcript::{self, TranscriptFields},
 };
 
@@ -82,37 +86,141 @@ impl Verified {
     }
 }
 
-/// Strict Ed25519 verification of `proof` over `message`.
+/// Strict verification of `proof` over `message` under `public_key`'s
+/// suite. For the hybrid suite both signatures must verify.
 pub(crate) fn check_signature(
     public_key: &PublicKey,
     message: &[u8],
-    proof: &[u8; 64],
+    proof: &[u8],
 ) -> Result<(), Error> {
+    if proof.len() != public_key.suite().proof_len() {
+        return Err(Error::InvalidProof);
+    }
+    match public_key.inner() {
+        Inner::Ed25519(key) => check_ed25519(key, message, proof),
+        Inner::EcdsaP384(key) => check_p384(key, message, proof),
+        Inner::P384MlDsa44(ec, pq) => {
+            let (ec_proof, pq_proof) = proof.split_at(P384_SIGNATURE_LEN);
+            // Check both, so a failure costs the same whichever half failed.
+            let ec_ok = check_p384(ec, message, ec_proof);
+            let pq_ok = check_ml_dsa_44(pq, message, pq_proof);
+            ec_ok.and(pq_ok)
+        }
+    }
+}
+
+/// Strict Ed25519: canonical `s`, canonical `R`, no small-order `R` or key.
+fn check_ed25519(key: &VerifyingKey, message: &[u8], proof: &[u8]) -> Result<(), Error> {
+    let mut sig = [0u8; 64];
+    sig.copy_from_slice(proof);
     // ed25519-dalek also rejects s >= l, but only while no crate in the
     // build enables its `legacy_compatibility` feature. Check it here so the
     // guarantee does not depend on feature unification.
     let mut s = [0u8; 32];
-    s.copy_from_slice(&proof[32..]);
+    s.copy_from_slice(&sig[32..]);
     if bool::from(Scalar::from_canonical_bytes(s).is_none()) {
         return Err(Error::InvalidProof);
     }
-    public_key
-        .verifying_key()
-        .verify_strict(message, &Signature::from_bytes(proof))
+    key.verify_strict(message, &Signature::from_bytes(&sig))
         .map_err(|_| Error::InvalidProof)
+}
+
+/// Strict ECDSA P-384 over SHA-384: `r` and `s` in `[1, n)`, `s <= n/2`.
+fn check_p384(key: &p384_ecdsa::VerifyingKey, message: &[u8], proof: &[u8]) -> Result<(), Error> {
+    let sig = p384_ecdsa::Signature::from_slice(proof).map_err(|_| Error::InvalidProof)?;
+    // One signature per message: reject the high-s twin.
+    if bool::from(sig.s().is_high()) {
+        return Err(Error::InvalidProof);
+    }
+    p384_verify(key, message, &sig)
+}
+
+#[cfg(not(feature = "aws-lc"))]
+fn p384_verify(
+    key: &p384_ecdsa::VerifyingKey,
+    message: &[u8],
+    sig: &p384_ecdsa::Signature,
+) -> Result<(), Error> {
+    key.verify(message, sig).map_err(|_| Error::InvalidProof)
+}
+
+/// The same check in AWS-LC. The key was validated when parsed, and `sig`
+/// already passed the range and low-s checks.
+#[cfg(feature = "aws-lc")]
+fn p384_verify(
+    key: &p384_ecdsa::VerifyingKey,
+    message: &[u8],
+    sig: &p384_ecdsa::Signature,
+) -> Result<(), Error> {
+    use aws_lc_rs::signature::{ECDSA_P384_SHA384_FIXED, UnparsedPublicKey};
+    let point = key.to_sec1_point(false);
+    UnparsedPublicKey::new(&ECDSA_P384_SHA384_FIXED, point.as_bytes())
+        .verify(message, &sig.to_bytes())
+        .map_err(|_| Error::InvalidProof)
+}
+
+/// Pure-Rust P-384 verification, for comparing against the AWS-LC path.
+#[cfg(feature = "aws-lc")]
+#[doc(hidden)]
+#[must_use]
+pub fn p384_verify_reference(public_key: &PublicKey, message: &[u8], proof: &[u8]) -> bool {
+    let Inner::EcdsaP384(key) = public_key.inner() else {
+        return false;
+    };
+    p384_ecdsa::Signature::from_slice(proof)
+        .is_ok_and(|sig| !bool::from(sig.s().is_high()) && key.verify(message, &sig).is_ok())
+}
+
+/// [`check_signature`] for comparing against [`p384_verify_reference`].
+#[cfg(feature = "aws-lc")]
+#[doc(hidden)]
+#[must_use]
+pub fn check_signature_for_tests(public_key: &PublicKey, message: &[u8], proof: &[u8]) -> bool {
+    check_signature(public_key, message, proof).is_ok()
+}
+
+/// ML-DSA-44 (FIPS 204, algorithm 3) with an empty context string. Decoding
+/// rejects malformed hints, so each signature has one encoding.
+fn check_ml_dsa_44(
+    key: &ml_dsa::VerifyingKey<MlDsa44>,
+    message: &[u8],
+    proof: &[u8],
+) -> Result<(), Error> {
+    let sig = ml_dsa::Signature::<MlDsa44>::try_from(proof).map_err(|_| Error::InvalidProof)?;
+    if key.verify_with_context(message, &[], &sig) {
+        Ok(())
+    } else {
+        Err(Error::InvalidProof)
+    }
+}
+
+/// Replaces a high `s` in the leading P-384 signature of `proof` with
+/// `n - s`. Both verify; only the low one is accepted.
+pub(crate) fn normalize_p384_s(proof: &mut [u8]) -> Result<(), Error> {
+    let part = proof
+        .get_mut(..P384_SIGNATURE_LEN)
+        .ok_or(Error::InvalidProof)?;
+    let sig = p384_ecdsa::Signature::from_slice(part).map_err(|_| Error::InvalidProof)?;
+    part.copy_from_slice(&sig.normalize_s().to_bytes());
+    Ok(())
 }
 
 /// Verifies `envelope` against the stored `public_key`.
 ///
 /// Checks, in order: the proof type, that the verifier's context suits the
-/// type, the freshness window, that the key identifier belongs to the key,
-/// and the proof under strict Ed25519 rules (canonical `s`, canonical `R`,
-/// no small-order `R` or key).
+/// type, the freshness window, that the envelope's suite is the key's, that
+/// the key identifier belongs to the key, and the proof under the suite's
+/// strict rules:
+///
+/// - Ed25519: canonical `s`, canonical `R`, no small-order `R` or key.
+/// - ECDSA P-384: `r` and `s` in `[1, n)` and `s <= n/2`.
+/// - P-384 + ML-DSA-44: both of the ECDSA and ML-DSA-44 signatures.
 ///
 /// # Errors
 ///
 /// [`Error::UnexpectedType`], [`Error::InvalidContext`],
-/// [`Error::ClockSkew`], [`Error::KeyIdMismatch`] or [`Error::InvalidProof`].
+/// [`Error::ClockSkew`], [`Error::SuiteMismatch`], [`Error::KeyIdMismatch`]
+/// or [`Error::InvalidProof`].
 /// Report only [`Error::ClockSkew`] to the client; collapse the rest into
 /// one response.
 pub fn verify(
@@ -126,6 +234,12 @@ pub fn verify(
     transcript::check_context(input.kind, input.context)?;
     if envelope.timestamp_ms.abs_diff(input.now_ms) > input.max_skew_ms {
         return Err(Error::ClockSkew);
+    }
+    if envelope.suite != public_key.suite() {
+        // A registered key_id named with the wrong suite must cost as much
+        // as an unregistered one, or timing reveals that the key exists.
+        let _ = verify_unknown_key(envelope, input);
+        return Err(Error::SuiteMismatch);
     }
     if envelope.key_id != public_key.key_id() {
         return Err(Error::KeyIdMismatch);
@@ -171,22 +285,63 @@ pub fn verify_registration(
 /// then fails. Call it on a lookup miss so the response time does not reveal
 /// whether a key is registered.
 ///
+/// The work matches a [`verify`] against an already parsed [`PublicKey`];
+/// with the `std` feature the dummy keys are built once and cached.
+///
 /// Always returns [`Error::InvalidProof`].
 pub fn verify_unknown_key(envelope: &Envelope, input: &VerifyInput<'_>) -> Error {
-    // The base point: a valid, canonical, prime-order key nobody signs with.
-    let dummy = PublicKey::from_bytes(&ED25519_BASEPOINT_COMPRESSED.to_bytes())
-        .expect("the base point is a valid public key");
-    if let Ok(m) = transcript::build(&TranscriptFields {
-        suite: envelope.suite,
-        kind: envelope.kind,
-        rp_id: input.rp_id,
-        public_key: &dummy,
-        timestamp_ms: envelope.timestamp_ms,
-        nonce: &envelope.nonce,
-        metadata: &envelope.metadata_bytes,
-        context: input.context,
-    }) {
-        let _ = core::hint::black_box(check_signature(&dummy, &m, &envelope.proof));
-    }
+    with_dummy_key(envelope.suite, |dummy| {
+        if let Ok(m) = transcript::build(&TranscriptFields {
+            suite: envelope.suite,
+            kind: envelope.kind,
+            rp_id: input.rp_id,
+            public_key: dummy,
+            timestamp_ms: envelope.timestamp_ms,
+            nonce: &envelope.nonce,
+            metadata: &envelope.metadata_bytes,
+            context: input.context,
+        }) {
+            let _ = core::hint::black_box(check_signature(dummy, &m, &envelope.proof));
+        }
+    });
     Error::InvalidProof
+}
+
+/// A valid key of `suite` that nobody signs with: the base point for the
+/// curves, and for ML-DSA-44 the key from the all-zero seed.
+fn dummy_key(suite: Suite) -> PublicKey {
+    let ed25519 = || {
+        PublicKey::from_bytes(Suite::Ed25519, &ED25519_BASEPOINT_COMPRESSED.to_bytes())
+            .expect("the base point is a valid public key")
+    };
+    let p384 = || {
+        p384_ecdsa::VerifyingKey::from_affine(p384::AffinePoint::GENERATOR)
+            .expect("the generator is a valid public key")
+    };
+    match suite {
+        Suite::Ed25519 => ed25519(),
+        Suite::EcdsaP384 => PublicKey::from_inner(Inner::EcdsaP384(p384())),
+        Suite::P384MlDsa44 => {
+            let pq = ml_dsa::ExpandedSigningKey::<MlDsa44>::from_seed(&ml_dsa::Seed::default())
+                .verifying_key();
+            PublicKey::from_inner(Inner::P384MlDsa44(p384(), alloc::boxed::Box::new(pq)))
+        }
+    }
+}
+
+#[cfg(feature = "std")]
+fn with_dummy_key<R>(suite: Suite, f: impl FnOnce(&PublicKey) -> R) -> R {
+    use std::sync::OnceLock;
+    static KEYS: [OnceLock<PublicKey>; 3] = [OnceLock::new(), OnceLock::new(), OnceLock::new()];
+    let slot = match suite {
+        Suite::Ed25519 => &KEYS[0],
+        Suite::EcdsaP384 => &KEYS[1],
+        Suite::P384MlDsa44 => &KEYS[2],
+    };
+    f(slot.get_or_init(|| dummy_key(suite)))
+}
+
+#[cfg(not(feature = "std"))]
+fn with_dummy_key<R>(suite: Suite, f: impl FnOnce(&PublicKey) -> R) -> R {
+    f(&dummy_key(suite))
 }

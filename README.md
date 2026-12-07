@@ -1,8 +1,17 @@
 # Knonos
 
-Passwordless authentication by non-interactive zero-knowledge proof. A user
+Passwordless authentication by non-interactive proof of key possession. A user
 holds one 32-byte secret that never leaves their device; each site stores a
-32-byte public key and checks a 108-byte proof sent in one request.
+public key and checks a proof sent in one request.
+
+Three proof suites are available. New keys default to the post-quantum
+hybrid; see [DESIGN.md section 4.1](DESIGN.md) for why.
+
+| Suite | Proof | Public key | Notes |
+| --- | --- | --- | --- |
+| `ed25519` (`0x01`) | 108 B | 32 B | Schnorr proof, Ed25519 encoding |
+| `p384` (`0x02`) | 140 B | 49 B | ECDSA P-384 |
+| `p384-mldsa44` (`0x03`, default) | 2560 B | 1361 B | ECDSA P-384 and ML-DSA-44; both must verify |
 
 - [DESIGN.md](DESIGN.md): design and rationale
 - [spec/knonos-v1.md](spec/knonos-v1.md): wire specification (draft)
@@ -16,10 +25,10 @@ protect real accounts.
 
 | Component | State |
 | --- | --- |
-| `crates/knonos-core` | Key derivation, metadata codec, envelope, transcript, prove (including a two-step API for external signers), strict verify |
-| `crates/knonos-server` | Verifier pipeline, replay cache with per-key quotas (in memory, or Redis with the `redis` feature), stateless challenges, axum extractors |
+| `crates/knonos-core` | Three suites; key derivation, metadata codec, envelope, transcript, prove (including a two-step API for external signers), strict verify. Optional `aws-lc` feature for fast P-384 verification |
+| `crates/knonos-server` | Verifier pipeline with a per-site list of accepted suites, replay cache with per-key quotas (in memory, or Redis with the `redis` feature), stateless challenges, axum extractors |
 | `crates/knonos-wasm` | wasm-bindgen bindings for the browser |
-| `packages/client` | TypeScript SDK: WebCrypto non-extractable key, WebAssembly fallback signer in a worker, request proofs, bounded clock-skew retry |
+| `packages/client` | TypeScript SDK: non-extractable WebCrypto keys per algorithm, WebAssembly fallback signer in a worker for algorithms WebCrypto lacks, request proofs, bounded clock-skew retry |
 | `examples/demo` | Demo site: registration, login, challenge mode, signed requests, replay and tamper attempts |
 | `knonos-ffi`, `knonos-agent` | Not started |
 
@@ -36,8 +45,10 @@ Open <http://localhost:8080> (use `localhost`, not `127.0.0.1`: the proof is
 bound to the host name). Create an identity, register, sign out and in, try
 challenge mode, then send a signed transfer and try replaying or tampering
 with it. The server log on the page shows why each rejected request failed.
-Add `?signer=wasm` to the URL to use the WebAssembly signer instead of
-WebCrypto.
+Pick the suite before creating the identity (or add `?suite=p384` or
+`?suite=ed25519` to the URL). Add `?signer=wasm` to use the WebAssembly signer
+instead of WebCrypto. Start the server with `--suites p384-mldsa44` to see a
+site refuse the other suites.
 
 Browser tests, with the demo running:
 
@@ -57,13 +68,16 @@ KNONOS_REDIS_URL=redis://127.0.0.1:6379/ cargo test -p knonos-server --features 
 
 ## Build and test
 
-Requires Rust 1.85 or later, and Node for the SDK.
+Requires Rust 1.87 or later, and Node for the SDK.
 
 ```sh
 cargo test --workspace                       # unit, protocol, vector and pipeline tests
-cargo run --release -p knonos-core --example bench
+cargo run --release -p knonos-core --features aws-lc --example bench
 scripts/build-web.sh                         # WebAssembly module and TypeScript SDK
 ```
+
+The server crate's default `aws-lc` feature needs a C compiler; build with
+`--no-default-features --features axum` to use pure-Rust P-384 instead.
 
 If your default toolchain lacks the `wasm32-unknown-unknown` target, point
 `CARGO` and `RUSTC` at one that has it when running `scripts/build-web.sh`.
@@ -76,19 +90,22 @@ KNONOS_UPDATE_VECTORS=1 cargo test -p knonos-core --test vectors
 
 ## Measured performance
 
-Apple Silicon laptop, release builds.
+Apple Silicon laptop, release builds, AWS-LC for P-384 verification. Browser
+figures are median / p99 over 300 proofs, including the SDK's check of each
+signature.
 
-| Operation | Native | Browser (Chrome 158) | Threshold |
-| --- | --- | --- | --- |
-| Prove | 14 µs | under 1 ms median in Chrome 158, Firefox 159 and WebKit 27.2; p99 0.3 ms (Chrome) to 2 ms | p99 under 5 ms on a phone |
-| Parse key and envelope, verify | 43 µs (p99 51 µs) | | p99 under 1 ms |
-| Server pipeline per request: parse, lookup, verify, replay cache | 55 to 125 µs | | |
-| Verifications per second per core | about 23,400 | | at least 10,000 |
-| Login request: envelope with SDK metadata | 173 bytes | | |
-| Registration request | 216 bytes | | |
-| WASM module, gzip | | 88 kB | under 150 kB |
+| Operation | `ed25519` | `p384` | `p384-mldsa44` | Threshold |
+| --- | --- | --- | --- | --- |
+| Prove, native | 14 µs | 0.16 ms | 0.50 ms | |
+| Verify, native (envelope parse + verify) | 35 µs | 0.17 ms | 0.22 ms | p99 under 1 ms |
+| Verifications per second per core | 28,000 | 5,800 | 4,400 | at least 10,000 (missed by P-384; see DESIGN.md section 9) |
+| Prove, Chrome 158 (WebCrypto) | 0.1 / 0.4 ms | 2.9 / 3.4 ms | 3.6 / 4.4 ms | p99 under 5 ms on a phone |
+| Prove, Firefox 159 and WebKit 27.2 | 0 / 1 ms | 3 / 5 ms | 4 / 10 ms (ML-DSA in the worker) | |
+| Login request with SDK metadata | 173 B | 205 B | 2625 B | |
+| Registration request with SDK metadata | 216 B | 265 B | 3997 B | |
+| WASM module, gzip, all suites | 135 kB | | | under 150 kB |
 
 Browser timers resolve to 0.1 ms (Chrome) or 1 ms (Firefox, WebKit). With
 the WebAssembly signer, a proof started from a click can wait one frame
-(about 16 ms in Chrome) for the worker's reply; signing itself takes 0.2 ms.
-Phone measurements and Safari itself are still to do (P2-10).
+(about 16 ms in Chrome) for the worker's reply. Phone measurements and Safari
+itself are still to do (P2-10).

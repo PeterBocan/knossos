@@ -1,23 +1,34 @@
 //! The persona's root secret, per-site keys, public keys and key identifiers.
 //!
 //! ```text
-//! site_seed = HKDF-SHA-512(ikm = root, salt = "knonos/v1/site-seed",
-//!                          info = u16(len(rp_id)) || rp_id || u32(epoch), L = 32)
-//! (x, X)    = Ed25519 key pair from site_seed
+//! info      = u16(len(rp_id)) || rp_id || u32(epoch)          (Ed25519)
+//!           = u16(len(rp_id)) || rp_id || u32(epoch) || suite (other suites)
+//! site_seed = HKDF-SHA-512(ikm = root, salt = "knonos/v1/site-seed", info, L = 32)
+//! (x, X)    = the suite's key pair from site_seed (see SiteKey::from_seed)
 //! key_id    = SHA-256("knonos/v1/key-id" || X)[0..16]
 //! ```
 
-use alloc::string::String;
+use alloc::{boxed::Box, string::String, vec::Vec};
 use core::fmt;
 
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use hmac::{Hmac, KeyInit, Mac};
+use ml_dsa::{EncodedVerifyingKey, ExpandedSigningKey, MlDsa44};
+use p384::ecdsa as p384_ecdsa;
 use sha2::{Digest, Sha256, Sha512};
 use zeroize::{Zeroize, Zeroizing};
 
 type HmacSha512 = Hmac<Sha512>;
 
-use crate::Error;
+use crate::{
+    Error,
+    envelope::{P384_PUBLIC_KEY_LEN, Suite},
+};
+
+/// Label for deriving a P-384 secret scalar from a site seed.
+pub const P384_KEY_TAG: &[u8] = b"knonos/v1/p384-key";
+/// Label for deriving an ML-DSA-44 key-generation seed from a site seed.
+pub const ML_DSA_44_KEY_TAG: &[u8] = b"knonos/v1/ml-dsa-44-key";
 
 /// HKDF salt for site-seed derivation.
 pub const SITE_SEED_SALT: &[u8] = b"knonos/v1/site-seed";
@@ -58,14 +69,17 @@ impl RootSecret {
         &self.0
     }
 
-    /// Derives the 32-byte site seed for `rp_id` at key generation `epoch`.
+    /// Derives the 32-byte site seed for `suite`, `rp_id` and key generation
+    /// `epoch`.
     ///
     /// This is HKDF-SHA-512 (RFC 5869) with a 32-byte output, written out
     /// on HMAC so that the pseudorandom key and the expanded block are
-    /// erased; one HMAC block covers the output. The seed is erased when the
-    /// returned value is dropped.
+    /// erased; one HMAC block covers the output. The suite byte ends the
+    /// `info` for every suite except Ed25519, which predates it, so each
+    /// suite gets an independent key. The seed is erased when the returned
+    /// value is dropped.
     #[must_use]
-    pub fn derive_site_seed(&self, rp_id: &RpId, epoch: u32) -> Zeroizing<[u8; 32]> {
+    pub fn derive_site_seed(&self, suite: Suite, rp_id: &RpId, epoch: u32) -> Zeroizing<[u8; 32]> {
         let id = rp_id.as_str().as_bytes();
         // RpId guarantees the length fits in u16.
         let id_len = u16::try_from(id.len()).unwrap_or(u16::MAX).to_be_bytes();
@@ -76,11 +90,18 @@ impl RootSecret {
             .finalize()
             .into_bytes()
             .into();
+        // Ed25519 predates suite separation and keeps its original info.
+        let suite_byte = [suite.to_byte()];
+        let suite_info: &[u8] = match suite {
+            Suite::Ed25519 => &[],
+            _ => &suite_byte,
+        };
         // HKDF-Expand, first block: T(1) = HMAC(PRK, info || 0x01).
         let mut t1: [u8; 64] = hmac_sha512(&prk)
             .chain_update(id_len)
             .chain_update(id)
             .chain_update(epoch.to_be_bytes())
+            .chain_update(suite_info)
             .chain_update([1u8])
             .finalize()
             .into_bytes()
@@ -92,10 +113,11 @@ impl RootSecret {
         seed
     }
 
-    /// Derives the signing key used with `rp_id` at key generation `epoch`.
+    /// Derives the `suite` signing key used with `rp_id` at key generation
+    /// `epoch`.
     #[must_use]
-    pub fn derive_site_key(&self, rp_id: &RpId, epoch: u32) -> SiteKey {
-        SiteKey::from_seed(&self.derive_site_seed(rp_id, epoch))
+    pub fn derive_site_key(&self, suite: Suite, rp_id: &RpId, epoch: u32) -> SiteKey {
+        SiteKey::from_seed(suite, &self.derive_site_seed(suite, rp_id, epoch))
     }
 }
 
@@ -173,27 +195,78 @@ impl fmt::Display for RpId {
 
 /// The signing key for one site. Its secret is erased when dropped.
 pub struct SiteKey {
-    pub(crate) signing: SigningKey,
+    seed: Zeroizing<[u8; 32]>,
+    pub(crate) secret: Secret,
     public: PublicKey,
 }
 
+/// The suite-specific secret key material. Each type erases itself on drop.
+pub(crate) enum Secret {
+    Ed25519(SigningKey),
+    EcdsaP384(p384_ecdsa::SigningKey),
+    P384MlDsa44(p384_ecdsa::SigningKey, Box<ExpandedSigningKey<MlDsa44>>),
+}
+
 impl SiteKey {
-    /// Builds the key pair from a 32-byte Ed25519 seed.
+    /// Builds the `suite` key pair from a 32-byte site seed.
+    ///
+    /// - Ed25519: the seed is the RFC 8032 secret key.
+    /// - ECDSA P-384: the secret scalar is the first candidate
+    ///   `HMAC-SHA-512(seed, P384_KEY_TAG || 0x00 || u8(i))[0..48]`,
+    ///   `i = 0, 1, ...`, that read as a big-endian integer lies in
+    ///   `[1, n)`. One candidate in about 2^190 is rejected.
+    /// - P-384 + ML-DSA-44: the P-384 scalar as above, and the ML-DSA-44
+    ///   key from `KeyGen_internal` (FIPS 204, algorithm 6) with
+    ///   `ξ = HMAC-SHA-512(seed, ML_DSA_44_KEY_TAG || 0x00)[0..32]`.
     #[must_use]
-    pub fn from_seed(seed: &[u8; 32]) -> Self {
-        let signing = SigningKey::from_bytes(seed);
-        let verifying = signing.verifying_key();
-        let public = PublicKey {
-            bytes: verifying.to_bytes(),
-            verifying,
+    pub fn from_seed(suite: Suite, seed: &[u8; 32]) -> Self {
+        let (secret, public) = match suite {
+            Suite::Ed25519 => {
+                let signing = SigningKey::from_bytes(seed);
+                let public = PublicKey::from_inner(Inner::Ed25519(signing.verifying_key()));
+                (Secret::Ed25519(signing), public)
+            }
+            Suite::EcdsaP384 => {
+                let signing = p384_from_seed(seed);
+                let public = PublicKey::from_inner(Inner::EcdsaP384(*signing.verifying_key()));
+                (Secret::EcdsaP384(signing), public)
+            }
+            Suite::P384MlDsa44 => {
+                let ec = p384_from_seed(seed);
+                let mut xi = hmac_sha512(seed)
+                    .chain_update(ML_DSA_44_KEY_TAG)
+                    .chain_update([0u8])
+                    .finalize()
+                    .into_bytes();
+                let mut xi32 = ml_dsa::Seed::default();
+                xi32.copy_from_slice(&xi[..32]);
+                xi.zeroize();
+                let pq = Box::new(ExpandedSigningKey::<MlDsa44>::from_seed(&xi32));
+                xi32.zeroize();
+                let public = PublicKey::from_inner(Inner::P384MlDsa44(
+                    *ec.verifying_key(),
+                    Box::new(pq.verifying_key()),
+                ));
+                (Secret::P384MlDsa44(ec, pq), public)
+            }
         };
-        Self { signing, public }
+        Self {
+            seed: Zeroizing::new(*seed),
+            secret,
+            public,
+        }
     }
 
-    /// The seed, for exporting this one site key to another device.
+    /// The suite.
+    #[must_use]
+    pub fn suite(&self) -> Suite {
+        self.public.suite
+    }
+
+    /// The site seed, for exporting this one site key to another device.
     #[must_use]
     pub fn expose_seed(&self) -> &[u8; 32] {
-        self.signing.as_bytes()
+        &self.seed
     }
 
     /// The public half, which the site stores.
@@ -209,6 +282,24 @@ impl SiteKey {
     }
 }
 
+/// The P-384 secret scalar for a site seed, by rejection sampling.
+fn p384_from_seed(seed: &[u8; 32]) -> p384_ecdsa::SigningKey {
+    for i in 0..=u8::MAX {
+        let mut candidate = hmac_sha512(seed)
+            .chain_update(P384_KEY_TAG)
+            .chain_update([0u8, i])
+            .finalize()
+            .into_bytes();
+        let key = p384_ecdsa::SigningKey::from_slice(&candidate[..48]);
+        candidate.zeroize();
+        if let Ok(key) = key {
+            return key;
+        }
+    }
+    // 256 consecutive candidates out of range: probability about 2^-48640.
+    unreachable!("P-384 rejection sampling exhausted")
+}
+
 impl fmt::Debug for SiteKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SiteKey")
@@ -217,59 +308,159 @@ impl fmt::Debug for SiteKey {
     }
 }
 
-/// A site public key `X`, validated to be a canonical, non-weak encoding.
-#[derive(Clone, PartialEq, Eq)]
+/// A validated site public key `X`.
+///
+/// Every suite has one canonical encoding of each key; [`PublicKey::as_bytes`]
+/// returns it, and the key identifier and transcript use it.
+#[derive(Clone)]
 pub struct PublicKey {
-    bytes: [u8; 32],
-    verifying: VerifyingKey,
+    suite: Suite,
+    bytes: Vec<u8>,
+    inner: Inner,
+}
+
+#[derive(Clone)]
+pub(crate) enum Inner {
+    Ed25519(VerifyingKey),
+    EcdsaP384(p384_ecdsa::VerifyingKey),
+    P384MlDsa44(p384_ecdsa::VerifyingKey, Box<ml_dsa::VerifyingKey<MlDsa44>>),
+}
+
+fn p384_bytes(key: &p384_ecdsa::VerifyingKey) -> [u8; P384_PUBLIC_KEY_LEN] {
+    let point = key.to_sec1_point(true);
+    let mut out = [0u8; P384_PUBLIC_KEY_LEN];
+    out.copy_from_slice(point.as_bytes());
+    out
+}
+
+fn p384_from_bytes(bytes: &[u8]) -> Result<p384_ecdsa::VerifyingKey, Error> {
+    // Compressed form only: one encoding per key.
+    if bytes.len() != P384_PUBLIC_KEY_LEN || !matches!(bytes[0], 0x02 | 0x03) {
+        return Err(Error::InvalidPublicKey);
+    }
+    let key =
+        p384_ecdsa::VerifyingKey::from_sec1_bytes(bytes).map_err(|_| Error::InvalidPublicKey)?;
+    // Rejects an x coordinate encoded at or above the field modulus.
+    if p384_bytes(&key)[..] != *bytes {
+        return Err(Error::InvalidPublicKey);
+    }
+    Ok(key)
 }
 
 impl PublicKey {
-    /// Parses a stored or received public key.
+    pub(crate) fn from_inner(inner: Inner) -> Self {
+        let (suite, bytes) = match &inner {
+            Inner::Ed25519(k) => (Suite::Ed25519, k.to_bytes().to_vec()),
+            Inner::EcdsaP384(k) => (Suite::EcdsaP384, p384_bytes(k).to_vec()),
+            Inner::P384MlDsa44(ec, pq) => {
+                let mut b = p384_bytes(ec).to_vec();
+                b.extend_from_slice(&pq.encode());
+                (Suite::P384MlDsa44, b)
+            }
+        };
+        Self {
+            suite,
+            bytes,
+            inner,
+        }
+    }
+
+    /// Parses a stored or received `suite` public key.
     ///
-    /// Checks that the encoding is canonical and the point does not have
-    /// small order. Use [`PublicKey::check_prime_order`] in addition when
-    /// accepting a new key at registration.
+    /// - Ed25519: the encoding must be canonical and the point must not
+    ///   have small order. Use [`PublicKey::check_prime_order`] in addition
+    ///   when accepting a new key at registration.
+    /// - P-384: a compressed SEC1 point on the curve, `x` below the field
+    ///   modulus. The group has prime order, so no further check is needed.
+    /// - P-384 + ML-DSA-44: the P-384 key as above, then a 1312-byte
+    ///   ML-DSA-44 key (every such string is a valid key).
     ///
     /// # Errors
     ///
-    /// [`Error::InvalidPublicKey`] for a non-canonical or undecodable
-    /// encoding, [`Error::WeakPublicKey`] for a small-order point.
-    pub fn from_bytes(bytes: &[u8; 32]) -> Result<Self, Error> {
-        let verifying = VerifyingKey::from_bytes(bytes).map_err(|_| Error::InvalidPublicKey)?;
-        // ed25519-dalek accepts non-canonical y coordinates; we do not.
-        if verifying.to_edwards().compress().to_bytes() != *bytes {
+    /// [`Error::InvalidPublicKey`] for a wrong length or an invalid or
+    /// non-canonical encoding, [`Error::WeakPublicKey`] for a small-order
+    /// Ed25519 point.
+    pub fn from_bytes(suite: Suite, bytes: &[u8]) -> Result<Self, Error> {
+        if bytes.len() != suite.public_key_len() {
             return Err(Error::InvalidPublicKey);
         }
-        if verifying.is_weak() {
-            return Err(Error::WeakPublicKey);
-        }
+        let inner = match suite {
+            Suite::Ed25519 => {
+                let mut b = [0u8; 32];
+                b.copy_from_slice(bytes);
+                let verifying =
+                    VerifyingKey::from_bytes(&b).map_err(|_| Error::InvalidPublicKey)?;
+                // ed25519-dalek accepts non-canonical y coordinates; we do not.
+                if verifying.to_edwards().compress().to_bytes() != b {
+                    return Err(Error::InvalidPublicKey);
+                }
+                if verifying.is_weak() {
+                    return Err(Error::WeakPublicKey);
+                }
+                Inner::Ed25519(verifying)
+            }
+            Suite::EcdsaP384 => Inner::EcdsaP384(p384_from_bytes(bytes)?),
+            Suite::P384MlDsa44 => {
+                let (ec, pq) = bytes.split_at(P384_PUBLIC_KEY_LEN);
+                let ec = p384_from_bytes(ec)?;
+                let pq = EncodedVerifyingKey::<MlDsa44>::try_from(pq)
+                    .map_err(|_| Error::InvalidPublicKey)?;
+                Inner::P384MlDsa44(ec, Box::new(ml_dsa::VerifyingKey::decode(&pq)))
+            }
+        };
         Ok(Self {
-            bytes: *bytes,
-            verifying,
+            suite,
+            bytes: bytes.into(),
+            inner,
         })
     }
 
-    /// Checks that the point lies in the prime-order subgroup.
+    /// Parses the self-describing form written by [`PublicKey::to_record`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Truncated`] for empty input, [`Error::UnsupportedSuite`],
+    /// or any [`PublicKey::from_bytes`] error.
+    pub fn from_record(record: &[u8]) -> Result<Self, Error> {
+        let (&suite, key) = record.split_first().ok_or(Error::Truncated)?;
+        Self::from_bytes(Suite::from_byte(suite)?, key)
+    }
+
+    /// `suite || X`: a self-describing form for storing the key.
+    #[must_use]
+    pub fn to_record(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(1 + self.bytes.len());
+        out.push(self.suite.to_byte());
+        out.extend_from_slice(&self.bytes);
+        out
+    }
+
+    /// Checks that an Ed25519 point lies in the prime-order subgroup.
     ///
     /// Honestly generated keys always do. This costs one scalar
     /// multiplication, so it is done once at registration rather than on
-    /// every authentication.
+    /// every authentication. P-384 has prime order and ML-DSA has no
+    /// equivalent check, so this always succeeds for the other suites.
     ///
     /// # Errors
     ///
     /// [`Error::WeakPublicKey`] if the point has a torsion component.
     pub fn check_prime_order(&self) -> Result<(), Error> {
-        if self.verifying.to_edwards().is_torsion_free() {
-            Ok(())
-        } else {
-            Err(Error::WeakPublicKey)
+        match &self.inner {
+            Inner::Ed25519(k) if !k.to_edwards().is_torsion_free() => Err(Error::WeakPublicKey),
+            _ => Ok(()),
         }
     }
 
-    /// The 32-byte encoding.
+    /// The suite this key belongs to.
     #[must_use]
-    pub fn as_bytes(&self) -> &[u8; 32] {
+    pub fn suite(&self) -> Suite {
+        self.suite
+    }
+
+    /// The canonical encoding, [`Suite::public_key_len`] bytes.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
         &self.bytes
     }
 
@@ -278,22 +469,35 @@ impl PublicKey {
     pub fn key_id(&self) -> KeyId {
         let mut h = Sha256::new();
         h.update(KEY_ID_TAG);
-        h.update(self.bytes);
+        h.update(&self.bytes);
         let digest: [u8; 32] = h.finalize().into();
         let mut id = [0u8; 16];
         id.copy_from_slice(&digest[..16]);
         KeyId(id)
     }
 
-    pub(crate) fn verifying_key(&self) -> &VerifyingKey {
-        &self.verifying
+    pub(crate) fn inner(&self) -> &Inner {
+        &self.inner
     }
 }
 
+impl PartialEq for PublicKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.suite == other.suite && self.bytes == other.bytes
+    }
+}
+
+impl Eq for PublicKey {}
+
 impl fmt::Debug for PublicKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("PublicKey(")?;
-        crate::write_hex(f, &self.bytes)?;
+        write!(f, "PublicKey({}, ", self.suite.name())?;
+        if self.bytes.len() <= 64 {
+            crate::write_hex(f, &self.bytes)?;
+        } else {
+            crate::write_hex(f, &self.bytes[..32])?;
+            write!(f, "... {} bytes", self.bytes.len())?;
+        }
         f.write_str(")")
     }
 }

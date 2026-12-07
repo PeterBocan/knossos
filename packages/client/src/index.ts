@@ -1,11 +1,17 @@
 /**
  * Browser SDK for Knonos.
  *
- * The site key is a non-extractable WebCrypto Ed25519 key kept in IndexedDB,
- * so page scripts can use it but cannot read it. Browsers without WebCrypto
- * Ed25519 fall back to a key held by the WebAssembly module in a dedicated
- * worker (see worker.ts). That fallback key can be stolen by script injected
- * into the site, which the WebCrypto key cannot.
+ * The site key uses one of three suites: `ed25519`, `p384` (ECDSA P-384), or
+ * `p384-mldsa44` (ECDSA P-384 and ML-DSA-44 together; both signatures must
+ * verify). New keys use `p384-mldsa44` unless told otherwise.
+ *
+ * Each part of the key is a non-extractable WebCrypto key kept in IndexedDB
+ * where the browser supports the algorithm, so page scripts can use it but
+ * cannot read it. Otherwise that part is held by the WebAssembly module in a
+ * dedicated worker (see worker.ts), where script injected into the site can
+ * steal it. Today every browser has P-384 in WebCrypto, while ML-DSA-44 is in
+ * WebCrypto only in Chromium; elsewhere the hybrid key keeps its P-384 half
+ * in WebCrypto and its ML-DSA half in the worker.
  *
  * The page never holds a root secret: in this site-scoped mode the SDK holds
  * one key, for one site (DESIGN.md section 5).
@@ -15,15 +21,37 @@ import initWasm, {
   MetadataBuilder,
   check_rp_id,
   key_id,
+  p384_compress,
   prepare,
   request_context,
 } from "./wasm/knonos_wasm.js";
-import type { SealedSeed, WorkerReply, WorkerRequest } from "./worker.js";
+import type { Algorithm, SealedSeed, WorkerReply, WorkerRequest } from "./worker.js";
 
-export const SDK_VERSION = "knonos-web/0.1.0";
+export type { Algorithm } from "./worker.js";
 
-/** Where the site key lives. */
+export const SDK_VERSION = "knonos-web/0.2.0";
+
+/** The proof systems: see the module documentation. */
+export type Suite = "ed25519" | "p384" | "p384-mldsa44";
+
+/** The suite for new keys unless {@link OpenOptions.suite} says otherwise. */
+export const DEFAULT_SUITE: Suite = "p384-mldsa44";
+
+/** The algorithms that make up each suite's key, in proof order. */
+export const SUITE_PARTS: Readonly<Record<Suite, readonly Algorithm[]>> = {
+  ed25519: ["ed25519"],
+  p384: ["p384"],
+  "p384-mldsa44": ["p384", "ml-dsa-44"],
+};
+
+/** Where one part of the site key lives. */
 export type KeyStorage = "webcrypto" | "wasm";
+
+/** One algorithm's part of the site key. */
+export interface KeyPart {
+  readonly algorithm: Algorithm;
+  readonly storage: KeyStorage;
+}
 
 /** Proof types the SDK produces. Rotation is not exposed yet. */
 export type ProofKind = "register" | "authenticate" | "request";
@@ -31,7 +59,10 @@ export type ProofKind = "register" | "authenticate" | "request";
 /** What a site sees about the stored key. */
 export interface KeyInfo {
   readonly rpId: string;
-  readonly storage: KeyStorage;
+  readonly suite: Suite;
+  readonly parts: readonly KeyPart[];
+  /** `webcrypto` or `wasm` if every part is stored that way, else `mixed`. */
+  readonly storage: KeyStorage | "mixed";
   readonly publicKey: Uint8Array;
   readonly keyId: Uint8Array;
   readonly deviceId: Uint8Array;
@@ -51,7 +82,8 @@ export interface ProofOptions {
 /** The most recent proof, for diagnostics and demos. */
 export interface ProofRecord {
   readonly kind: ProofKind;
-  /** The bytes sent: `X || envelope` for registration, else the envelope. */
+  readonly suite: Suite;
+  /** The bytes sent: `envelope || X` for registration, else the envelope. */
   readonly bytes: Uint8Array;
   /** Time to build, sign and check the proof, in milliseconds. */
   readonly proveMs: number;
@@ -64,19 +96,52 @@ export interface OpenOptions {
   wasmUrl?: string | URL;
   /** IndexedDB database name. */
   dbName?: string;
-  /** Use the WebAssembly signer even where WebCrypto Ed25519 exists. */
+  /** Use the WebAssembly signer for every part, even where WebCrypto could. */
   preferWasmSigner?: boolean;
+  /** The suite for keys this client creates. Defaults to {@link DEFAULT_SUITE}. */
+  suite?: Suite;
 }
 
-interface StoredKey {
-  rpId: string;
+interface StoredPart {
+  algorithm: Algorithm;
   storage: KeyStorage;
   privateKey?: CryptoKey;
   /** WebAssembly signer: the seed, sealed by the worker. */
   sealed?: SealedSeed;
   publicKey: Uint8Array;
+}
+
+interface StoredKey {
+  rpId: string;
+  /** Absent in records written by SDK 0.1, which were all Ed25519. */
+  suite?: Suite;
+  parts?: StoredPart[];
+  /** The suite's public key: the parts' keys concatenated. */
+  publicKey: Uint8Array;
   deviceId: Uint8Array;
   createdAt: number;
+  /** SDK 0.1 fields for its single Ed25519 key. */
+  storage?: KeyStorage;
+  privateKey?: CryptoKey;
+  sealed?: SealedSeed;
+}
+
+/** A stored key in the current shape, upgrading SDK 0.1 records. */
+function normalize(stored: StoredKey): Required<Pick<StoredKey, "suite" | "parts">> & StoredKey {
+  if (stored.suite && stored.parts) return stored as Required<Pick<StoredKey, "suite" | "parts">> & StoredKey;
+  return {
+    ...stored,
+    suite: "ed25519",
+    parts: [
+      {
+        algorithm: "ed25519",
+        storage: stored.storage ?? "webcrypto",
+        ...(stored.privateKey ? { privateKey: stored.privateKey } : {}),
+        ...(stored.sealed ? { sealed: stored.sealed } : {}),
+        publicKey: stored.publicKey,
+      },
+    ],
+  };
 }
 
 interface ActiveKey {
@@ -146,18 +211,80 @@ async function tx<T>(
   return result;
 }
 
-/** Whether this browser's WebCrypto can make non-extractable Ed25519 keys. */
-export async function webCryptoEd25519(): Promise<boolean> {
-  try {
-    const k = (await crypto.subtle.generateKey({ name: "Ed25519" }, false, [
-      "sign",
-      "verify",
-    ])) as CryptoKeyPair;
-    const sig = await crypto.subtle.sign({ name: "Ed25519" }, k.privateKey, new Uint8Array(1));
-    return sig.byteLength === 64;
-  } catch {
-    return false;
+/** WebCrypto parameters for each algorithm. */
+const WEBCRYPTO: Record<
+  Algorithm,
+  {
+    generate: EcKeyGenParams | Algorithm_;
+    sign: EcdsaParams | Algorithm_;
+    exportFormat: string;
+    signatureLength: number;
   }
+> = {
+  ed25519: { generate: { name: "Ed25519" }, sign: { name: "Ed25519" }, exportFormat: "raw", signatureLength: 64 },
+  p384: {
+    generate: { name: "ECDSA", namedCurve: "P-384" },
+    sign: { name: "ECDSA", hash: "SHA-384" },
+    exportFormat: "raw",
+    signatureLength: 96,
+  },
+  // WICG "Modern Algorithms in WebCrypto"; the context string defaults to empty.
+  "ml-dsa-44": {
+    generate: { name: "ML-DSA-44" },
+    sign: { name: "ML-DSA-44" },
+    exportFormat: "raw-public",
+    signatureLength: 2420,
+  },
+};
+type Algorithm_ = { name: string };
+
+const support = new Map<Algorithm, Promise<boolean>>();
+
+/** Whether this browser's WebCrypto can make and use non-extractable keys for `alg`. */
+export function webCryptoSupports(alg: Algorithm): Promise<boolean> {
+  let p = support.get(alg);
+  if (!p) {
+    p = (async () => {
+      try {
+        const params = WEBCRYPTO[alg];
+        const k = (await crypto.subtle.generateKey(params.generate, false, ["sign", "verify"])) as CryptoKeyPair;
+        const sig = await crypto.subtle.sign(params.sign, k.privateKey, new Uint8Array(1));
+        await crypto.subtle.exportKey(params.exportFormat as "raw", k.publicKey);
+        return sig.byteLength === params.signatureLength;
+      } catch {
+        return false;
+      }
+    })();
+    support.set(alg, p);
+  }
+  return p;
+}
+
+/** Whether this browser's WebCrypto can make non-extractable Ed25519 keys. */
+export function webCryptoEd25519(): Promise<boolean> {
+  return webCryptoSupports("ed25519");
+}
+
+/** A new non-extractable WebCrypto key for `alg`, with the public key in Knonos form. */
+async function generateWebCrypto(alg: Algorithm): Promise<StoredPart> {
+  const params = WEBCRYPTO[alg];
+  const pair = (await crypto.subtle.generateKey(params.generate, false, ["sign", "verify"])) as CryptoKeyPair;
+  let publicKey: Uint8Array = new Uint8Array(
+    await crypto.subtle.exportKey(params.exportFormat as "raw", pair.publicKey),
+  );
+  // WebCrypto exports the 97-byte uncompressed point; Knonos uses 49 bytes.
+  if (alg === "p384") publicKey = p384_compress(publicKey);
+  return { algorithm: alg, storage: "webcrypto", privateKey: pair.privateKey, publicKey };
+}
+
+function concat(parts: readonly Uint8Array[]): Uint8Array {
+  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  let at = 0;
+  for (const p of parts) {
+    out.set(p, at);
+    at += p.length;
+  }
+  return out;
 }
 
 type WorkerRequestBody = WorkerRequest extends infer R ? (R extends { id: number } ? Omit<R, "id"> : never) : never;
@@ -231,59 +358,69 @@ class SignerWorker {
   }
 }
 
-function webCryptoKey(stored: StoredKey, info: KeyInfo): ActiveKey {
-  const privateKey = stored.privateKey;
-  if (!privateKey) throw new Error("stored key is incomplete");
-  return {
-    info,
-    async sign(transcript) {
-      const sig = await crypto.subtle.sign({ name: "Ed25519" }, privateKey, transcript as BufferSource);
-      return new Uint8Array(sig);
-    },
-    dispose() {},
+/** Signs with one part. */
+function partSigner(part: StoredPart, worker: SignerWorker | null): (t: Uint8Array) => Promise<Uint8Array> {
+  if (part.storage === "webcrypto") {
+    const privateKey = part.privateKey;
+    if (!privateKey) throw new Error("stored key is incomplete");
+    const params = WEBCRYPTO[part.algorithm].sign;
+    return async (t) => new Uint8Array(await crypto.subtle.sign(params, privateKey, t as BufferSource));
+  }
+  if (!worker) throw new Error("no signer worker");
+  return async (t) => {
+    const r = await worker.call({ op: "sign", alg: part.algorithm, transcript: t });
+    if (!r.signature) throw new Error("worker returned no signature");
+    return r.signature;
   };
 }
 
-function workerKey(worker: SignerWorker, info: KeyInfo): ActiveKey {
-  return {
-    info,
-    async sign(transcript) {
-      const r = await worker.call({ op: "sign", transcript });
-      if (!r.signature) throw new Error("worker returned no signature");
-      return r.signature;
-    },
-    dispose() {
-      worker.terminate();
-    },
-  };
-}
-
-function keyInfo(stored: StoredKey): KeyInfo {
+function keyInfo(stored: StoredKey & { suite: Suite; parts: StoredPart[] }): KeyInfo {
+  const parts = stored.parts.map((p) => ({ algorithm: p.algorithm, storage: p.storage }));
+  const kinds = new Set(parts.map((p) => p.storage));
   return {
     rpId: stored.rpId,
-    storage: stored.storage,
+    suite: stored.suite,
+    parts,
+    storage: kinds.size === 1 ? [...kinds][0]! : "mixed",
     publicKey: stored.publicKey,
-    keyId: key_id(stored.publicKey),
+    keyId: key_id(stored.suite, stored.publicKey),
     deviceId: stored.deviceId,
     createdAt: stored.createdAt,
   };
 }
 
-async function activate(stored: StoredKey, wasmUrl: string): Promise<ActiveKey> {
-  const info = keyInfo(stored);
-  if (stored.storage === "webcrypto") return webCryptoKey(stored, info);
+/** Builds the signer for a stored key. Every part signs the same transcript. */
+function activeKey(stored: StoredKey & { suite: Suite; parts: StoredPart[] }, worker: SignerWorker | null): ActiveKey {
+  const signers = stored.parts.map((p) => partSigner(p, worker));
+  return {
+    info: keyInfo(stored),
+    async sign(transcript) {
+      return concat(await Promise.all(signers.map((s) => s(transcript))));
+    },
+    dispose() {
+      worker?.terminate();
+    },
+  };
+}
+
+async function activate(raw: StoredKey, wasmUrl: string): Promise<ActiveKey> {
+  const stored = normalize(raw);
+  const wasmParts = stored.parts.filter((p) => p.storage === "wasm");
+  if (wasmParts.length === 0) return activeKey(stored, null);
   const worker = await SignerWorker.start(wasmUrl);
   try {
-    if (!stored.sealed) throw new Error("stored key is incomplete");
-    const loaded = await worker.call({ op: "load", sealed: stored.sealed });
-    if (loaded.publicKey?.join() !== stored.publicKey.join()) {
-      throw new Error("stored key does not match its public key");
+    for (const part of wasmParts) {
+      if (!part.sealed) throw new Error("stored key is incomplete");
+      const loaded = await worker.call({ op: "load", alg: part.algorithm, sealed: part.sealed });
+      if (loaded.publicKey?.join() !== part.publicKey.join()) {
+        throw new Error("stored key does not match its public key");
+      }
     }
+    return activeKey(stored, worker);
   } catch (e) {
     worker.terminate();
     throw e;
   }
-  return workerKey(worker, info);
 }
 
 /** A site-scoped Knonos client. */
@@ -299,6 +436,8 @@ export class KnonosClient {
     private readonly db: IDBDatabase,
     private readonly preferWasmSigner: boolean,
     private readonly wasmUrl: string,
+    /** The suite for keys this client creates. */
+    readonly suite: Suite,
     private active: ActiveKey | null,
   ) {}
 
@@ -315,7 +454,9 @@ export class KnonosClient {
     const db = await openDb(options.dbName ?? "knonos");
     const stored = await tx(db, "readonly", (s) => s.get(rpId) as IDBRequest<StoredKey | undefined>);
     const active = stored ? await activate(stored, wasmUrl) : null;
-    return new KnonosClient(rpId, db, options.preferWasmSigner ?? false, wasmUrl, active);
+    const suite = options.suite ?? DEFAULT_SUITE;
+    if (!Object.hasOwn(SUITE_PARTS, suite)) throw new Error(`unknown suite ${suite}`);
+    return new KnonosClient(rpId, db, options.preferWasmSigner ?? false, wasmUrl, suite, active);
   }
 
   /** The stored key, or `null` before {@link createKey}. */
@@ -334,26 +475,38 @@ export class KnonosClient {
 
   private async createKeyOnce(): Promise<KeyInfo> {
     if (this.active) throw new Error("a key already exists for this site");
-    const base = { rpId: this.rpId, deviceId: random(16), createdAt: Date.now() };
-    let stored: StoredKey;
-    let active: ActiveKey;
-    if (!this.preferWasmSigner && (await webCryptoEd25519())) {
-      const pair = (await crypto.subtle.generateKey({ name: "Ed25519" }, false, [
-        "sign",
-        "verify",
-      ])) as CryptoKeyPair;
-      const publicKey = new Uint8Array(await crypto.subtle.exportKey("raw", pair.publicKey));
-      stored = { ...base, storage: "webcrypto", privateKey: pair.privateKey, publicKey };
-      active = webCryptoKey(stored, keyInfo(stored));
-    } else {
-      const worker = await SignerWorker.start(this.wasmUrl);
-      const created = await worker.call({ op: "create" });
-      if (!created.publicKey || !created.sealed) {
-        worker.terminate();
-        throw new Error("worker did not create a key");
+    const suite = this.suite;
+    let worker: SignerWorker | null = null;
+    const parts: StoredPart[] = [];
+    try {
+      for (const alg of SUITE_PARTS[suite]) {
+        if (!this.preferWasmSigner && (await webCryptoSupports(alg))) {
+          parts.push(await generateWebCrypto(alg));
+          continue;
+        }
+        worker ??= await SignerWorker.start(this.wasmUrl);
+        const created = await worker.call({ op: "create", alg });
+        if (!created.publicKey || !created.sealed) throw new Error("worker did not create a key");
+        parts.push({ algorithm: alg, storage: "wasm", sealed: created.sealed, publicKey: created.publicKey });
       }
-      stored = { ...base, storage: "wasm", sealed: created.sealed, publicKey: created.publicKey };
-      active = workerKey(worker, keyInfo(stored));
+    } catch (e) {
+      worker?.terminate();
+      throw e;
+    }
+    const stored = {
+      rpId: this.rpId,
+      suite,
+      parts,
+      publicKey: concat(parts.map((p) => p.publicKey)),
+      deviceId: random(16),
+      createdAt: Date.now(),
+    };
+    let active: ActiveKey;
+    try {
+      active = activeKey(stored, worker);
+    } catch (e) {
+      worker?.terminate();
+      throw e;
     }
     try {
       // add(), not put(): never overwrite a key another tab created.
@@ -403,6 +556,7 @@ export class KnonosClient {
       const prepared = prepare(
         kind,
         this.rpId,
+        active.info.suite,
         active.info.publicKey,
         Date.now() + offsetMs,
         random(16),
@@ -413,7 +567,7 @@ export class KnonosClient {
         const signature = await active.sign(prepared.transcript());
         const bytes =
           kind === "register" ? prepared.finish_registration(signature) : prepared.finish(signature);
-        this.lastProof = { kind, bytes, proveMs: performance.now() - started };
+        this.lastProof = { kind, suite: active.info.suite, bytes, proveMs: performance.now() - started };
         return bytes;
       } finally {
         prepared.free();

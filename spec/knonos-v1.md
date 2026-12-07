@@ -12,9 +12,33 @@ implementation MUST pass [`vectors/v1.json`](vectors/v1.json).
 
 - `||` is byte concatenation.
 - `u16(n)`, `u32(n)`, `u64(n)` are big-endian unsigned integers.
-- `SHA-256`, `SHA-512` and `HKDF-SHA-512` are as in FIPS 180-4 and RFC 5869.
-- Ed25519 is as in RFC 8032, with the verification rules of section 6.3.
+- `SHA-256`, `SHA-384`, `SHA-512`, `HMAC-SHA-512` and `HKDF-SHA-512` are as
+  in FIPS 180-4, RFC 2104 and RFC 5869.
+- Ed25519 is as in RFC 8032, ECDSA and P-384 as in FIPS 186-5 and SEC 1,
+  ML-DSA-44 as in FIPS 204; each with the verification rules of section 6.3.
 - String constants are ASCII with no terminator.
+
+## 1.1 Suites
+
+The `suite` byte names the proof system. It is part of the transcript, so a
+proof is valid only under the suite it was made for.
+
+| Suite | Name | Public key `X` | Proof |
+| --- | --- | --- | --- |
+| `0x01` | `ed25519` | Ed25519 point, 32 bytes | Ed25519 signature `R || s`, 64 bytes |
+| `0x02` | `p384` | compressed SEC 1 P-384 point, 49 bytes | ECDSA P-384 / SHA-384 `r || s`, 96 bytes |
+| `0x03` | `p384-mldsa44` | P-384 key `||` ML-DSA-44 key, 49 + 1312 = 1361 bytes | ECDSA signature `||` ML-DSA-44 signature, 96 + 2420 = 2516 bytes |
+
+Suite `0x03` is a hybrid: both signatures are over the same transcript and
+both MUST verify. It stays secure if either P-384 or ML-DSA-44 is broken,
+and is the only suite expected to resist a quantum computer. Suites `0x01`
+and `0x02` rest on elliptic curves alone.
+
+A verifier MUST be configurable with the set of suites it accepts, and MUST
+reject any proof or registration of another suite (section 6.3, step 2).
+Dropping a suite also stops its records from authenticating or authorising
+their own rotation, so a relying party SHOULD move records to a kept suite
+(section 6.1, rotate) before it drops one.
 
 ## 2. Relying-party identifier
 
@@ -34,15 +58,32 @@ Open: D-4 decides whether this is the full host or the registrable domain.
 
 ```
 root      = 32 bytes from a CSPRNG, generated once
-site_seed = HKDF-SHA-512(salt = "knonos/v1/site-seed",
-                         ikm  = root,
-                         info = u16(len(rp_id)) || rp_id || u32(epoch),
-                         L    = 32)
-(x, X)    = Ed25519 key pair with secret key site_seed   (RFC 8032 5.1.5)
+info      = u16(len(rp_id)) || rp_id || u32(epoch)             (suite 0x01)
+          = u16(len(rp_id)) || rp_id || u32(epoch) || suite    (other suites)
+site_seed = HKDF-SHA-512(salt = "knonos/v1/site-seed", ikm = root, info, L = 32)
 key_id    = SHA-256("knonos/v1/key-id" || X)[0..16]
 ```
 
-`epoch` starts at 0 and increments by one on each rotation.
+The key pair `(x, X)` comes from `site_seed` as follows.
+
+- Suite `0x01`: the Ed25519 key pair with secret key `site_seed`
+  (RFC 8032 section 5.1.5).
+- P-384 (suites `0x02` and `0x03`): the secret scalar `d` is the first
+  `c_i = HMAC-SHA-512(site_seed, "knonos/v1/p384-key" || 0x00 || u8(i))[0..48]`,
+  for `i = 0, 1, ...`, that read as a big-endian integer satisfies
+  `1 <= c_i < n`. `X` is `[d]G` in compressed SEC 1 form (`0x02` or `0x03`
+  followed by `x`).
+- ML-DSA-44 (suite `0x03`): `ML-DSA.KeyGen_internal(ξ)` (FIPS 204,
+  algorithm 6) with
+  `ξ = HMAC-SHA-512(site_seed, "knonos/v1/ml-dsa-44-key" || 0x00)[0..32]`.
+
+`epoch` starts at 0 and increments by one on each rotation. The suite byte in
+`info` gives each suite an independent key from the same root; suite `0x01`
+omits it for compatibility with keys derived before suites existed.
+
+Keys created directly on a device, such as non-extractable WebCrypto keys,
+are not derived from a root and need not follow this section; only `X` is
+ever transmitted.
 
 ## 4. Metadata
 
@@ -78,20 +119,20 @@ encoding.
 
 | Offset | Size | Field | Value |
 | --- | --- | --- | --- |
-| 0 | 1 | `suite` | `0x01` |
+| 0 | 1 | `suite` | section 1.1 |
 | 1 | 1 | `type` | `0x01` register, `0x02` authenticate, `0x03` request, `0x04` rotate |
 | 2 | 16 | `key_id` | section 3 |
 | 18 | 8 | `timestamp` | `u64`, milliseconds since the Unix epoch |
 | 26 | 16 | `nonce` | fresh random bytes |
 | 42 | 2 | `metadata_len` | `u16`, at most 1024 |
 | 44 | n | `metadata` | section 4 |
-| 44 + n | 64 | `proof` | Ed25519 signature `R || s` |
+| 44 + n | p | `proof` | section 1.1; `p` is fixed by `suite` |
 
-An envelope MUST be exactly `108 + metadata_len` bytes. Unknown `suite` or
-`type` values MUST be rejected.
+An envelope MUST be exactly `44 + metadata_len + p` bytes. Unknown `suite`
+or `type` values MUST be rejected.
 
-A **registration request** is `X || envelope`, where the envelope has type
-register.
+A **registration request** is `envelope || X`, where the envelope has type
+register and `X` is exactly the public-key length its suite fixes.
 
 ### 5.1 HTTP carriage
 
@@ -123,13 +164,14 @@ M = "knonos/v1/proof" || 0x00
     || u16(len(context)) || context
 ```
 
-`context` is never transmitted; the verifier computes it.
+`context` is never transmitted; the verifier computes it. `X` has the
+length its suite fixes, so no length prefix is needed.
 
 | Type | `context` |
 | --- | --- |
 | register, authenticate | empty |
 | request | `request_context` below |
-| rotate | `"knonos/v1/rotate" || 0x00 || X_next || u32(epoch_next)` |
+| rotate | `"knonos/v1/rotate" || 0x00 || suite_next || X_next || u32(epoch_next)` |
 
 ```
 request_context = SHA-256("knonos/v1/request" || 0x00
@@ -144,17 +186,30 @@ differ. `body` is the body as sent, or zero bytes. Inputs longer than
 2^32 - 1 bytes MUST be rejected.
 
 Both prover and verifier MUST reject a `context` that does not have the form
-its type requires: empty, 32 bytes, or 53 bytes starting with
-`"knonos/v1/rotate" || 0x00`. In particular a request proof over an empty
-context MUST NOT be produced or accepted.
+its type requires: empty, 32 bytes, or `"knonos/v1/rotate" || 0x00` followed
+by a known `suite_next`, a key of that suite's length and four bytes. In
+particular a request proof over an empty context MUST NOT be produced or
+accepted. The next key may be of a different suite than the current one;
+that is how a record moves to a stronger suite. A verifier MUST reject a
+rotation whose `suite_next` it does not accept.
 
 ### 6.2 Signing
 
-`proof = Ed25519.Sign(x, M)`. Signers SHOULD hedge the nonce. In the
-reference implementation the RFC 8032 nonce prefix is replaced by
-`SHA-512("knonos/v1/hedge" || 0x00 || prefix || entropy)[0..32]` with 32 fresh
-random bytes of `entropy`. The result is an ordinary Ed25519 signature, so
-verifiers cannot tell hedged and deterministic signatures apart.
+- Suite `0x01`: `proof = Ed25519.Sign(x, M)`.
+- Suite `0x02`: `proof = r || s`, an ECDSA P-384 signature of `M` with
+  SHA-384, each value 48 bytes big-endian. If `s > n/2` the signer MUST
+  replace it with `n - s` (an equally valid signature) before sending.
+- Suite `0x03`: `proof = ecdsa || mldsa`, where `ecdsa` is as for suite
+  `0x02` and `mldsa = ML-DSA.Sign(sk, M, ctx = "")` (FIPS 204, algorithm 2,
+  pure mode, empty context string), both over the same `M`.
+
+Signers SHOULD hedge. In the reference implementation: for Ed25519 the
+RFC 8032 nonce prefix is replaced by
+`SHA-512("knonos/v1/hedge" || 0x00 || prefix || entropy)[0..32]`; for ECDSA
+`entropy` is the additional input of RFC 6979 section 3.6; for ML-DSA it is
+`rnd`. `entropy` is 32 fresh random bytes. The results are ordinary
+signatures, so verifiers cannot tell hedged and deterministic signatures
+apart.
 
 A signer MUST NOT reuse a `nonce` (the envelope field) with the same key.
 
@@ -164,13 +219,18 @@ A verifier MUST perform these steps, in this order, and accept only if all
 pass:
 
 1. Decode the envelope (section 5), including metadata (section 4).
-2. Check `type` is the type the endpoint expects, and that the verifier's
-   own `context` has the form that type requires (section 6.1).
+2. Check `type` is the type the endpoint expects, that `suite` is one the
+   verifier accepts (section 1.1), and that the verifier's own `context` has
+   the form that type requires (section 6.1).
 3. Check `|timestamp - now| <= max_skew`. The default `max_skew` is 30 000 ms.
-4. Look up the record by `key_id`, and check
+4. Look up the record by `key_id`. Check that the record's suite is the
+   envelope's `suite`, and that
    `key_id = SHA-256("knonos/v1/key-id" || X)[0..16]`.
 5. Rebuild `M` with the verifier's own `rp_id` and `context`.
-6. Verify `proof` over `M` under `X`, rejecting if:
+6. Verify `proof` over `M` under `X` with the suite's rules, rejecting if
+   any fails.
+
+   Suite `0x01`, Ed25519:
    - `s` is not canonical (`s >= l`). Implementations SHOULD perform this
      check themselves rather than rely on a library default that a build
      option can disable;
@@ -178,6 +238,17 @@ pass:
    - `X` is not a canonical encoding, or is of small order;
    - the encoding of `[s]B - [k]X` differs from the bytes of `R`, where
      `k = SHA-512(R || X || M) mod l` (cofactorless equation).
+
+   Suite `0x02`, ECDSA P-384:
+   - `X` is not 49 bytes starting `0x02` or `0x03`, its `x` is not below the
+     field modulus, or it is not on the curve;
+   - `r` or `s` is not in `[1, n - 1]`, or `s > n/2`;
+   - the ECDSA verification of `M` with SHA-384 fails.
+
+   Suite `0x03`, hybrid: the P-384 half of `X` and `ecdsa` fail the suite
+   `0x02` rules, or `ML-DSA.Verify(pk, M, mldsa, ctx = "")` (FIPS 204,
+   algorithm 3) fails, including on a malformed signature encoding. Both
+   halves MUST be checked; neither may be skipped when the other passes.
 7. Atomically insert `(key_id, nonce)` into a replay cache, and reject if the
    pair is already present. An entry MUST be kept until the proof can no
    longer be accepted by any endpoint sharing the cache: until the
@@ -193,8 +264,8 @@ fixed dummy key, so that response time does not reveal which keys are
 registered.
 
 For a registration request a verifier MUST use `X` from the request in place
-of step 4's lookup, and after steps 1 to 6 MUST also reject an `X` that is not
-in the prime-order subgroup. Keys that reach the verifier by any other route
+of step 4's lookup, and after steps 1 to 6 MUST also reject an Ed25519 `X`
+that is not in the prime-order subgroup (P-384 has prime order). Keys that reach the verifier by any other route
 (an import, a migration) MUST pass the same check before they are stored, since
 verification of stored keys checks only for small order.
 
@@ -230,11 +301,13 @@ and still rejects a proof carrying an invalid challenge.
 | Tag | Use |
 | --- | --- |
 | `knonos/v1/site-seed` | HKDF salt, section 3 |
+| `knonos/v1/p384-key` | P-384 scalar from a site seed, section 3 |
+| `knonos/v1/ml-dsa-44-key` | ML-DSA-44 seed from a site seed, section 3 |
 | `knonos/v1/key-id` | key identifier, section 3 |
 | `knonos/v1/proof` | transcript, section 6.1 |
 | `knonos/v1/request` | request context, section 6.1 |
 | `knonos/v1/rotate` | rotate context, section 6.1 |
-| `knonos/v1/hedge` | nonce hedging, section 6.2 |
+| `knonos/v1/hedge` | Ed25519 nonce hedging, section 6.2 |
 | `knonos/v1/challenge` | challenge MAC, section 6.4 |
 
 ## 8. Not yet specified

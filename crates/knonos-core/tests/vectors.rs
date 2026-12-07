@@ -12,6 +12,7 @@ mod common;
 use std::path::PathBuf;
 
 use common::Deterministic;
+use knonos_core::envelope::Suite;
 use knonos_core::{
     Error,
     envelope::{Envelope, ProofType, Registration},
@@ -22,6 +23,7 @@ use knonos_core::{
     verify::{VerifyInput, verify, verify_registration},
 };
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 const TS: u64 = 1_764_400_000_000;
 
@@ -43,6 +45,7 @@ fn code(e: Error) -> &'static str {
         Error::InvalidPublicKey => "invalid_public_key",
         Error::WeakPublicKey => "weak_public_key",
         Error::KeyIdMismatch => "key_id_mismatch",
+        Error::SuiteMismatch => "suite_mismatch",
         Error::ClockSkew => "clock_skew",
         Error::InvalidProof => "invalid_proof",
         Error::Signer => "signer",
@@ -118,10 +121,13 @@ fn root(n: u8) -> [u8; 32] {
     core::array::from_fn(|i| n.wrapping_add(i as u8))
 }
 
-fn valid_cases() -> Vec<Case> {
+/// The same cases for every suite. Each rotates to the hybrid suite, as a
+/// record moving to a stronger suite would.
+fn valid_cases(suite: Suite) -> Vec<Case> {
     let r = root(0x10);
     let rp = RpId::new("example.com").unwrap();
-    let next = RootSecret::from_bytes(r).derive_site_key(&rp, 1);
+    let _ = suite;
+    let next = RootSecret::from_bytes(r).derive_site_key(Suite::P384MlDsa44, &rp, 1);
     vec![
         Case {
             description: "register, no metadata",
@@ -173,7 +179,7 @@ fn valid_cases() -> Vec<Case> {
             .to_vec(),
         },
         Case {
-            description: "rotate from epoch 0 to epoch 1, challenge mode",
+            description: "rotate from epoch 0 to a P-384 + ML-DSA-44 key at epoch 1, challenge mode",
             root: r,
             rp_id: "example.com",
             epoch: 0,
@@ -211,15 +217,18 @@ fn generate() -> Value {
     ] {
         let rs = RootSecret::from_bytes(r);
         let rp_id = RpId::new(rp).unwrap();
-        let key = rs.derive_site_key(&rp_id, epoch);
-        derivation.push(json!({
-            "root": hex::encode(r),
-            "rp_id": rp,
-            "epoch": epoch,
-            "site_seed": hex::encode(rs.derive_site_seed(&rp_id, epoch)),
-            "public_key": hex::encode(key.public_key().as_bytes()),
-            "key_id": hex::encode(key.key_id().0),
-        }));
+        for suite in Suite::ALL {
+            let key = rs.derive_site_key(suite, &rp_id, epoch);
+            derivation.push(json!({
+                "suite": suite.name(),
+                "root": hex::encode(r),
+                "rp_id": rp,
+                "epoch": epoch,
+                "site_seed": hex::encode(rs.derive_site_seed(suite, &rp_id, epoch)),
+                "public_key": hex::encode(key.public_key().as_bytes()),
+                "key_id": hex::encode(key.key_id().0),
+            }));
+        }
     }
 
     // Request digests.
@@ -244,9 +253,13 @@ fn generate() -> Value {
     // Valid proofs.
     let mut proofs = vec![];
     let mut kept: Vec<(Envelope, PublicKey, RpId, ProofType, Vec<u8>)> = vec![];
-    for c in valid_cases() {
+    for (suite, c) in Suite::ALL
+        .into_iter()
+        .flat_map(|suite| valid_cases(suite).into_iter().map(move |c| (suite, c)))
+    {
         let rp_id = RpId::new(c.rp_id).unwrap();
-        let signer = Deterministic(RootSecret::from_bytes(c.root).derive_site_key(&rp_id, c.epoch));
+        let signer =
+            Deterministic(RootSecret::from_bytes(c.root).derive_site_key(suite, &rp_id, c.epoch));
         let input = ProofInput {
             rp_id: &rp_id,
             kind: c.kind,
@@ -270,6 +283,7 @@ fn generate() -> Value {
         .unwrap();
         let vi = VerifyInput::new(&rp_id, c.kind, TS).with_context(&c.context);
         let mut entry = json!({
+            "suite": suite.name(),
             "description": c.description,
             "root": hex::encode(c.root),
             "rp_id": c.rp_id,
@@ -306,8 +320,13 @@ fn generate() -> Value {
         ));
     }
 
-    // Invalid proofs, each derived from a valid one.
+    // Invalid proofs, each derived from a valid one. kept[2], kept[8] and
+    // kept[14] are "authenticate, with metadata" in each suite.
     let (auth, pk, rp_id, _, _) = kept[2].clone();
+    let (p384_auth, p384_pk, _, _, _) = kept[8].clone();
+    let (hybrid_auth, hybrid_pk, _, _, _) = kept[14].clone();
+    assert_eq!(p384_auth.suite(), Suite::EcdsaP384);
+    assert_eq!(hybrid_auth.suite(), Suite::P384MlDsa44);
     let auth_wire = auth.encode();
     let mut invalid = vec![];
     let mut push = |description: &str,
@@ -315,11 +334,11 @@ fn generate() -> Value {
                     rp: &str,
                     kind: ProofType,
                     now: u64,
-                    pk: &[u8; 32],
+                    (suite, pk): (Suite, &[u8]),
                     expect: &str| {
         let rp_id = RpId::new(rp).unwrap();
         let vi = VerifyInput::new(&rp_id, kind, now);
-        let outcome = PublicKey::from_bytes(pk)
+        let outcome = PublicKey::from_bytes(suite, pk)
             .and_then(|pk| Envelope::decode(&wire).and_then(|e| verify(&e, &pk, &vi)));
         let got = outcome.err().map_or("ok", code);
         assert_eq!(got, expect, "{description}");
@@ -329,13 +348,14 @@ fn generate() -> Value {
             "kind": kind_name(kind),
             "now_ms": now,
             "max_skew_ms": knonos_core::DEFAULT_MAX_SKEW_MS,
+            "public_key_suite": suite.name(),
             "public_key": hex::encode(pk),
             "context_hex": "",
             "envelope_hex": hex::encode(&wire),
             "expect": expect,
         }));
     };
-    let pkb = *pk.as_bytes();
+    let pkb = (Suite::Ed25519, pk.as_bytes());
     let rp = rp_id.as_str();
     push(
         "verifier's rp_id differs",
@@ -343,7 +363,7 @@ fn generate() -> Value {
         "example.net",
         ProofType::Authenticate,
         TS,
-        &pkb,
+        pkb,
         "invalid_proof",
     );
     push(
@@ -352,7 +372,7 @@ fn generate() -> Value {
         rp,
         ProofType::Authenticate,
         TS + 30_001,
-        &pkb,
+        pkb,
         "clock_skew",
     );
     push(
@@ -361,7 +381,7 @@ fn generate() -> Value {
         rp,
         ProofType::Authenticate,
         TS - 30_001,
-        &pkb,
+        pkb,
         "clock_skew",
     );
     push(
@@ -370,7 +390,7 @@ fn generate() -> Value {
         rp,
         ProofType::Authenticate,
         TS + 30_000,
-        &pkb,
+        pkb,
         "ok",
     );
     push(
@@ -379,7 +399,7 @@ fn generate() -> Value {
         rp,
         ProofType::Request,
         TS,
-        &pkb,
+        pkb,
         "unexpected_type",
     );
     {
@@ -396,7 +416,7 @@ fn generate() -> Value {
             rp,
             ProofType::Authenticate,
             TS,
-            &pkb,
+            pkb,
             "invalid_proof",
         );
     }
@@ -420,7 +440,7 @@ fn generate() -> Value {
             rp,
             ProofType::Authenticate,
             TS,
-            &pkb,
+            pkb,
             "invalid_proof",
         );
     }
@@ -433,19 +453,19 @@ fn generate() -> Value {
             rp,
             ProofType::Authenticate,
             TS,
-            &pkb,
+            pkb,
             "invalid_proof",
         );
     }
     {
-        let other = RootSecret::from_bytes(root(0x77)).derive_site_key(&rp_id, 0);
+        let other = RootSecret::from_bytes(root(0x77)).derive_site_key(Suite::Ed25519, &rp_id, 0);
         push(
             "stored public key belongs to someone else",
             auth_wire.clone(),
             rp,
             ProofType::Authenticate,
             TS,
-            other.public_key().as_bytes(),
+            (Suite::Ed25519, other.public_key().as_bytes()),
             "key_id_mismatch",
         );
     }
@@ -455,7 +475,7 @@ fn generate() -> Value {
         rp,
         ProofType::Authenticate,
         TS,
-        &pkb,
+        pkb,
         "truncated",
     );
     {
@@ -467,20 +487,20 @@ fn generate() -> Value {
             rp,
             ProofType::Authenticate,
             TS,
-            &pkb,
+            pkb,
             "trailing_bytes",
         );
     }
     {
         let mut w = auth_wire.clone();
-        w[0] = 0x02;
+        w[0] = 0x7f;
         push(
-            "unknown suite 0x02",
+            "unknown suite 0x7f",
             w,
             rp,
             ProofType::Authenticate,
             TS,
-            &pkb,
+            pkb,
             "unsupported_suite",
         );
     }
@@ -493,7 +513,7 @@ fn generate() -> Value {
             rp,
             ProofType::Authenticate,
             TS,
-            &pkb,
+            pkb,
             "unsupported_type",
         );
     }
@@ -506,8 +526,172 @@ fn generate() -> Value {
             rp,
             ProofType::Authenticate,
             TS,
-            &weak,
+            (Suite::Ed25519, &weak),
             "weak_public_key",
+        );
+    }
+    {
+        let mut w = auth_wire.clone();
+        w[0] = Suite::EcdsaP384.to_byte();
+        push(
+            "suite byte changed to P-384, length no longer fits",
+            w,
+            rp,
+            ProofType::Authenticate,
+            TS,
+            pkb,
+            "truncated",
+        );
+    }
+
+    // P-384 and the hybrid suite.
+    let p384_wire = p384_auth.encode();
+    let p384_pkb = (Suite::EcdsaP384, p384_pk.as_bytes());
+    let hybrid_wire = hybrid_auth.encode();
+    let hybrid_pkb = (Suite::P384MlDsa44, hybrid_pk.as_bytes());
+    push(
+        "P-384: valid",
+        p384_wire.clone(),
+        rp,
+        ProofType::Authenticate,
+        TS,
+        p384_pkb,
+        "ok",
+    );
+    {
+        // s -> n - s: the same signature with high s.
+        const N: [u8; 48] = [
+            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xc7, 0x63, 0x4d, 0x81,
+            0xf4, 0x37, 0x2d, 0xdf, 0x58, 0x1a, 0x0d, 0xb2, 0x48, 0xb0, 0xa7, 0x7a, 0xec, 0xec,
+            0x19, 0x6a, 0xcc, 0xc5, 0x29, 0x73,
+        ];
+        let mut w = p384_wire.clone();
+        let n = w.len();
+        let mut borrow = 0i16;
+        for i in (0..48).rev() {
+            let v = i16::from(N[i]) - i16::from(w[n - 48 + i]) - borrow;
+            w[n - 48 + i] = v.rem_euclid(256) as u8;
+            borrow = i16::from(v < 0);
+        }
+        push(
+            "P-384: high-s twin of a valid signature",
+            w,
+            rp,
+            ProofType::Authenticate,
+            TS,
+            p384_pkb,
+            "invalid_proof",
+        );
+    }
+    {
+        let mut w = p384_wire.clone();
+        let n = w.len();
+        w[n - 96..n - 48].fill(0);
+        push(
+            "P-384: r = 0",
+            w,
+            rp,
+            ProofType::Authenticate,
+            TS,
+            p384_pkb,
+            "invalid_proof",
+        );
+    }
+    {
+        let mut w = p384_wire.clone();
+        w[0] = Suite::Ed25519.to_byte();
+        w.truncate(w.len() - 32);
+        push(
+            "P-384 key, envelope relabelled Ed25519",
+            w,
+            rp,
+            ProofType::Authenticate,
+            TS,
+            p384_pkb,
+            "suite_mismatch",
+        );
+    }
+    {
+        let mut compressed = p384_pk.as_bytes().to_vec();
+        compressed[0] ^= 0x01;
+        push(
+            "P-384: stored key with the other y parity",
+            p384_wire.clone(),
+            rp,
+            ProofType::Authenticate,
+            TS,
+            (Suite::EcdsaP384, &compressed),
+            "key_id_mismatch",
+        );
+        let mut uncompressed = vec![0x04];
+        uncompressed.extend_from_slice(&[0u8; 96]);
+        push(
+            "P-384: stored key not in compressed form",
+            p384_wire.clone(),
+            rp,
+            ProofType::Authenticate,
+            TS,
+            (Suite::EcdsaP384, &uncompressed),
+            "invalid_public_key",
+        );
+    }
+    push(
+        "P-384 + ML-DSA-44: valid",
+        hybrid_wire.clone(),
+        rp,
+        ProofType::Authenticate,
+        TS,
+        hybrid_pkb,
+        "ok",
+    );
+    {
+        let mut w = hybrid_wire.clone();
+        let n = w.len();
+        w[n - 1] ^= 0x01;
+        push(
+            "P-384 + ML-DSA-44: ML-DSA signature altered, ECDSA intact",
+            w,
+            rp,
+            ProofType::Authenticate,
+            TS,
+            hybrid_pkb,
+            "invalid_proof",
+        );
+    }
+    {
+        let mut w = hybrid_wire.clone();
+        let at = w.len() - 2420 - 1;
+        w[at] ^= 0x01;
+        push(
+            "P-384 + ML-DSA-44: ECDSA signature altered, ML-DSA intact",
+            w,
+            rp,
+            ProofType::Authenticate,
+            TS,
+            hybrid_pkb,
+            "invalid_proof",
+        );
+    }
+    {
+        // Strip the ML-DSA half and present the ECDSA half as a P-384 proof
+        // under the hybrid key's P-384 component.
+        let mut w = hybrid_wire.clone();
+        w[0] = Suite::EcdsaP384.to_byte();
+        w.truncate(w.len() - 2420);
+        let ec_key = &hybrid_pk.as_bytes()[..49];
+        let mut ec_id = Sha256::new();
+        ec_id.update(b"knonos/v1/key-id");
+        ec_id.update(ec_key);
+        w[2..18].copy_from_slice(&ec_id.finalize()[..16]);
+        push(
+            "P-384 + ML-DSA-44: ML-DSA half stripped, ECDSA half as a P-384 proof",
+            w,
+            rp,
+            ProofType::Authenticate,
+            TS,
+            (Suite::EcdsaP384, ec_key),
+            "invalid_proof",
         );
     }
 
@@ -533,7 +717,7 @@ fn generate() -> Value {
 
     json!({
         "protocol": knonos_core::PROTOCOL_TAG,
-        "notes": "Generated by crates/knonos-core/tests/vectors.rs. Signatures use deterministic Ed25519 (RFC 8032) so envelopes are reproducible; production signers hedge the nonce, which changes R and s but not validity.",
+        "notes": "Generated by crates/knonos-core/tests/vectors.rs. Signatures are deterministic (Ed25519 per RFC 8032, ECDSA per RFC 6979 with low s, ML-DSA with rnd = 0) so envelopes are reproducible; production signers hedge, which changes the signatures but not their validity.",
         "derivation": derivation,
         "request_contexts": request_contexts,
         "proofs": proofs,

@@ -44,18 +44,27 @@ pub fn prove<S: Signer + ?Sized>(signer: &S, input: &ProofInput<'_>) -> Result<E
 pub(crate) fn prove_with(
     public_key: &PublicKey,
     input: &ProofInput<'_>,
-    sign: impl FnOnce(&[u8]) -> Result<[u8; 64], Error>,
+    sign: impl FnOnce(&[u8]) -> Result<Vec<u8>, Error>,
 ) -> Result<Envelope, Error> {
     let prepared = prepare(public_key, input)?;
-    let proof = sign(&prepared.transcript)?;
+    let mut proof = sign(&prepared.transcript)?;
+    if proof.len() != public_key.suite().proof_len() {
+        return Err(Error::Signer);
+    }
+    // External ECDSA signers (keystores, WebCrypto) return high s half the
+    // time; verifiers accept only the low twin.
+    if matches!(public_key.suite(), Suite::EcdsaP384 | Suite::P384MlDsa44) {
+        verify::normalize_p384_s(&mut proof).map_err(|_| Error::Signer)?;
+    }
     Ok(prepared.into_envelope(proof))
 }
 
 /// Builds the transcript for a proof without signing it.
 ///
 /// For signers that cannot be called synchronously, such as `WebCrypto` or a
-/// remote keystore: sign [`Prepared::transcript`] with plain Ed25519, then
-/// pass the signature to [`Prepared::finish`].
+/// remote keystore: sign [`Prepared::transcript`] as [`Signer::sign`]
+/// describes for the key's suite, then pass the result to
+/// [`Prepared::finish`].
 ///
 /// # Errors
 ///
@@ -64,7 +73,7 @@ pub(crate) fn prove_with(
 pub fn prepare(public_key: &PublicKey, input: &ProofInput<'_>) -> Result<Prepared, Error> {
     transcript::check_context(input.kind, input.context)?;
     let metadata_bytes = input.metadata.encode()?;
-    let suite = Suite::Ed25519;
+    let suite = public_key.suite();
     let transcript = transcript::build(&TranscriptFields {
         suite,
         kind: input.kind,
@@ -101,10 +110,16 @@ pub struct Prepared {
 }
 
 impl Prepared {
-    /// The bytes to sign with Ed25519 (RFC 8032, no prehash, no context).
+    /// The bytes to sign; see [`Signer::sign`] for each suite's algorithm.
     #[must_use]
     pub fn transcript(&self) -> &[u8] {
         &self.transcript
+    }
+
+    /// The suite, from the public key.
+    #[must_use]
+    pub fn suite(&self) -> Suite {
+        self.suite
     }
 
     /// What the proof is for.
@@ -113,16 +128,26 @@ impl Prepared {
         self.kind
     }
 
-    /// Attaches an externally produced signature.
+    /// Attaches an externally produced proof.
     ///
-    /// The signature is checked under the same strict rules a verifier
+    /// An ECDSA signature with a high `s` (which `WebCrypto` produces half
+    /// the time) is replaced by its low-`s` twin, which is equally valid.
+    /// The proof is then checked under the same strict rules a verifier
     /// applies, so a faulty signer cannot produce an envelope that servers
     /// would reject, or one that leaks information about the key.
     ///
     /// # Errors
     ///
-    /// [`Error::InvalidProof`] if the signature does not verify.
-    pub fn finish(self, proof: [u8; 64]) -> Result<Envelope, Error> {
+    /// [`Error::InvalidProof`] if the proof has the wrong length for the
+    /// suite or does not verify.
+    pub fn finish(self, proof: &[u8]) -> Result<Envelope, Error> {
+        if proof.len() != self.suite.proof_len() {
+            return Err(Error::InvalidProof);
+        }
+        let mut proof = proof.to_vec();
+        if matches!(self.suite, Suite::EcdsaP384 | Suite::P384MlDsa44) {
+            verify::normalize_p384_s(&mut proof)?;
+        }
         verify::check_signature(&self.public_key, &self.transcript, &proof)?;
         Ok(self.into_envelope(proof))
     }
@@ -133,7 +158,7 @@ impl Prepared {
     ///
     /// [`Error::UnexpectedType`] unless the proof type is
     /// [`ProofType::Register`], or [`Error::InvalidProof`].
-    pub fn finish_registration(self, proof: [u8; 64]) -> Result<Registration, Error> {
+    pub fn finish_registration(self, proof: &[u8]) -> Result<Registration, Error> {
         if self.kind != ProofType::Register {
             return Err(Error::UnexpectedType);
         }
@@ -144,7 +169,7 @@ impl Prepared {
         })
     }
 
-    fn into_envelope(self, proof: [u8; 64]) -> Envelope {
+    fn into_envelope(self, proof: Vec<u8>) -> Envelope {
         Envelope {
             suite: self.suite,
             kind: self.kind,

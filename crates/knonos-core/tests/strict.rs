@@ -3,6 +3,7 @@
 mod common;
 
 use common::{NOW, authenticate, key, rp};
+use knonos_core::envelope::Suite;
 use knonos_core::{
     Error, Signer,
     envelope::{Envelope, ProofType},
@@ -18,9 +19,10 @@ fn unhex<const N: usize>(s: &str) -> [u8; N] {
 /// RFC 8032 section 7.1, test 1: unhedged signing is plain Ed25519.
 #[test]
 fn deterministic_signing_matches_rfc8032() {
-    let key = SiteKey::from_seed(&unhex(
-        "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
-    ));
+    let key = SiteKey::from_seed(
+        Suite::Ed25519,
+        &unhex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"),
+    );
     assert_eq!(
         hex::encode(key.public_key().as_bytes()),
         "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
@@ -79,7 +81,7 @@ fn small_order_public_keys_are_rejected() {
         unhex("c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a");
     for k in [identity, order_8] {
         assert_eq!(
-            PublicKey::from_bytes(&k),
+            PublicKey::from_bytes(Suite::Ed25519, &k),
             Err(Error::WeakPublicKey),
             "{}",
             hex::encode(k)
@@ -101,14 +103,14 @@ fn non_canonical_public_key_encodings_are_rejected() {
     for y0 in 0u8..19 {
         let mut canonical = [0u8; 32];
         canonical[0] = y0;
-        if PublicKey::from_bytes(&canonical).is_err() {
+        if PublicKey::from_bytes(Suite::Ed25519, &canonical).is_err() {
             continue;
         }
         let mut y = [0u8; 32];
         y[0] = y0;
         let non_canonical = add_le(&y, &p);
         assert_eq!(
-            PublicKey::from_bytes(&non_canonical),
+            PublicKey::from_bytes(Suite::Ed25519, &non_canonical),
             Err(Error::InvalidPublicKey),
             "y0 = {y0}"
         );
@@ -124,10 +126,10 @@ fn mixed_order_key_fails_prime_order_check() {
     // fiddly, so use the curve library through the public key's own
     // arithmetic: X + T where T has order 8.
     let x = curve_add(
-        signer.public_key().as_bytes(),
+        &signer.public_key().as_bytes().try_into().unwrap(),
         &unhex("c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a"),
     );
-    let pk = PublicKey::from_bytes(&x).expect("canonical and not small order");
+    let pk = PublicKey::from_bytes(Suite::Ed25519, &x).expect("canonical and not small order");
     assert_eq!(pk.check_prime_order(), Err(Error::WeakPublicKey));
     assert_eq!(signer.public_key().check_prime_order(), Ok(()));
 }

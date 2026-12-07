@@ -4,7 +4,7 @@
 //! M = "knonos/v1/proof" || 0x00
 //!     || suite || type
 //!     || u16(len(rp_id)) || rp_id
-//!     || X
+//!     || X                      (length fixed by the suite)
 //!     || timestamp || nonce
 //!     || u16(len(metadata)) || metadata
 //!     || u16(len(context)) || context
@@ -73,7 +73,7 @@ pub fn build(f: &TranscriptFields<'_>) -> Result<Vec<u8>, Error> {
             + 2
             + 2
             + rp.len()
-            + 32
+            + f.public_key.as_bytes().len()
             + 8
             + 16
             + 2
@@ -103,8 +103,11 @@ fn push_u32_prefixed(h: &mut Sha256, bytes: &[u8]) -> Result<(), Error> {
 
 /// Length of a request-proof context.
 pub const REQUEST_CONTEXT_LEN: usize = 32;
-/// Length of a rotate-proof context.
-pub const ROTATE_CONTEXT_LEN: usize = ROTATE_TAG.len() + 1 + 32 + 4;
+/// Length of a rotate-proof context whose next key is of `suite`.
+#[must_use]
+pub const fn rotate_context_len(suite: Suite) -> usize {
+    ROTATE_TAG.len() + 1 + 1 + suite.public_key_len() + 4
+}
 
 /// The context of a request proof: a digest of the HTTP request.
 ///
@@ -139,7 +142,8 @@ pub fn request_context(
 }
 
 /// Checks that `context` has the form `kind` requires: empty for register
-/// and authenticate, 32 bytes for request, and a rotate context for rotate.
+/// and authenticate, 32 bytes for request, and a rotate context (with a
+/// known suite and a key of that suite's length) for rotate.
 ///
 /// # Errors
 ///
@@ -149,9 +153,12 @@ pub fn check_context(kind: ProofType, context: &[u8]) -> Result<(), Error> {
         ProofType::Register | ProofType::Authenticate => context.is_empty(),
         ProofType::Request => context.len() == REQUEST_CONTEXT_LEN,
         ProofType::Rotate => {
-            context.len() == ROTATE_CONTEXT_LEN
+            let at = ROTATE_TAG.len();
+            context.len() > at + 1
                 && context.starts_with(ROTATE_TAG)
-                && context[ROTATE_TAG.len()] == 0
+                && context[at] == 0
+                && Suite::from_byte(context[at + 1])
+                    .is_ok_and(|next| context.len() == rotate_context_len(next))
         }
     };
     if ok {
@@ -167,16 +174,19 @@ pub fn body_digest(body: &[u8]) -> [u8; 32] {
     Sha256::digest(body).into()
 }
 
-/// The context of a rotate proof: binds the next public key and epoch.
+/// The context of a rotate proof: binds the next key, its suite and epoch.
+/// The next key may use a different suite, which is how a record moves to
+/// a stronger suite.
 ///
 /// ```text
-/// ROTATE_TAG || 0x00 || next_public_key || u32(next_epoch)
+/// ROTATE_TAG || 0x00 || next_suite || next_public_key || u32(next_epoch)
 /// ```
 #[must_use]
 pub fn rotate_context(next_public_key: &PublicKey, next_epoch: u32) -> Vec<u8> {
-    let mut c = Vec::with_capacity(ROTATE_CONTEXT_LEN);
+    let mut c = Vec::with_capacity(rotate_context_len(next_public_key.suite()));
     c.extend_from_slice(ROTATE_TAG);
     c.push(0);
+    c.push(next_public_key.suite().to_byte());
     c.extend_from_slice(next_public_key.as_bytes());
     c.extend_from_slice(&next_epoch.to_be_bytes());
     c

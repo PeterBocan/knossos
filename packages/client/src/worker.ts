@@ -1,18 +1,24 @@
 /**
- * Dedicated worker holding the WebAssembly fallback signer, for browsers
- * without WebCrypto Ed25519.
+ * Dedicated worker holding WebAssembly fallback keys, for algorithms the
+ * browser's WebCrypto lacks: ML-DSA-44 everywhere but Chromium, and Ed25519
+ * in older browsers.
  *
- * The 32-byte seed is stored encrypted under a non-extractable AES-GCM key,
- * and the SDK decrypts it only here, so in normal operation it never sits
- * in the page's JavaScript heap and is not stored in plain text.
+ * Each 32-byte seed is stored encrypted under its own non-extractable
+ * AES-GCM key, and the SDK decrypts it only here, so in normal operation it
+ * never sits in the page's JavaScript heap and is not stored in plain text.
  *
- * This is much weaker than the WebCrypto path. "Non-extractable" stops the
- * AES key from being exported, not from being used: any script running in
- * the site's origin, including injected script, can read the sealed record
- * from IndexedDB, decrypt it with that key, and steal the seed for good.
+ * This is much weaker than a WebCrypto key. "Non-extractable" stops the AES
+ * key from being exported, not from being used: any script running in the
+ * site's origin, including injected script, can read the sealed record from
+ * IndexedDB, decrypt it with that key, and steal the seed for good. In the
+ * hybrid suite that costs the attacker only the ML-DSA half; the P-384 half
+ * stays in WebCrypto.
  */
 
 import initWasm, { WasmKey } from "./wasm/knonos_wasm.js";
+
+/** An algorithm the worker can hold a key for. */
+export type Algorithm = "ed25519" | "p384" | "ml-dsa-44";
 
 /** A seed sealed under a non-extractable AES-GCM key. */
 export interface SealedSeed {
@@ -23,9 +29,9 @@ export interface SealedSeed {
 
 export type WorkerRequest =
   | { id: number; op: "init"; wasmUrl: string }
-  | { id: number; op: "create" }
-  | { id: number; op: "load"; sealed: SealedSeed }
-  | { id: number; op: "sign"; transcript: Uint8Array };
+  | { id: number; op: "create"; alg: Algorithm }
+  | { id: number; op: "load"; alg: Algorithm; sealed: SealedSeed }
+  | { id: number; op: "sign"; alg: Algorithm; transcript: Uint8Array };
 
 export type WorkerReply =
   | { id: number; ok: true; publicKey?: Uint8Array; sealed?: SealedSeed; signature?: Uint8Array }
@@ -37,11 +43,11 @@ interface WorkerScope {
 }
 
 const scope = self as unknown as WorkerScope;
-let key: WasmKey | null = null;
+const keys = new Map<Algorithm, WasmKey>();
 
-function replace(next: WasmKey): Uint8Array {
-  key?.free();
-  key = next;
+function replace(alg: Algorithm, next: WasmKey): Uint8Array {
+  keys.get(alg)?.free();
+  keys.set(alg, next);
   return next.publicKey();
 }
 
@@ -76,7 +82,7 @@ async function handle(msg: WorkerRequest): Promise<WorkerReply> {
       const seed = crypto.getRandomValues(new Uint8Array(32));
       try {
         const sealed = await seal(seed);
-        const publicKey = replace(WasmKey.fromSeed(seed));
+        const publicKey = replace(msg.alg, WasmKey.fromSeed(msg.alg, seed));
         return { id: msg.id, ok: true, publicKey, sealed };
       } finally {
         seed.fill(0);
@@ -85,13 +91,14 @@ async function handle(msg: WorkerRequest): Promise<WorkerReply> {
     case "load": {
       const seed = await unseal(msg.sealed);
       try {
-        return { id: msg.id, ok: true, publicKey: replace(WasmKey.fromSeed(seed)) };
+        return { id: msg.id, ok: true, publicKey: replace(msg.alg, WasmKey.fromSeed(msg.alg, seed)) };
       } finally {
         seed.fill(0);
       }
     }
     case "sign": {
-      if (!key) throw new Error("no key loaded");
+      const key = keys.get(msg.alg);
+      if (!key) throw new Error(`no ${msg.alg} key loaded`);
       const entropy = crypto.getRandomValues(new Uint8Array(32));
       const signature = key.sign(msg.transcript, entropy);
       entropy.fill(0);

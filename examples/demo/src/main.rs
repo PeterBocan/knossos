@@ -31,7 +31,7 @@ use axum::{
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use knonos_core::{
-    envelope::Envelope,
+    envelope::{Envelope, Suite},
     identity::{KeyId, PublicKey, RpId},
     metadata::Platform,
     now_ms,
@@ -73,10 +73,10 @@ impl Account {
             "user_id": hex(&self.user_id),
             "key_id": hex(&self.key_id.0),
             "public_key": hex(self.public_key.as_bytes()),
-            "suite": 1,
+            "suite": self.public_key.suite().name(),
             "epoch": self.epoch,
             "created_at_ms": self.created_at_ms,
-            "stored_bytes": 16 + 16 + 32 + 1 + 4 + 8,
+            "stored_bytes": 16 + 16 + 1 + self.public_key.as_bytes().len() + 4 + 8,
             "name": self.name,
             "balance": self.balance,
         })
@@ -241,6 +241,7 @@ fn describe(reason: &Reason) -> String {
         Reason::Carrier(what) => format!("carrier: {what}"),
         Reason::Malformed(e) => format!("malformed envelope: {e}"),
         Reason::WrongType => "wrong proof type for this endpoint".into(),
+        Reason::Suite(s) => format!("suite {} is not accepted here", s.name()),
         Reason::UnknownKey => "no account for this key_id".into(),
         Reason::Proof(e) => format!("proof check failed: {e}"),
         Reason::Challenge => "challenge missing, forged or expired".into(),
@@ -272,7 +273,8 @@ fn inspect(env: &Envelope, accepted: &Accepted, headers: &HeaderMap, verify_us: 
     };
     json!({
         "type": format!("{:?}", env.kind()).to_lowercase(),
-        "suite": env.suite().to_byte(),
+        "suite": env.suite().name(),
+        "proof_len": env.proof().len(),
         "key_id": hex(&env.key_id().0),
         "timestamp_ms": env.timestamp_ms(),
         "server_time_ms": now_ms(),
@@ -305,6 +307,7 @@ async fn config(State(app): State<Arc<App>>) -> Json<Value> {
         "rp_id": app.verifier.rp_id().as_str(),
         "max_skew_ms": app.verifier.max_skew_ms,
         "challenge_ttl_ms": app.verifier.challenge_ttl_ms,
+        "suites": app.verifier.suites().iter().map(|s| s.name()).collect::<Vec<_>>(),
         "server_time_ms": now_ms(),
     }))
 }
@@ -602,6 +605,7 @@ struct Args {
     addr: SocketAddr,
     rp_id: String,
     origin: Option<String>,
+    suites: Vec<Suite>,
 }
 
 fn args() -> Result<Args, String> {
@@ -609,6 +613,7 @@ fn args() -> Result<Args, String> {
         addr: SocketAddr::from(([127, 0, 0, 1], 8080)),
         rp_id: "localhost".into(),
         origin: None,
+        suites: Suite::ALL.to_vec(),
     };
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
@@ -617,9 +622,18 @@ fn args() -> Result<Args, String> {
             "--addr" => out.addr = value()?.parse().map_err(|e| format!("--addr: {e}"))?,
             "--rp-id" => out.rp_id = value()?,
             "--origin" => out.origin = Some(value()?),
+            "--suites" => {
+                out.suites = value()?
+                    .split(',')
+                    .map(|n| {
+                        Suite::from_name(n.trim())
+                            .map_err(|_| format!("--suites: unknown suite {n}"))
+                    })
+                    .collect::<Result<_, _>>()?;
+            }
             "-h" | "--help" => {
                 return Err(
-                    "usage: knonos-demo [--addr 127.0.0.1:8080] [--rp-id localhost] [--origin http://localhost:8080]".into(),
+                    "usage: knonos-demo [--addr 127.0.0.1:8080] [--rp-id localhost] [--origin http://localhost:8080] [--suites ed25519,p384,p384-mldsa44]".into(),
                 );
             }
             other => return Err(format!("unknown argument {other}")),
@@ -662,7 +676,8 @@ async fn main() {
             rp_id,
             MemoryReplayCache::default(),
             ChallengeKey::generate().expect("operating system randomness"),
-        ),
+        )
+        .with_suites(&args.suites),
         accounts: Mutex::default(),
         sessions: Mutex::default(),
         events: Mutex::default(),
