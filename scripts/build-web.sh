@@ -24,22 +24,22 @@ if [[ ! -x "$bindgen" ]]; then
   exit 1
 fi
 
-"$cargo_bin" build -p knonos-wasm --profile wasm-release --target wasm32-unknown-unknown
+"$cargo_bin" build -p knossos-wasm --profile wasm-release --target wasm32-unknown-unknown
 
 pkg="packages/client"
 rm -rf "$pkg/src/wasm" "$pkg/dist"
 "$bindgen" --target web --out-dir "$pkg/src/wasm" \
-  target/wasm32-unknown-unknown/wasm-release/knonos_wasm.wasm
+  target/wasm32-unknown-unknown/wasm-release/knossos_wasm.wasm
 
 (cd "$pkg" && { [[ -d node_modules ]] || npm install --no-audit --no-fund; } && npx tsc -p .)
 mkdir -p "$pkg/dist/wasm"
-cp "$pkg"/src/wasm/knonos_wasm.js "$pkg"/src/wasm/knonos_wasm.d.ts \
-  "$pkg"/src/wasm/knonos_wasm_bg.wasm "$pkg/dist/wasm/"
+cp "$pkg"/src/wasm/knossos_wasm.js "$pkg"/src/wasm/knossos_wasm.d.ts \
+  "$pkg"/src/wasm/knossos_wasm_bg.wasm "$pkg/dist/wasm/"
 
 vendor="examples/demo/static/vendor"
 rm -rf "$vendor"
 mkdir -p "$vendor"
 cp -R "$pkg/dist/." "$vendor/"
 
-size="$(gzip -9c "$vendor/wasm/knonos_wasm_bg.wasm" | wc -c | tr -d ' ')"
+size="$(gzip -9c "$vendor/wasm/knossos_wasm_bg.wasm" | wc -c | tr -d ' ')"
 echo "built $vendor (wasm module $size bytes gzipped)"

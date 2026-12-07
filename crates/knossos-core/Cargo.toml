@@ -1,0 +1,40 @@
+[package]
+name = "knossos-core"
+description = "Knossos protocol core: envelope codec, key derivation, transcript, prove and verify"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["std", "getrandom", "precomputed-tables"]
+# Faster P-384 signing: a base-point table built on first use. Needs std.
+precomputed-tables = ["std", "p384/precomputed-tables", "p384/std"]
+std = []
+getrandom = ["dep:getrandom"]
+# Verify P-384 with AWS-LC (C and assembly), about four times faster than
+# the pure-Rust code. Key parsing and the low-s rule stay in Rust. Signing
+# is unaffected. Needs a C compiler.
+aws-lc = ["std", "dep:aws-lc-rs"]
+
+[dependencies]
+ecdsa = { version = "0.17.0", default-features = false, features = ["algorithm"] }
+ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc", "zeroize"] }
+p384 = { version = "0.14.0", default-features = false, features = ["ecdsa"] }
+curve25519-dalek = { version = "5.1.0", default-features = false }
+ed25519-dalek = { version = "3.0.0", default-features = false, features = ["zeroize", "hazmat", "fast"] }
+getrandom = { version = "0.4.3", optional = true }
+hmac = "0.13.0"
+sha2 = { version = "0.11.0", default-features = false, features = ["zeroize"] }  # also erases HMAC/HKDF state via digest/zeroize
+zeroize = { version = "1.9.2", default-features = false }
+signature = { version = "3.0.0", default-features = false }
+aws-lc-rs = { version = "1.19.0", default-features = false, features = ["aws-lc-sys"], optional = true }
+
+[dev-dependencies]
+curve25519-dalek = "5.1.0"
+hex = "0.4.3"
+serde_json = "1.0.154"
+sha2 = "0.11.0"

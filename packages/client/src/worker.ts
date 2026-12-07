@@ -15,7 +15,7 @@
  * stays in WebCrypto.
  */
 
-import initWasm, { WasmKey } from "./wasm/knonos_wasm.js";
+import initWasm, { WasmKey } from "./wasm/knossos_wasm.js";
 
 /** An algorithm the worker can hold a key for. */
 export type Algorithm = "ed25519" | "p384" | "ml-dsa-44";

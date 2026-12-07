@@ -1,5 +1,5 @@
 // Demo page logic. All protocol work happens in the SDK (vendor/index.js).
-import { KnonosClient, toHex, toBase64Url } from "./vendor/index.js";
+import { KnossosClient, toHex, toBase64Url } from "./vendor/index.js";
 
 const $ = (id) => document.getElementById(id);
 
@@ -218,7 +218,7 @@ async function sendTransfer() {
     // Keep what was sent so it can be replayed or tampered with.
     lastRequest = {
       body,
-      authorization: `Knonos ${toBase64Url(client.lastProof.bytes)}`,
+      authorization: `Knossos ${toBase64Url(client.lastProof.bytes)}`,
     };
     $("replay").disabled = false;
     $("tamper").disabled = false;
@@ -403,8 +403,8 @@ async function start() {
   $("prefer-wasm").checked = prefer;
   const suite = params.get("suite") ?? "p384-mldsa44";
   $("suite").value = suite;
-  client = await KnonosClient.open({ preferWasmSigner: prefer, suite });
-  window.knonos = client; // for poking at in the console and in tests
+  client = await KnossosClient.open({ preferWasmSigner: prefer, suite });
+  window.knossos = client; // for poking at in the console and in tests
   $("rp-id").textContent = client.rpId;
   renderKey();
   const me = await fetch("/api/me");

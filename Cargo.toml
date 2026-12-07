@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/knonos-core", "crates/knonos-wasm", "crates/knonos-server", "examples/demo"]
+members = ["crates/knossos-core", "crates/knossos-wasm", "crates/knossos-server", "examples/demo"]
 
 [workspace.package]
 version = "0.1.0"

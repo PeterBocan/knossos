@@ -1,7 +1,7 @@
 {
-  "name": "@knonos/client",
+  "name": "@knossos/client",
   "version": "0.1.0",
-  "description": "Browser SDK for Knonos passwordless authentication",
+  "description": "Browser SDK for Knossos passwordless authentication",
   "private": true,
   "type": "module",
   "main": "dist/index.js",

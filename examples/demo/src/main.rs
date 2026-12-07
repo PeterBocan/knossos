@@ -1,8 +1,8 @@
-//! Knonos demo site: registration, login, request proofs and challenge mode.
+//! Knossos demo site: registration, login, request proofs and challenge mode.
 //!
 //! ```sh
 //! scripts/build-web.sh
-//! cargo run -p knonos-demo -- --addr 127.0.0.1:8080 --rp-id localhost
+//! cargo run -p knossos-demo -- --addr 127.0.0.1:8080 --rp-id localhost
 //! ```
 //!
 //! Then open <http://localhost:8080>. Everything is held in memory.
@@ -30,13 +30,13 @@ use axum::{
     routing::{get, post},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use knonos_core::{
+use knossos_core::{
     envelope::{Envelope, Suite},
     identity::{KeyId, PublicKey, RpId},
     metadata::Platform,
     now_ms,
 };
-use knonos_server::{
+use knossos_server::{
     Accepted, MemoryReplayCache, Reason, Rejection, Verifier,
     challenge::ChallengeKey,
     http::{Authenticated, ProofVerifier, Registered, Rotation, RotationVerifier, SignedRequest},
@@ -45,7 +45,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tower_http::services::ServeDir;
 
-const SESSION_COOKIE: &str = "knonos_session";
+const SESSION_COOKIE: &str = "knossos_session";
 const MAX_NAME: usize = 40;
 const LOG_LEN: usize = 60;
 const SESSION_TTL_MS: u64 = 12 * 60 * 60 * 1000;
@@ -542,7 +542,7 @@ async fn rotate(
         [
             (header::SET_COOKIE, cookie),
             (
-                header::HeaderName::from_static("knonos-key-id"),
+                header::HeaderName::from_static("knossos-key-id"),
                 rotated.key_id_header(),
             ),
         ],
@@ -745,7 +745,7 @@ fn args() -> Result<Args, String> {
             }
             "-h" | "--help" => {
                 return Err(
-                    "usage: knonos-demo [--addr 127.0.0.1:8080] [--rp-id localhost] [--origin http://localhost:8080] [--suites ed25519,p384,p384-mldsa44]".into(),
+                    "usage: knossos-demo [--addr 127.0.0.1:8080] [--rp-id localhost] [--origin http://localhost:8080] [--suites ed25519,p384,p384-mldsa44]".into(),
                 );
             }
             other => return Err(format!("unknown argument {other}")),
@@ -818,7 +818,7 @@ async fn main() {
             eprintln!("cannot listen on {}: {e}", args.addr);
             std::process::exit(1);
         });
-    println!("knonos demo on {origin} (rp_id {})", args.rp_id);
+    println!("knossos demo on {origin} (rp_id {})", args.rp_id);
     axum::serve(listener, router)
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;

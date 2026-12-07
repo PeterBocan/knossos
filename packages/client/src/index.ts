@@ -1,5 +1,5 @@
 /**
- * Browser SDK for Knonos.
+ * Browser SDK for Knossos.
  *
  * The site key uses one of three suites: `ed25519`, `p384` (ECDSA P-384), or
  * `p384-mldsa44` (ECDSA P-384 and ML-DSA-44 together; both signatures must
@@ -26,12 +26,12 @@ import initWasm, {
   request_context,
   rotate_accept_context,
   rotate_context,
-} from "./wasm/knonos_wasm.js";
+} from "./wasm/knossos_wasm.js";
 import type { Algorithm, SealedSeed, WorkerReply, WorkerRequest } from "./worker.js";
 
 export type { Algorithm } from "./worker.js";
 
-export const SDK_VERSION = "knonos-web/0.2.0";
+export const SDK_VERSION = "knossos-web/0.2.0";
 
 /** The proof systems: see the module documentation. */
 export type Suite = "ed25519" | "p384" | "p384-mldsa44";
@@ -99,7 +99,7 @@ export interface ProofRecord {
 export interface OpenOptions {
   /** Defaults to the page's host name. */
   rpId?: string;
-  /** URL of `knonos_wasm_bg.wasm`; defaults to the copy next to the SDK. */
+  /** URL of `knossos_wasm_bg.wasm`; defaults to the copy next to the SDK. */
   wasmUrl?: string | URL;
   /** IndexedDB database name. */
   dbName?: string;
@@ -285,14 +285,14 @@ export function webCryptoEd25519(): Promise<boolean> {
   return webCryptoSupports("ed25519");
 }
 
-/** A new non-extractable WebCrypto key for `alg`, with the public key in Knonos form. */
+/** A new non-extractable WebCrypto key for `alg`, with the public key in Knossos form. */
 async function generateWebCrypto(alg: Algorithm): Promise<StoredPart> {
   const params = WEBCRYPTO[alg];
   const pair = (await crypto.subtle.generateKey(params.generate, false, ["sign", "verify"])) as CryptoKeyPair;
   let publicKey: Uint8Array = new Uint8Array(
     await crypto.subtle.exportKey(params.exportFormat as "raw", pair.publicKey),
   );
-  // WebCrypto exports the 97-byte uncompressed point; Knonos uses 49 bytes.
+  // WebCrypto exports the 97-byte uncompressed point; Knossos uses 49 bytes.
   if (alg === "p384") publicKey = p384_compress(publicKey);
   return { algorithm: alg, storage: "webcrypto", privateKey: pair.privateKey, publicKey };
 }
@@ -453,7 +453,7 @@ async function activateParts(
 }
 
 /** The response header a server sets to confirm a rotation: lowercase hex of the new key id. */
-export const KEY_ID_HEADER = "Knonos-Key-Id";
+export const KEY_ID_HEADER = "Knossos-Key-Id";
 
 function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
   return a.length === b.length && a.every((x, i) => x === b[i]);
@@ -567,8 +567,8 @@ async function signProof(
   }
 }
 
-/** A site-scoped Knonos client. */
-export class KnonosClient {
+/** A site-scoped Knossos client. */
+export class KnossosClient {
   /** Server time minus local time, learned from `clock_skew` replies. */
   clockOffsetMs = 0;
   /** The most recent proof produced. */
@@ -588,21 +588,21 @@ export class KnonosClient {
   ) {}
 
   /** Loads the WebAssembly module and any stored key for this site. */
-  static async open(options: OpenOptions = {}): Promise<KnonosClient> {
+  static async open(options: OpenOptions = {}): Promise<KnossosClient> {
     const wasmUrl = new URL(
-      options.wasmUrl ?? new URL("./wasm/knonos_wasm_bg.wasm", import.meta.url),
+      options.wasmUrl ?? new URL("./wasm/knossos_wasm_bg.wasm", import.meta.url),
       location.href,
     ).href;
     await initWasm({ module_or_path: wasmUrl });
     // Spec section 2: reject upper case rather than normalise it.
     const rpId = options.rpId ?? location.hostname;
     check_rp_id(rpId);
-    const db = await openDb(options.dbName ?? "knonos");
+    const db = await openDb(options.dbName ?? "knossos");
     const stored = await tx(db, "readonly", (s) => s.get(rpId) as IDBRequest<StoredKey | undefined>);
     const active = stored ? await activate(stored, wasmUrl) : null;
     const suite = options.suite ?? DEFAULT_SUITE;
     if (!Object.hasOwn(SUITE_PARTS, suite)) throw new Error(`unknown suite ${suite}`);
-    const client = new KnonosClient(rpId, db, options.preferWasmSigner ?? false, wasmUrl, suite, active);
+    const client = new KnossosClient(rpId, db, options.preferWasmSigner ?? false, wasmUrl, suite, active);
     client.pending = stored?.pending ?? null;
     return client;
   }
@@ -700,13 +700,13 @@ export class KnonosClient {
   /**
    * Moves this site's account to a new key, possibly of another suite
    * (`options.suite`, default the client's suite), by posting a rotation
-   * request to `url` in the `knonos` form field. Sites should require a
+   * request to `url` in the `knossos` form field. Sites should require a
    * challenge; pass it in `options.challenge`. `options.currentEpoch` is the
    * record's epoch as the site reports it, if the site's count may differ
    * from this browser's.
    *
    * The new key is saved as pending before the request is sent, and adopted
-   * only when the server confirms it with the `Knonos-Key-Id` response
+   * only when the server confirms it with the `Knossos-Key-Id` response
    * header. It is discarded on a definitive rejection (401 or 409). After
    * any other outcome (a network error, a 5xx, a redirect) only the server
    * knows which key the account has, so the new key stays pending:
@@ -779,7 +779,7 @@ export class KnonosClient {
         const second = await signProof(nextActive, this.rpId, "rotate", options, accept, timestamp, random(16));
         const bytes = concat([first, second, next.publicKey]);
         this.lastProof = { kind: "rotate", suite, bytes, proveMs: performance.now() - started };
-        const form = new URLSearchParams({ knonos: toBase64Url(bytes) });
+        const form = new URLSearchParams({ knossos: toBase64Url(bytes) });
         sent = true;
         return fetch(resolved, {
           method: "POST",
@@ -853,14 +853,14 @@ export class KnonosClient {
     this.changing = true;
     try {
       const locks = (navigator as Navigator & { locks?: LockManager }).locks;
-      return locks ? await locks.request(`knonos-key:${this.rpId}`, fn) : await fn();
+      return locks ? await locks.request(`knossos-key:${this.rpId}`, fn) : await fn();
     } finally {
       this.changing = false;
     }
   }
 
   /**
-   * Posts a registration or login form with the proof in the `knonos` field.
+   * Posts a registration or login form with the proof in the `knossos` field.
    * Retries once if the server reports clock skew. `fields` are sent
    * alongside but are not covered by the proof; put anything that must be
    * signed in `ext`.
@@ -873,7 +873,7 @@ export class KnonosClient {
     const resolved = sameOrigin(url);
     return this.withSkewRetry(async (offset) => {
       const form = new URLSearchParams(options.fields ?? {});
-      form.set("knonos", toBase64Url(await this.prove(kind, options, undefined, offset)));
+      form.set("knossos", toBase64Url(await this.prove(kind, options, undefined, offset)));
       return fetch(resolved, {
         method: "POST",
         headers: { "Content-Type": "application/x-www-form-urlencoded" },
@@ -884,7 +884,7 @@ export class KnonosClient {
   }
 
   /**
-   * Builds `Authorization: Knonos <proof>` for a request. `method` must be
+   * Builds `Authorization: Knossos <proof>` for a request. `method` must be
    * sent exactly as given (browsers upper-case only the common methods, so
    * pass it in upper case), `target` is the path and query exactly as sent,
    * and `body` the exact body bytes.
@@ -897,7 +897,7 @@ export class KnonosClient {
     offsetMs: number = this.clockOffsetMs,
   ): Promise<string> {
     const ctx = request_context(method, target, body);
-    return `Knonos ${toBase64Url(await this.prove("request", options, ctx, offsetMs))}`;
+    return `Knossos ${toBase64Url(await this.prove("request", options, ctx, offsetMs))}`;
   }
 
   /**
@@ -958,7 +958,7 @@ export class KnonosClient {
 function sameOrigin(url: string): URL {
   const resolved = new URL(url, location.href);
   if (resolved.origin !== location.origin) {
-    throw new Error("Knonos proofs are only sent to this site's origin");
+    throw new Error("Knossos proofs are only sent to this site's origin");
   }
   return resolved;
 }

@@ -777,7 +777,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "knonos-core"
+name = "knossos-core"
 version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
@@ -796,14 +796,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "knonos-demo"
+name = "knossos-demo"
 version = "0.1.0"
 dependencies = [
  "axum",
  "base64",
  "getrandom",
- "knonos-core",
- "knonos-server",
+ "knossos-core",
+ "knossos-server",
  "serde",
  "serde_json",
  "tokio",
@@ -811,7 +811,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "knonos-server"
+name = "knossos-server"
 version = "0.1.0"
 dependencies = [
  "axum",
@@ -819,7 +819,7 @@ dependencies = [
  "getrandom",
  "hmac",
  "http-body-util",
- "knonos-core",
+ "knossos-core",
  "redis",
  "serde_json",
  "sha2",
@@ -829,10 +829,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "knonos-wasm"
+name = "knossos-wasm"
 version = "0.1.0"
 dependencies = [
- "knonos-core",
+ "knossos-core",
  "ml-dsa",
  "p384",
  "wasm-bindgen",

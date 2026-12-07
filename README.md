@@ -1,4 +1,4 @@
-# Knonos
+# Knossos
 
 A proof of concept for passwordless authentication by non-interactive proof
 of key possession. A user holds one 32-byte secret that never leaves their
@@ -8,9 +8,9 @@ ML-DSA-44 and needs both to verify.
 
 **Not audited. Do not use it to protect real accounts.**
 
-- [paper/knonos.pdf](paper/knonos.pdf): the whitepaper (source
-  [paper/knonos.tex](paper/knonos.tex); rebuild with `make -C paper`)
-- [spec/knonos-v1.md](spec/knonos-v1.md): wire specification
+- [paper/knossos.pdf](paper/knossos.pdf): the whitepaper (source
+  [paper/knossos.tex](paper/knossos.tex); rebuild with `make -C paper`)
+- [spec/knossos-v1.md](spec/knossos-v1.md): wire specification
 - [spec/vectors/v1.json](spec/vectors/v1.json): test vectors
 
 | Suite | Proof | Public key | Notes |
@@ -23,9 +23,9 @@ ML-DSA-44 and needs both to verify.
 
 | Path | Contents |
 | --- | --- |
-| `crates/knonos-core` | Key derivation, metadata, envelope, transcript, proving and strict verification for all suites; key rotation |
-| `crates/knonos-server` | Verifier pipeline with a per-site suite policy, replay cache (in memory, or Redis with the `redis` feature), stateless challenges, rotation, axum extractors |
-| `crates/knonos-wasm` | WebAssembly bindings for the browser |
+| `crates/knossos-core` | Key derivation, metadata, envelope, transcript, proving and strict verification for all suites; key rotation |
+| `crates/knossos-server` | Verifier pipeline with a per-site suite policy, replay cache (in memory, or Redis with the `redis` feature), stateless challenges, rotation, axum extractors |
+| `crates/knossos-wasm` | WebAssembly bindings for the browser |
 | `packages/client` | TypeScript SDK: non-extractable WebCrypto keys, a WebAssembly signer in a worker for algorithms WebCrypto lacks, request proofs, rotation |
 | `examples/demo` | Demo site and its browser tests |
 | `paper/` | Whitepaper |
@@ -39,7 +39,7 @@ Requires Rust 1.87 or later and Node.
 rustup target add wasm32-unknown-unknown
 cargo install wasm-bindgen-cli --version 0.2.130 --locked --root target/tools
 scripts/build-web.sh
-cargo run --release -p knonos-demo
+cargo run --release -p knossos-demo
 ```
 
 Open <http://localhost:8080> (`localhost`, not `127.0.0.1`: proofs are bound
@@ -61,7 +61,7 @@ other suites.
 
 ```sh
 cargo test --workspace                       # protocol, vectors, pipeline
-cargo run --release -p knonos-core --features aws-lc --example bench
+cargo run --release -p knossos-core --features aws-lc --example bench
 
 cd examples/demo/e2e && npm install          # with the demo running
 node e2e.mjs                                 # installed Chrome
@@ -71,7 +71,7 @@ BROWSER=webkit node e2e.mjs
 ```
 
 The Redis replay cache has its own tests against a disposable Redis:
-`KNONOS_REDIS_URL=redis://127.0.0.1:6379/ cargo test -p knonos-server --features redis`.
+`KNOSSOS_REDIS_URL=redis://127.0.0.1:6379/ cargo test -p knossos-server --features redis`.
 
 If your default toolchain lacks the `wasm32-unknown-unknown` target, point
 `CARGO` and `RUSTC` at one that has it when running `scripts/build-web.sh`.

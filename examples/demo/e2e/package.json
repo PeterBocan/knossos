@@ -1,5 +1,5 @@
 {
-  "name": "knonos-demo-e2e",
+  "name": "knossos-demo-e2e",
   "private": true,
   "type": "module",
   "devDependencies": {
