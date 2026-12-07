@@ -7,6 +7,7 @@
 \usepackage{amsmath,amssymb}
 \usepackage{booktabs}
 \usepackage{tabularx}
+\newcolumntype{Y}{>{\raggedright\arraybackslash}X}
 \usepackage{tikz}
 \usetikzlibrary{arrows.meta,positioning}
 \usepackage[hidelinks]{hyperref}
@@ -17,7 +18,7 @@
 \newcommand{\knossos}{\textsc{Knossos}}
 
 \title{\knossos: Passwordless Authentication by\\Non-Interactive Proof of Key Possession\\[0.5ex]
-\large A proof of concept with post-quantum hybrid proofs}
+\large A proof of concept for logging in without passwords or identity providers}
 \author{Peter Bocan}
 \date{December 2026}
 
@@ -25,50 +26,107 @@
 \maketitle
 
 \begin{abstract}
-\knossos{} replaces passwords with a non-interactive proof that the client knows
-a secret key, sent in a single HTTP request. A user holds one 32-byte root
-secret; a separate key is derived for every website, so sites store only a
-public key and cannot link users across each other. Each proof binds the
-site, the time, a nonce and signed request metadata, and the server accepts
-it once. The protocol is agile in its proof system: alongside an
-Ed25519-compatible Schnorr proof it offers ECDSA over P-384 and a hybrid of
-ECDSA P-384 with the post-quantum ML-DSA-44, which stays secure if either
-algorithm is broken. A key-rotation request moves an existing account to a
-stronger suite. We describe the construction, argue its security, and report
-measurements from a Rust implementation with a WebAssembly browser SDK: a
-hybrid login costs 2.6\,kB and about 4\,ms of proving in desktop browsers,
-and 0.22\,ms of verification on a server core.
+Passwords are the weakest part of web security: sites leak their password
+databases, attackers crack the hashes offline and replay the results across
+sites. The two common escapes each add a party to trust. Identity providers
+put one company's signing keys and support systems in the path of every
+login, and password managers concentrate every password in one vault while
+sites still store crackable hashes. \knossos{} is a proof of concept for a
+protocol that removes the shared secret instead. A user holds one 32-byte
+root secret; a separate key is derived for every website, which stores only
+that key's public half and checks a non-interactive proof of possession sent
+in a single HTTP request. A leaked database contains nothing to crack, no
+third party takes part in a login, and sites cannot link a user across each
+other. Proofs bind the site, the time and signed request metadata, and are
+accepted once. The proof system is replaceable: alongside an
+Ed25519-compatible Schnorr proof, \knossos{} offers ECDSA over P-384 and a
+hybrid of P-384 with the post-quantum ML-DSA-44, and existing accounts can
+rotate to it. In a Rust and WebAssembly implementation a hybrid login costs
+2.6\,kB, about 4\,ms of proving in desktop browsers and 0.22\,ms of
+verification on a server core.
 \end{abstract}
 
-\section{Introduction}
+\section{Motivation}
 
-Passwords are phished, reused and leaked from server databases. Passkeys
-(WebAuthn~\cite{webauthn}) fix much of this with hardware-held keys and a
-server challenge, at the cost of two round trips, per-device credentials and
-a ceremony tied to browsers. \knossos{} asks a narrower question: what is the
-smallest protocol in which a client proves possession of a key to a website,
-in one request, from a browser, a native application or a service alike?
+\paragraph{Passwords leak.} A password is a low-entropy secret that the user
+sends to the site at every login and that the site keeps a verifier for.
+Both ends fail in practice~\cite{bonneau}. Sites lose their password
+databases, sometimes as fast unsalted hashes such as LinkedIn's in 2012, and
+an attacker can then guess offline at any speed hardware allows, recovering
+most human-chosen passwords. Because people reuse passwords~\cite{das},
+every leak feeds credential stuffing against other sites. The password also
+reaches the server in the clear inside TLS, where it can end up in logs, as
+hundreds of millions of Facebook passwords did~\cite{krebsfb}, and a
+convincing look-alike site collects it directly.
 
-The design targets were set before implementation:
-\begin{itemize}
-  \item at most one round trip by default, and two in an optional challenge mode;
-  \item about 100\,ms end to end, so cryptography must cost single milliseconds;
-  \item proofs and per-user server state of a few kilobytes at most;
-  \item the same Rust code compiled to WebAssembly for browsers and natively elsewhere;
-  \item one identity, generated once, from which every site key derives; and
-  \item proofs that carry client metadata, such as origin and device, that cannot be altered.
-\end{itemize}
+\paragraph{Identity providers are another attack vector.} ``Sign in with''
+buttons remove the per-site password by delegating login to a third party.
+The relying party then trusts that party's token-signing keys, support staff
+and availability for every login. In 2023 an attacker used a stolen Microsoft
+account signing key to forge tokens and read the mailboxes of 22
+organisations; a later review found that Microsoft still could not say how
+the key was taken~\cite{csrb}. In the same year attackers entered Okta's
+customer-support system through a service account and took data belonging
+to its customers' administrators~\cite{okta}. The provider also learns which
+sites each user signs in to, and an outage or suspension at the provider
+locks users out everywhere.
 
-On 1 December 2026 the NSA advised an immediate move to post-quantum
-cryptography and asked operators to inventory elliptic curves other than
-P-384 and P-521, and EdDSA~\cite{nsa2026}. The accompanying statements say
-that recently disclosed weaknesses lie in the underlying mathematics and do
-not affect NIST's post-quantum standards~\cite{cisa2026,labs2026}, but name no
-algorithm, and no attack has been published. \knossos{} therefore treats the
-proof system as replaceable, and its default suite does not rest on elliptic
-curves alone.
+\paragraph{Password managers help, partially.} A manager generates a random,
+unique password per site and fills it only on the matching origin, which
+defeats reuse and much phishing. But the protocol underneath is unchanged:
+the password still travels to the server, the server still stores a hash,
+and the manager's vault becomes a single, valuable target. In 2022 attackers
+copied LastPass's encrypted customer vaults and could then guess master
+passwords offline~\cite{lastpass}.
 
-This paper describes the proof-of-concept implementation. It is not audited
+\paragraph{Removing the shared secret.} The common cause is a shared secret: something the site
+must check that the user must reveal. \knossos{} replaces it with a key pair
+per site, derived from one root secret the user holds. The site stores only a
+public key, so a leaked database contains nothing to crack and nothing to
+replay elsewhere. Login is a proof of possession of the private key, sent in
+one request and verified by the site itself, so no third party takes part.
+The role of a password manager shrinks to keeping one root secret, which
+never leaves the device and is never sent anywhere; that custody problem
+remains, so \knossos{} addresses password managers only in part.
+Table~\ref{tab:compare} summarises the comparison.
+
+\begin{table}[t]
+\centering
+\small
+\begin{tabularx}{\textwidth}{@{}lYYYl@{}}
+\toprule
+ & Site stores & A leaked database gives & Third party in login & Phishable \\
+\midrule
+Password & salted hash & offline guessing; reuse elsewhere & none & yes \\
+Password + manager & salted hash & little, if the password is random & vault service & partly \\
+Identity provider & account link & little; but an IdP breach reaches every site & every login & via the IdP \\
+Passkeys & public key & nothing & none (sync provider) & no \\
+\knossos{} & public key & nothing & none & no \\
+\bottomrule
+\end{tabularx}
+\caption{What each approach exposes. Passkeys share \knossos's server side;
+Section~\ref{sec:related} discusses the differences.}
+\label{tab:compare}
+\end{table}
+
+\paragraph{Goals.} Beyond removing the shared secret, the design targets
+were: at most one round trip by default and two in an optional challenge
+mode; about 100\,ms end to end, so that cryptography costs single
+milliseconds; proofs and per-user server state of a few kilobytes at most;
+the same Rust code compiled to WebAssembly for browsers and natively
+elsewhere; one identity from which every site key derives; and proofs that
+carry client metadata, such as origin and device, which cannot be altered.
+
+\paragraph{Post-quantum proofs.} On 1 December 2026 the NSA advised an
+immediate move to post-quantum cryptography and asked operators to inventory
+elliptic curves other than P-384 and P-521, and EdDSA~\cite{nsa2026}. The
+accompanying statements say that recently disclosed weaknesses lie in the
+underlying mathematics and do not affect NIST's post-quantum
+standards~\cite{cisa2026,labs2026}, but name no algorithm, and no attack has
+been published. \knossos{} therefore treats the proof system as replaceable,
+and its default suite does not rest on elliptic curves alone.
+
+This paper describes a proof-of-concept implementation. It is not audited
 and must not protect real accounts.
 
 \section{Overview}
@@ -232,8 +290,19 @@ signature forgery for the suite on a new message, contradicting EUF-CMA
 security of Ed25519 or ECDSA. For the hybrid suite the adversary must forge
 both component signatures on the same message under independently derived
 keys; the concatenation is EUF-CMA secure if either component is~\cite{bindel}.
-A database thief obtains only public keys and records, which are useless for
-authentication and for other sites.
+
+
+\paragraph{Database compromise.} A record holds a public key and bookkeeping.
+Unlike a password hash, $X$ is not derived from a low-entropy secret, so a
+stolen database offers nothing to guess offline: recovering $x$ from $X$ is
+the discrete-logarithm problem, or for the hybrid suite also the ML-DSA key
+problem. The records are useless at other sites, whose keys are independent.
+An attacker who can \emph{write} the database can replace a key and take over
+that account, as with any credential store.
+
+\paragraph{No third party.} The relying party verifies proofs against its own
+records. Nothing in a login depends on another organisation's keys, servers
+or availability, and no one else learns that the login happened.
 
 \paragraph{Replay and freshness.} A transcript the key holder did sign can
 be accepted at most once, since $(\mathit{kid}, n)$ is inserted atomically and
@@ -277,8 +346,11 @@ its implementations are young, and an ML-DSA flaw alone does not break it.
   proofs for future timestamps; challenge mode closes this.
   \item Registration and rotation bring fresh key identifiers, which per-key
   replay quotas do not bound, so they must be rate-limited.
-  \item Losing the root secret, or every device holding a site key, loses the
-  account; recovery is out of scope for this prototype.
+  \item The root secret still needs custody. Malware on the device, or a thief
+  of an unprotected backup, can act as the user at every site until each key
+  is rotated; losing the root without a backup loses every account. Backup,
+  recovery and synchronisation between devices, the parts of a password
+  manager's job that remain, are out of scope for this prototype.
   \item The implementation, including the Rust ML-DSA library it uses, has not
   been audited, and no part of the protocol has a machine-checked proof.
 \end{itemize}
@@ -342,27 +414,51 @@ below the 10\,000 per second we had targeted for Ed25519, and no P-384
 library we measured reaches it.
 
 \section{Related work}
+\label{sec:related}
 
-WebAuthn~\cite{webauthn} offers hardware-bound keys and attestation, and
-remains the better choice where those matter; \knossos{} trades them for one
-round trip, a portable root identity, and identical behaviour for browsers,
-APIs and services. Augmented PAKEs such as OPAQUE~\cite{opaque} keep a
-password but never reveal it to the server; \knossos{} removes the password.
-Hybrid signatures for the post-quantum transition have been studied by
-Bindel et al.~\cite{bindel} and are being standardised as composite
-signatures at the IETF~\cite{composite}; \knossos{} uses the simplest
-combiner, concatenation over one message with both required.
+Bonneau et al.~\cite{bonneau} compare decades of proposals to replace
+passwords and find none that dominates them on every axis; \knossos{} gives up
+deployability benefits that passwords have, such as working with no client
+software, in exchange for removing the shared secret. Federated login
+(OAuth~2.0 and OpenID Connect) removes per-site passwords by trusting an
+identity provider, with the costs described in the motivation. Password
+managers have their own attack surface, notably autofill and
+vault design~\cite{silver,li}.
+
+WebAuthn and passkeys~\cite{webauthn} share \knossos's server side: the site
+stores a public key and checks a signature, and the origin is bound into it.
+They add hardware-bound keys and attestation, and remain the better choice
+where those matter. \knossos{} differs in using one round trip instead of a
+challenge exchange, one portable root identity from which every site key
+derives instead of a credential per site synchronised by a platform vendor,
+identical behaviour for browsers, APIs and services, signed request metadata,
+and a post-quantum suite. Augmented PAKEs such as OPAQUE~\cite{opaque} keep
+the password but never reveal it to the server; \knossos{} removes the
+password. Hybrid signatures for the post-quantum transition have been
+studied by Bindel et al.~\cite{bindel} and are being standardised as
+composite signatures at the IETF~\cite{composite}; \knossos{} uses the
+simplest combiner, concatenation over one message with both required.
 
 \section{Conclusion}
 
-\knossos{} shows that passwordless authentication can be a single signed
-request carrying its own context, and that adding post-quantum security costs
-kilobytes rather than milliseconds. Open work includes a symbolic model of the
-protocol, an external audit, recovery and multi-device flows, native keystore
-signers, and measurements on phones.
+\knossos{} shows that a website can authenticate users with no shared secret
+and no third party: one signed request carrying its own context, checked
+against a public key that is worthless to a thief. Post-quantum security costs
+kilobytes rather than milliseconds. What remains of the password manager's
+job is the custody of a single root secret. Open work includes backup and
+multi-device flows for that secret, native keystore signers, a symbolic model
+of the protocol, an external audit, and measurements on phones.
 
 \begingroup\sloppy
 \begin{thebibliography}{99}
+\bibitem{bonneau} J. Bonneau, C. Herley, P. C. van Oorschot and F. Stajano. The quest to replace passwords: a framework for comparative evaluation of web authentication schemes. \emph{IEEE Symposium on Security and Privacy}, 2012.
+\bibitem{das} A. Das, J. Bonneau, M. Caesar, N. Borisov and X. Wang. The tangled web of password reuse. \emph{NDSS}, 2014.
+\bibitem{krebsfb} B. Krebs. Facebook stored hundreds of millions of user passwords in plain text for years. \emph{KrebsOnSecurity}, 21 March 2019.
+\bibitem{csrb} Cyber Safety Review Board. \emph{Review of the Summer 2023 Microsoft Exchange Online Intrusion}. 20 March 2024. \url{https://www.cisa.gov/sites/default/files/2024-04/CSRB_Review_of_the_Summer_2023_MEO_Intrusion_Final_508c.pdf}
+\bibitem{okta} Okta. \emph{Unauthorized Access to Okta's Support Case Management System: Root Cause and Remediation}. November 2023. \url{https://sec.okta.com/articles/2023/11/unauthorized-access-oktas-support-case-management-system-root-cause/}
+\bibitem{lastpass} LastPass. \emph{Notice of recent security incident}, updated 22 December 2022. \url{https://blog.lastpass.com/posts/2022/12/security-incident-update-recommended-actions}
+\bibitem{silver} D. Silver, S. Jana, D. Boneh, E. Chen and C. Jackson. Password managers: attacks and defenses. \emph{USENIX Security}, 2014.
+\bibitem{li} Z. Li, W. He, D. Akhawe and D. Song. The emperor's new password manager: security analysis of web-based password managers. \emph{USENIX Security}, 2014.
 \bibitem{webauthn} W3C. \emph{Web Authentication: An API for accessing Public Key Credentials, Level 3}. 2025.
 \bibitem{nsa2026} NSA. Cybersecurity advisory on the transition to post-quantum cryptography, 1 December 2026. \url{https://media.defense.gov/2026/Dec/01/2004039413/-1/-1/0/CSA_Immediate_Actions_Push_Toward_PQC.PDF}
 \bibitem{cisa2026} ONCD, NSA and CISA. \emph{Joint Statement on Recent Advances in Cryptographic and Cybersecurity Capabilities}. 2 December 2026. \url{https://www.cisa.gov/news-events/news/joint-statement-recent-advances-cryptographic-and-cybersecurity-capabilities}\hfill\null
