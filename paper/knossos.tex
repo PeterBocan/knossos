@@ -46,7 +46,8 @@ alongside an Ed25519-compatible Schnorr proof, \knossos{} offers ECDSA over
 P-384 and a hybrid of P-384 with the post-quantum ML-DSA-44, and accounts can
 rotate to it after a cooling-off period. A hybrid login costs 2.6\,kB, about
 4\,ms of proving in desktop browsers and 0.22\,ms of verification on a server
-core.
+core. We argue that the client belongs in the web browser itself, as
+WebAuthn's does, and outline what that would take.
 \end{abstract}
 
 \begin{center}
@@ -311,7 +312,8 @@ can cancel the rotation.}
 
 \paragraph{Root-secret client (the design).} A persona is a 32-byte root
 secret $k$ from a CSPRNG, held by a trusted client: a native application, a
-browser extension or the operating system, never a web page. The client
+browser extension, the operating system, or, best, the browser itself
+(Section~\ref{sec:browser}); never a web page. The client
 derives every site key from $k$ (Section~\ref{sec:derive}), computes
 $\mathit{rp}$ itself, and signs only for the origin it is talking to. One
 backed-up secret restores every account on a new device. This client is not
@@ -655,6 +657,48 @@ core. Most of the extra time is P-384, not ML-DSA; the throughput is below
 the 10\,000 per second we had targeted for Ed25519, and no P-384 library we
 measured reaches it.
 
+\section{Building it into the browser}
+\label{sec:browser}
+
+The prototype's weaknesses are those of its client, not of the protocol: the
+site's own JavaScript is trusted to sign only what the user intends, nothing
+asks for the user's presence before a signature, and keys cannot leave one
+browser. The root-secret client of Section~\ref{sec:modes} answers all
+three, and the web browser is the natural place for it. It already knows
+the origin it loaded, isolates sites from each other, stores credentials in
+the operating system's keystore, synchronises them between a user's devices,
+and can show prompts that page script cannot draw or dismiss. WebAuthn
+showed that browsers will take on exactly this role for passkeys.
+
+\paragraph{Shape.} The browser would hold the root secret, sealed by the
+platform keystore where one exists, and derive each site key from the origin
+it actually loaded, so neither the page nor the server could influence
+$\mathit{rp}$. It would expose a narrow API in the style of
+\texttt{navigator.credentials}: the page names the purpose (register,
+authenticate, a request to sign, or a rotation) and supplies a challenge or
+request digest, and the browser builds the transcript, adds the metadata it
+can vouch for, such as the origin, signs, and returns the envelope. Page
+script would never see a key or sign arbitrary bytes. The browser would ask
+for the user's presence, and optionally verification, before registration,
+rotation and requests the site marks as sensitive, while ordinary logins stay
+silent, in one round trip.
+
+\paragraph{What it fixes.} The script-injection limitation of
+Section~\ref{sec:security} shrinks to what injected script can do with the
+API while it runs: it cannot rotate an account or approve a sensitive request
+without the user, and it cannot steal a key. Phishing resistance no longer
+depends on the site's code. Accounts follow the user to every device the
+browser synchronises, and the root can be backed up by the same mechanism as
+passwords and passkeys today. The wire format is unchanged, so servers built
+for the prototype would accept proofs from such a browser as they are.
+
+\paragraph{Path.} Browsers already ship most of the parts: credential
+storage and synchronisation, user-verification prompts, and, in Chrome,
+ML-DSA in WebCrypto. What \knossos{} adds to WebAuthn (Section~\ref{sec:related})
+could become a WebAuthn extension or a new credential type, specified in the W3C's Web
+Authentication and Web Application Security working groups; either way the
+protocol would need the public review and audit this prototype has not had.
+
 \section{Related work}
 \label{sec:related}
 
@@ -688,11 +732,11 @@ The prototype shows that login can be a single signed request carrying its
 own context, that it runs unchanged in three browser engines, and that a
 post-quantum hybrid proof, at 2.6\,kB and a few milliseconds, fits
 comfortably within the size and latency targets. It also shows
-where a browser alone falls short: without user presence, injected script can
-sign, and keys cannot leave the browser. The full design answers the second
-with a root secret in a trusted client. Open work
-includes that client with backup and multi-device flows, user verification
-before signing, a symbolic model of the protocol, an external audit, and
+where a page-level client falls short: without user presence, injected
+script can sign, and keys cannot leave the browser. Both point to the same
+answer, a root-secret client built into the browser
+(Section~\ref{sec:browser}). Open work includes that client and its path to
+standardisation, a symbolic model of the protocol, an external audit, and
 measurements on phones.
 
 \begingroup\sloppy
