@@ -9,6 +9,7 @@
 \usepackage{tabularx}
 \newcolumntype{Y}{>{\raggedright\arraybackslash}X}
 \newcolumntype{L}[1]{>{\raggedright\arraybackslash}p{#1}}
+\usepackage{float}
 \usepackage{tikz}
 \usetikzlibrary{arrows.meta,positioning}
 \usepackage[hidelinks]{hyperref}
@@ -47,6 +48,13 @@ rotate to it after a cooling-off period. A hybrid login costs 2.6\,kB, about
 4\,ms of proving in desktop browsers and 0.22\,ms of verification on a server
 core.
 \end{abstract}
+
+\begin{center}
+\fbox{\parbox{0.9\textwidth}{\centering\small
+\textbf{Proof of concept.} The protocol, its implementation and the
+cryptographic library it uses have not been audited, and its security
+arguments are informal. Do not use it to protect real accounts.}}
+\end{center}
 
 \section{Motivation}
 
@@ -134,40 +142,155 @@ no attack has been published. \knossos{} therefore treats the proof system as
 replaceable, and the suite its client creates by default does not rest on
 elliptic curves alone.
 
-This paper describes a proof-of-concept implementation. It is not audited
-and must not protect real accounts.
-
 \section{Overview}
 
-\paragraph{Keys and records.}
-For a relying party identified by its host name $\mathit{rp}$ (lowercase,
-punycode, taken from the origin the client is connected to, never from the
-server), the client holds a key pair $(x, X)$ of a suite~$s$. The site stores
-$X$ and an epoch $e$, the key's generation, indexed by
-\[ \mathit{kid} = \mathrm{SHA\text{-}256}(\str{knossos/v1/key-id} \cat X)[0{:}16]. \]
+Two parties take part in every flow: the \emph{client}, which holds the
+user's keys, and the \emph{site} (the relying party), which holds one record
+per account. No one else is involved.
 
-\paragraph{Flows.}
-\emph{Registration} sends a proof together with $X$. \emph{Login} sends a
-proof only; the server finds the record by $\mathit{kid}$, so no username is
-needed. A \emph{request proof} authorises one HTTP request by binding its
-method, target and body digest. \emph{Rotation} moves a record to a new key,
-possibly of another suite. Figure~\ref{fig:login} shows a login.
+\subsection{What the site stores and what the client sends}
+
+\paragraph{Keys.} The client holds one key pair $(x, X)$ per site, of one of
+three \emph{suites} (Section~\ref{sec:suites}): Ed25519, ECDSA P-384, or the
+post-quantum hybrid of P-384 and ML-DSA-44. The private key $x$ never leaves
+the client. A site is identified by its host name $\mathit{rp}$, for example
+\texttt{example.com}, which the client takes from the address it is actually
+connected to, never from anything the site says.
+
+\paragraph{The record.} For each account the site stores the public key $X$,
+its suite, its generation $e$ (0 at registration, one more after each
+rotation), and a \emph{key identifier}
+\[ \mathit{kid} = \mathrm{SHA\text{-}256}(\str{knossos/v1/key-id} \cat X)[0{:}16], \]
+by which it finds the record. Nothing in the record is secret.
+
+\paragraph{The proof.} Every flow sends a \emph{proof envelope}: a small
+binary message carrying the suite, the proof's purpose (register,
+authenticate, request or rotate), the key identifier, the client's clock, a
+random nonce, signed metadata (at least the page's origin, such as
+\texttt{https://example.com}), and a signature over all of these plus the
+site's name and the public key. Section~\ref{sec:construction} defines the
+bytes. The site rebuilds everything the signature covers from its own view
+of the request, so a proof made for another site, purpose or request does
+not verify. Each proof is accepted once.
+
+\paragraph{Before checking any signature,} the site rejects proofs of a suite
+it does not accept, proofs whose signed origin is not its own, and proofs
+that are not fresh: by default the client's clock must be within 30 seconds
+of the site's. Every rejection gets the same answer, \texttt{401
+invalid\_proof}, so a client cannot learn why, or whether an account exists;
+the one exception is \texttt{401 clock\_skew}, which carries the site's time
+so that a client with a wrong clock can retry once.
+
+\subsection{Flows}
+
+\paragraph{Registration} creates an account for a new key.
+\begin{enumerate}
+  \item The client creates a key pair for the site, or derives it
+  (Section~\ref{sec:modes}).
+  \item It sends a register proof together with the public key $X$, in one
+  form post. Metadata may carry, for example, a display name or an invitation
+  token from the site.
+  \item The site verifies the proof under the $X$ it received, which shows the
+  client holds the matching private key, and checks that $X$ is a valid key.
+  \item It creates the record and starts a session.
+\end{enumerate}
+Since every registration brings a new key, the site must rate-limit
+registrations; nothing else bounds them.
+
+\paragraph{Login} proves possession of a registered key, in one round trip
+(Figure~\ref{fig:login}).
+\begin{enumerate}
+  \item The client sends an authenticate proof; no username or password.
+  \item The site looks up the record by the proof's key identifier and
+  verifies the proof under the stored $X$.
+  \item It records the proof's nonce, so the same proof is never accepted
+  twice, and starts a session.
+\end{enumerate}
 
 \begin{figure}[t]
 \centering
 \begin{tikzpicture}[>=Stealth, every node/.style={font=\small}]
   \node (c) at (0,0) {\textbf{Client}};
-  \node (s) at (8.4,0) {\textbf{Server}};
+  \node (s) at (8.4,0) {\textbf{Site}};
   \draw[gray] (0,-0.3) -- (0,-4.4);
   \draw[gray] (8.4,-0.3) -- (8.4,-4.4);
-  \node[align=right, anchor=east] at (-0.2,-1.1) {$\mathit{rp} \gets$ origin host\\ build transcript $M$\\ $\pi \gets \mathrm{Sign}_x(M)$};
-  \draw[->, thick] (0,-2.1) -- node[above]{envelope $(s, \mathrm{type}, \mathit{kid}, t, n, \mathit{md}, \pi)$} (8.4,-2.1);
-  \node[align=left, anchor=west] at (8.6,-2.9) {1. parse; suite, origin\\2. freshness of $t$\\3. look up $X$ by $\mathit{kid}$\\4. verify $\pi$ over $M$\\5. insert $(\mathit{kid}, n)$ once};
+  \node[align=right, anchor=east] at (-0.2,-1.1) {$\mathit{rp} \gets$ host it reached\\ build transcript $M$\\ $\pi \gets \mathrm{Sign}_x(M)$};
+  \draw[->, thick] (0,-2.1) -- node[above]{authenticate proof (envelope with $\pi$)} (8.4,-2.1);
+  \node[align=left, anchor=west] at (8.6,-2.9) {1. suite and origin\\2. freshness\\3. find record by $\mathit{kid}$\\4. verify $\pi$ under $X$\\5. accept nonce once};
   \draw[<-, thick] (0,-4.2) -- node[above]{session, or \texttt{401 invalid\_proof}} (8.4,-4.2);
 \end{tikzpicture}
-\caption{A login in one round trip. The server rebuilds $M$ from its own
-$\mathit{rp}$ and context; neither is taken from the envelope.}
+\caption{Login in one round trip. The site rebuilds the signed transcript $M$
+from its own name and its own view of the request; neither is taken from the
+proof.}
 \label{fig:login}
+\end{figure}
+
+\paragraph{Challenge mode} replaces the clock check by a one-time value from
+the site, at the cost of a second round trip. The client first asks for a
+challenge; the site returns a short value that names its expiry and carries
+a MAC under a site key, so the site stores nothing. The client puts the
+challenge in the proof's metadata, and the site checks the MAC and the expiry
+instead of the client's clock. Challenge mode suits clients without a
+reliable clock and sensitive actions such as rotation. Which endpoints
+require it is the site's decision, never the client's.
+
+\paragraph{A signed request} authorises one HTTP request, for an API call
+without a session or as a step-up for a sensitive action.
+\begin{enumerate}
+  \item The client hashes the request's method, path with query, and body,
+  and signs a request proof over that digest.
+  \item It sends the proof in an \texttt{Authorization: Knossos} header of
+  that very request.
+  \item The site computes the same digest from the request it received and
+  verifies the proof against it. Any change to the method, path, query or
+  body, and any replay, makes the request fail.
+\end{enumerate}
+
+\paragraph{Rotation} moves an account to a new key, possibly of another
+suite, for example from Ed25519 to the post-quantum hybrid (Figure~\ref{fig:rotation}).
+\begin{enumerate}
+  \item The client creates the new key pair $(x', X')$.
+  \item The current key signs a rotate proof naming $X'$, its suite and the
+  next generation $e+1$. The new key signs a second rotate proof naming the
+  current key's identifier and the first proof's nonce, which shows the
+  client holds $x'$ and ties the two proofs together. Both go to the site,
+  with $X'$, in one request.
+  \item The site verifies both proofs, checks that it accepts the new key's
+  suite, and \emph{schedules} the rotation, answering with the new key's
+  identifier and the length of a cooling-off period.
+  \item During the cooling-off period the current key keeps working and the
+  new one does not. The site shows the pending rotation to the user, and the
+  current key can cancel it with a signed request to the site's cancellation
+  endpoint.
+  \item When the period ends the site switches the record to $X'$ and $e+1$;
+  sessions of the old key end. The client switches keys at the same time.
+\end{enumerate}
+The cooling-off period exists because a rotation needs only the current key's
+signature: script injected into the site could otherwise hand the account to
+a key of its own (Section~\ref{sec:security}). If the site's answer is lost,
+the client keeps the new key as pending, since only the site knows whether
+the rotation was scheduled.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[>=Stealth, every node/.style={font=\small}]
+  \node at (0,0) {\textbf{Client}};
+  \node at (8.4,0) {\textbf{Site}};
+  \draw[gray] (0,-0.3) -- (0,-5.6);
+  \draw[gray] (8.4,-0.3) -- (8.4,-5.6);
+  \draw[->, thick] (0,-0.9) -- node[above]{rotate proofs by $x$ and $x'$, and $X'$} (8.4,-0.9);
+  \node[align=left, anchor=west] at (8.6,-1.2) {verify both;\\schedule};
+  \draw[<-, thick] (0,-1.8) -- node[above]{\texttt{Knossos-Key-Id}, cooling-off period} (8.4,-1.8);
+  \fill[gray!15] (0.05,-2.2) rectangle (8.35,-4.3);
+  \node[align=center] at (4.2,-2.8) {cooling-off period: $x$ still signs in, $x'$ does not;\\the site shows the pending rotation};
+  \draw[->, dashed] (0,-3.8) -- node[above]{optional: cancel, signed by $x$} (8.4,-3.8);
+  \node[align=left, anchor=west] at (8.6,-4.8) {switch record\\to $X'$, $e+1$};
+  \node[align=right, anchor=east] at (-0.2,-4.8) {switch to $x'$};
+  \draw[->, thick] (0,-5.3) -- node[above]{login with $x'$} (8.4,-5.3);
+\end{tikzpicture}
+\caption{Rotation with a cooling-off period. Until it ends, the current key
+can cancel the rotation.}
+\label{fig:rotation}
 \end{figure}
 
 \subsection{Two ways to hold keys}
@@ -188,7 +311,7 @@ the site's IndexedDB. The browser's origin isolation keeps each site's key
 away from every other site, so no root secret is needed, but keys cannot move
 to another device, and the site-delivered JavaScript is the trusted client.
 
-\begin{table}[h]
+\begin{table}[H]
 \centering
 \small
 \begin{tabularx}{\textwidth}{@{}lYY@{}}
@@ -208,6 +331,7 @@ New device, recovery & restore $k$ & none \\
 \end{table}
 
 \section{Construction}
+\label{sec:construction}
 
 \subsection{Key derivation}
 \label{sec:derive}
@@ -253,6 +377,7 @@ a browser serialises an origin), so a proof made for \texttt{http://} or for
 another port of the same host is refused.
 
 \subsection{Suites}
+\label{sec:suites}
 
 \begin{table}[t]
 \centering
