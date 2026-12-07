@@ -122,8 +122,7 @@ prototype keeps one key per site in the browser instead.}
 \label{tab:compare}
 \end{table}
 
-\paragraph{Goals.} Beyond removing the shared secret, the design targets
-were: at most one round trip by default and two in an optional challenge
+\paragraph{Goals.} The design also set practical targets: at most one round trip by default and two in an optional challenge
 mode; about 100\,ms end to end, so that cryptography costs single
 milliseconds; proofs and per-user server state of a few kilobytes at most;
 the same Rust code compiled to WebAssembly for browsers and natively
@@ -182,6 +181,7 @@ the one exception is \texttt{401 clock\_skew}, which carries the site's time
 so that a client with a wrong clock can retry once.
 
 \subsection{Flows}
+\label{sec:flows}
 
 \paragraph{Registration} creates an account for a new key.
 \begin{enumerate}
@@ -318,15 +318,13 @@ to another device, and the site-delivered JavaScript is the trusted client.
 \toprule
 Property & Root-secret client & Site-scoped browser keys \\
 \midrule
-Nothing to crack in a leaked database & yes & yes \\
-No third party in a login & yes & yes \\
 Phishing resistance from & $\mathit{rp}$ in derivation and $M$, computed by the client & browser origin isolation of the key, and the server's origin check \\
 Unlinkability across sites from & HKDF under $k$ & independent random keys \\
 Script injected into the site & no access to $k$ & can sign while it runs; see Section~\ref{sec:security} \\
 New device, recovery & restore $k$ & none \\
 \bottomrule
 \end{tabularx}
-\caption{What each way of holding keys provides.}
+\caption{Where the two ways of holding keys differ. The site's side is the same for both.}
 \label{tab:modes}
 \end{table}
 
@@ -450,18 +448,15 @@ cannot be attached to another account's rotation. The verifier computes
 $e+1$ from its record, applies its suite and origin policy to both keys, and
 inserts both nonces into the replay cache.
 
-Rotation needs only the current key's signing capability, not the user's
-presence, so script injected into the site could rotate an account to a key
-it holds. The server therefore applies a rotation only after a cooling-off
-period (10\,s in the demonstration, far longer in practice). Until then the
-current key keeps working and the next key does not; the account shows the
-pending rotation; the current key can cancel it with a request proof bound to
-the cancellation endpoint; and no second rotation is accepted. The client
-keeps the next key pending until the server confirms the rotation with a
-\texttt{Knossos-Key-Id} header and the period has passed. A server that drops
-a suite stops its records from authenticating, so records must move to a kept
-suite while the old one is still trusted. An Ed25519 to hybrid rotation is
-4.2\,kB.
+A verified rotation is applied after the cooling-off period of
+Section~\ref{sec:flows} (10\,s in the demonstration, far longer in practice).
+Cancellation must be a request proof by the current key bound to the
+cancellation endpoint, so neither a login proof nor the next key can cancel,
+and a record with a pending rotation accepts no other. The site confirms a
+scheduled rotation with the headers \texttt{Knossos-Key-Id} and
+\texttt{Knossos-Rotation-Delay-Ms}. Dropping a suite stops its records from
+authenticating, so records must move to a kept suite while the old one is
+still trusted. An Ed25519 to hybrid rotation is 4.2\,kB.
 
 \section{Security}
 \label{sec:security}
@@ -510,12 +505,6 @@ problem. The records are useless at other sites, whose keys are independent.
 An attacker who can \emph{write} the database can replace a key and take over
 that account, as with any credential store.
 
-\paragraph{No third party.} The relying party verifies proofs against its own
-records. Nothing in a login depends on another organisation's keys, servers
-or availability, and no one else learns that the login happened. Backup and
-synchronisation of a root secret, once built, may reintroduce a provider, but
-for custody, not for each login.
-
 \paragraph{Replay and freshness.} A transcript the key holder did sign can
 be accepted at most once, since $(\mathit{kid}, n)$ is inserted atomically and
 retained for as long as any endpoint would accept the proof, and only within
@@ -554,11 +543,11 @@ flaw alone does not break the hybrid.
 
 \paragraph{Limitations.}
 \begin{itemize}
-  \item \emph{Script injection.} Script injected into the site can request
-  proofs while it runs, including a rotation to its own key. WebCrypto has no
-  user-presence signal, so this cannot be prevented in the prototype; the
-  cooling-off period and cancellation give the user a chance to notice and
-  undo a rotation, but an unattended account can be lost. The script cannot
+  \item \emph{Script injection.} Injected script can sign anything while it
+  runs, including a rotation to its own key (Section~\ref{sec:flows}).
+  WebCrypto has no user-presence signal, so the prototype cannot prevent this;
+  the cooling-off period lets an attentive user cancel, but an unattended
+  account can be lost. The script cannot
   export a non-extractable key, but it can steal a key held by the
   WebAssembly fallback (Section~\ref{sec:impl}). Requiring user verification,
   as passkeys do, would close this.
@@ -566,7 +555,8 @@ flaw alone does not break the hybrid.
   secret: keys of later epochs derive from it, and the thief can rotate
   first. Recovery needs a new root and a site-assisted re-registration, which
   are out of scope, as are backup, recovery and synchronisation between
-  devices: the parts of a password manager's job that remain.
+  devices: the parts of a password manager's job that remain. A service for
+  these would be a party to trust for custody, though not for logins.
   \item \emph{Devices.} A record holds one key, and the prototype's keys stay
   in one browser: a second browser gets a second account, and clearing the
   site's storage loses the account.
@@ -652,7 +642,7 @@ targeted for Ed25519, and no P-384 library we measured reaches it.
 Bonneau et al.~\cite{bonneau} compare decades of proposals to replace
 passwords and find none that dominates them on every axis; \knossos{} gives up
 deployability benefits that passwords have, such as working with no client
-software, in exchange for removing the shared secret. Federated login
+software, in exchange for its security properties. Federated login
 (OAuth~2.0 and OpenID Connect) removes per-site passwords by trusting an
 identity provider, with the costs described in the motivation. Password
 managers have their own attack surface, notably autofill and
@@ -661,14 +651,13 @@ vault design~\cite{silver,li}.
 WebAuthn and passkeys~\cite{webauthn} share \knossos's server side: the site
 stores a public key and checks a signature, and the origin is bound into it.
 They add user verification, hardware-bound keys and attestation, and remain
-the better choice where those matter; user verification in particular closes
-the script-injection gap of our prototype. \knossos{} differs in using one
+the better choice where those matter. \knossos{} differs in using one
 round trip instead of a challenge exchange, in deriving every site key from
 one portable root (in the full design) instead of keeping a credential per
 site synchronised by a platform vendor, in behaving identically for
 browsers, APIs and services, in signed request metadata, and in a
 post-quantum suite. Augmented PAKEs such as OPAQUE~\cite{opaque} keep the
-password but never reveal it to the server; \knossos{} removes the password.
+password but never reveal it to the server.
 Hybrid signatures for the post-quantum transition have been studied by
 Bindel et al.~\cite{bindel} and are being standardised as composite
 signatures at the IETF~\cite{composite}; \knossos{} uses the simplest
@@ -676,12 +665,12 @@ combiner, concatenation over one message with both required.
 
 \section{Conclusion}
 
-\knossos{} shows that a website can authenticate users with no shared secret
-and no third party: one signed request carrying its own context, checked
-against a public key that is worthless to a thief. Post-quantum security costs
-kilobytes rather than milliseconds. The prototype keeps per-site keys in the
-browser; the full design moves them behind one root secret in a trusted
-client, which is what remains of the password manager's job. Open work
+The prototype shows that login can be a single signed request carrying its
+own context, that it runs unchanged in three browser engines, and that
+post-quantum proofs cost kilobytes rather than milliseconds. It also shows
+where a browser alone falls short: without user presence, injected script can
+sign, and keys cannot leave the browser. The full design answers the second
+with a root secret in a trusted client. Open work
 includes that client with backup and multi-device flows, user verification
 before signing, a symbolic model of the protocol, an external audit, and
 measurements on phones.
