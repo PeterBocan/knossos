@@ -150,6 +150,7 @@ user's keys, and the \emph{site} (the relying party), which holds one record
 per account. No one else is involved.
 
 \subsection{What the site stores and what the client sends}
+\label{sec:overview-basics}
 
 \paragraph{Keys.} The client holds one key pair $(x, X)$ per site, of one of
 three \emph{suites} (Section~\ref{sec:suites}): Ed25519, ECDSA P-384, or the
@@ -181,7 +182,7 @@ bytes. The site rebuilds everything the signature covers from its own view
 of the request, so a proof made for another site, purpose or request does
 not verify. Each proof is accepted once.
 
-\paragraph{Before checking any signature,} the site rejects proofs of a suite
+\paragraph{Pre-checks.} Before checking any signature, the site rejects proofs of a suite
 it does not accept, proofs whose signed origin is not its own, and proofs
 that are not fresh: by default the client's clock must be within 30 seconds
 of the site's. Every rejection gets the same answer, \texttt{401
@@ -229,7 +230,7 @@ registrations; nothing else bounds them.
   \node[anchor=west, font=\small\bfseries] at (-3.0,-0.6) {Registration};
   \node[align=right, anchor=east] at (-0.2,-1.3) {create $(x, X)$\\ $\pi \gets \mathrm{Sign}_x(M)$};
   \draw[->, thick] (0,-2.0) -- node[above]{register proof $\pi$, and $X$} (8.4,-2.0);
-  \node[align=left, anchor=west] at (8.6,-2.5) {1. suite, origin, freshness\\2. verify $\pi$ under the\\\phantom{2. }$X$ received\\3. create record:\\\phantom{3. }$X$, $\mathit{kid}$, $e = 0$};
+  \node[align=left, anchor=west] at (8.6,-2.5) {1. pre-checks pass\\2. $\pi$ verifies under the\\\phantom{2. }$X$ that came with it\\3. store the record:\\\phantom{3. }$X$, $\mathit{kid}$, $e = 0$};
   \draw[<-, thick] (0,-3.4) -- node[above]{session} (8.4,-3.4);
   % Separator.
   \draw[gray, dashed] (-3.0,-4.3) -- (11.4,-4.3);
@@ -238,14 +239,17 @@ registrations; nothing else bounds them.
   \node[anchor=west, font=\small\bfseries] at (-3.0,-4.9) {Login};
   \node[align=right, anchor=east] at (-0.2,-5.6) {$\pi \gets \mathrm{Sign}_x(M)$};
   \draw[->, thick] (0,-6.2) -- node[above]{authenticate proof $\pi$} (8.4,-6.2);
-  \node[align=left, anchor=west] at (8.6,-6.9) {1. suite, origin, freshness\\2. find record by $\mathit{kid}$\\3. verify $\pi$ under\\\phantom{3. }the stored $X$\\4. accept nonce once};
+  \node[align=left, anchor=west] at (8.6,-6.9) {1. pre-checks pass\\2. look up $X$ by $\mathit{kid}$\\3. $\pi$ verifies under\\\phantom{3. }the stored $X$\\4. nonce not seen before};
   \draw[<-, thick] (0,-7.9) -- node[above]{session, or \texttt{401 invalid\_proof}} (8.4,-7.9);
 \end{tikzpicture}
 \caption{Registration and login, one round trip each. In both the client
 signs a transcript $M$ that names the site, and the site rebuilds $M$ from its
 own name and its own view of the request. Registration verifies the proof
 under the key that comes with it; login finds the stored key by its
-identifier.}
+identifier. \emph{Pre-checks}, made before any signature is verified: the
+suite is one the site accepts, the signed origin is the site's own, and the
+proof is fresh, its timestamp within 30\,s of the site's clock or its
+challenge valid (Section~\ref{sec:overview-basics}).}
 \label{fig:login}
 \end{figure}
 
@@ -279,19 +283,20 @@ without a session or as a step-up for a sensitive action.
   \draw[gray] (7.4,-0.3) -- (7.4,-6.6);
   \node[align=right, anchor=east] at (-0.2,-1.0) {$d \gets \mathrm{H}(\mathit{method}, \mathit{target}, \mathit{body})$\\ $\pi \gets \mathrm{Sign}_x(M)$, $c = d$};
   \draw[->, thick] (0,-1.9) -- node[above, align=center]{\texttt{POST /pay}, \texttt{\{"amount":10\}},\\\texttt{Authorization: Knossos} $\pi$} (7.4,-1.9);
-  \node[align=left, anchor=west] at (7.6,-2.1) {$d' \gets \mathrm{H}$(as received)\\verify $\pi$, $c = d'$\\nonce once; run it};
+  \node[align=left, anchor=west] at (7.6,-2.1) {1. pre-checks pass\\2. $d' \gets$ digest of the\\\phantom{2. }request as it arrived\\3. $\pi$ verifies with $c = d'$\\4. nonce not seen; run it};
   \draw[<-, thick] (0,-3.0) -- node[above]{\texttt{200}} (7.4,-3.0);
   \draw[gray, dashed] (-3.6,-3.6) -- (10.8,-3.6);
   \node[fill=white, font=\footnotesize, text=gray] at (3.7,-3.6) {an attacker who captured the request};
   \draw[->, thick] (0,-4.4) -- node[above]{same $\pi$, body changed to \texttt{\{"amount":9000\}}} (7.4,-4.4);
-  \node[align=left, anchor=west] at (7.6,-4.4) {$d' \neq d$: \texttt{401}};
+  \node[align=left, anchor=west] at (7.6,-4.4) {digest differs: \texttt{401}};
   \draw[->, thick] (0,-5.5) -- node[above]{same $\pi$ and body, sent again} (7.4,-5.5);
-  \node[align=left, anchor=west] at (7.6,-5.5) {nonce seen: \texttt{401}};
+  \node[align=left, anchor=west] at (7.6,-5.5) {nonce seen before: \texttt{401}};
 \end{tikzpicture}
-\caption{A signed request. Both sides compute the digest $d$ of method,
-target and body, the site from what it actually received, so a changed
-request no longer matches the signature, and an unchanged copy is a
-replay.}
+\caption{A signed request. The client signs a transcript whose context $c$
+is the digest $d$ of the request's method, target and body. The site
+computes the digest $d'$ from the request it actually received and verifies
+the proof with that, so a changed request no longer matches the signature,
+and an unchanged copy is a replay. Pre-checks as in Figure~\ref{fig:login}.}
 \label{fig:request}
 \end{figure}
 
@@ -328,7 +333,7 @@ the rotation was scheduled.
   \draw[gray] (0,-0.3) -- (0,-5.6);
   \draw[gray] (8.4,-0.3) -- (8.4,-5.6);
   \draw[->, thick] (0,-0.9) -- node[above]{rotate proofs by $x$ and $x'$, and $X'$} (8.4,-0.9);
-  \node[align=left, anchor=west] at (8.6,-1.2) {verify both;\\schedule};
+  \node[align=left, anchor=west] at (8.6,-1.2) {pre-checks pass;\\both proofs verify;\\rotation scheduled};
   \draw[<-, thick] (0,-1.8) -- node[above]{\texttt{Knossos-Key-Id}, cooling-off period} (8.4,-1.8);
   \fill[gray!15] (0.05,-2.2) rectangle (8.35,-4.3);
   \node[align=center] at (4.2,-2.8) {cooling-off period: $x$ still signs in, $x'$ does not;\\the site shows the pending rotation};
