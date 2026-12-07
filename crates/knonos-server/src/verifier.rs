@@ -1,4 +1,4 @@
-//! The verifier pipeline, in the order of DESIGN.md section 6.
+//! The verifier pipeline, in the order of spec section 6.3.
 
 use core::{fmt, future::Future};
 

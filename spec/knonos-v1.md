@@ -1,7 +1,7 @@
 # Knonos protocol, version 1: wire specification
 
-Status: draft, not frozen. Open decisions D-1 to D-8 in [TODO.md](../TODO.md)
-may change it. Rationale is in [DESIGN.md](../DESIGN.md); this document says
+Status: proof-of-concept draft, not frozen. The rationale is in the
+whitepaper ([`paper/knonos.tex`](../paper/knonos.tex)); this document says
 only what an implementation must do.
 
 The key words MUST, MUST NOT, SHOULD and MAY are used as in RFC 2119.

@@ -56,8 +56,9 @@ const REGISTRATIONS_PER_SECOND: u32 = 20;
 /// Rotations accepted per second, across all accounts.
 const ROTATIONS_PER_SECOND: u32 = 20;
 
-/// What the server keeps per account: the 77 bytes from DESIGN.md
-/// section 5, plus a display name for the demo.
+/// What the server keeps per account: identifiers, the public key, suite,
+/// epoch and creation time (77 bytes for Ed25519, 1406 for the hybrid
+/// suite), plus a display name and balance for the demo.
 #[derive(Clone)]
 struct Account {
     user_id: [u8; 16],

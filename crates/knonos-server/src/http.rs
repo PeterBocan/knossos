@@ -1,4 +1,4 @@
-//! HTTP carriers and responses for axum (DESIGN.md section 6, Envelope).
+//! HTTP carriers and responses for axum (spec section 5.1).
 //!
 //! An envelope travels as base64url without padding, either in the
 //! `knonos` field of an `application/x-www-form-urlencoded` body or in an
@@ -191,8 +191,8 @@ impl IntoResponse for Rejection {
 /// router's state type.
 ///
 /// The extractors check the proof only. Site policy stays with the caller:
-/// compare the metadata `origin` with the expected origin (DESIGN.md
-/// section 7), check the `Origin` header against cross-site posts, and
+/// compare the metadata `origin` with the expected origin (spec section
+/// 4, key 1), check the `Origin` header against cross-site posts, and
 /// rate-limit registration. Every registration brings a fresh `key_id`, so
 /// per-key replay quotas do not bound it.
 pub trait ProofVerifier: Send + Sync {

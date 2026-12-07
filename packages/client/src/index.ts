@@ -14,7 +14,7 @@
  * in WebCrypto and its ML-DSA half in the worker.
  *
  * The page never holds a root secret: in this site-scoped mode the SDK holds
- * one key, for one site (DESIGN.md section 5).
+ * one key, for one site (see the whitepaper, "Identity").
  */
 
 import initWasm, {

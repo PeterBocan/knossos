@@ -1,4 +1,4 @@
-//! Server side of Knonos: the verifier pipeline from DESIGN.md section 6, a
+//! Server side of Knonos: the verifier pipeline from spec section 6.3, a
 //! replay cache, stateless challenges, and HTTP carriers for axum.
 //!
 //! ```no_run

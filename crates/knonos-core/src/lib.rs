@@ -1,7 +1,8 @@
 //! Knonos protocol core.
 //!
 //! This crate implements the cryptographic and encoding layer of the Knonos
-//! authentication protocol (see `DESIGN.md` at the repository root):
+//! authentication protocol (see `spec/knonos-v1.md` and the whitepaper in
+//! `paper/` at the repository root):
 //!
 //! - [`identity`]: the root secret, per-site key derivation, public keys and
 //!   key identifiers.

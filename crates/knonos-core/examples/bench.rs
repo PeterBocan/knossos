@@ -1,4 +1,4 @@
-//! Rough timings for the operations in DESIGN.md section 9.
+//! Rough timings for each suite (the whitepaper's performance section).
 //!
 //! ```sh
 //! cargo run --release -p knonos-core --example bench

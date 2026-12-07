@@ -1,4 +1,4 @@
-//! Stateless server challenges (DESIGN.md section 7, challenge mode).
+//! Stateless server challenges (spec section 6.4, challenge mode).
 //!
 //! A challenge is `expiry_ms (8 bytes, big-endian) || tag (16 bytes)` where
 //! `tag = HMAC-SHA-256(key, "knonos/v1/challenge" || 0x00 ||
