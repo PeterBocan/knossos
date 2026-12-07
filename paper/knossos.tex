@@ -101,7 +101,7 @@ remains, so \knossos{} addresses password managers only in part.
 Table~\ref{tab:compare} compares the approaches, including where \knossos{}
 is weaker.
 
-\begin{table}[t]
+\begin{table}[H]
 \centering
 \footnotesize
 \begin{tabularx}{\textwidth}{@{}L{2.4cm}YYYL{1.3cm}YY@{}}
@@ -207,7 +207,7 @@ registrations; nothing else bounds them.
   twice, and starts a session.
 \end{enumerate}
 
-\begin{figure}[t]
+\begin{figure}[H]
 \centering
 \begin{tikzpicture}[>=Stealth, every node/.style={font=\small}]
   \node (c) at (0,0) {\textbf{Client}};
@@ -271,7 +271,7 @@ a key of its own (Section~\ref{sec:security}). If the site's answer is lost,
 the client keeps the new key as pending, since only the site knows whether
 the rotation was scheduled.
 
-\begin{figure}[t]
+\begin{figure}[H]
 \centering
 \begin{tikzpicture}[>=Stealth, every node/.style={font=\small}]
   \node at (0,0) {\textbf{Client}};
@@ -310,6 +310,7 @@ generates a random key per site inside WebCrypto, non-extractable, stored in
 the site's IndexedDB. The browser's origin isolation keeps each site's key
 away from every other site, so no root secret is needed, but keys cannot move
 to another device, and the site-delivered JavaScript is the trusted client.
+Table~\ref{tab:modes} sets out where the two differ.
 
 \begin{table}[H]
 \centering
@@ -377,7 +378,9 @@ another port of the same host is refused.
 \subsection{Suites}
 \label{sec:suites}
 
-\begin{table}[t]
+Table~\ref{tab:suites} lists the three suites and their sizes.
+
+\begin{table}[H]
 \centering
 \begin{tabular}{@{}llrrl@{}}
 \toprule
@@ -605,9 +608,10 @@ engines.
 Native figures are one core of an Apple Silicon laptop, release builds;
 browser figures are the median and 99th percentile of 300 proofs, including
 the SDK's own check of each signature. Request sizes include the SDK's
-metadata for the origin \texttt{http://localhost:8080}.
+metadata for the origin \texttt{http://localhost:8080}. Table~\ref{tab:eval}
+gives the results.
 
-\begin{table}[h]
+\begin{table}[H]
 \centering
 \begin{tabular}{@{}lrrr@{}}
 \toprule
