@@ -60,6 +60,8 @@ Open: D-4 decides whether this is the full host or the registrable domain.
 root      = 32 bytes from a CSPRNG, generated once
 info      = u16(len(rp_id)) || rp_id || u32(epoch)             (suite 0x01)
           = u16(len(rp_id)) || rp_id || u32(epoch) || suite    (other suites)
+          = u16(len(rp_id)) || rp_id || u32(epoch) || suite
+            || u8(len(account)) || account                     (labelled account)
 site_seed = HKDF-SHA-512(salt = "knossos/v1/site-seed", ikm = root, info, L = 32)
 key_id    = SHA-256("knossos/v1/key-id" || X)[0..16]
 ```
@@ -80,6 +82,34 @@ The key pair `(x, X)` comes from `site_seed` as follows.
 `epoch` starts at 0 and increments by one on each rotation. The suite byte in
 `info` gives each suite an independent key from the same root; suite `0x01`
 omits it for compatibility with keys derived before suites existed.
+
+### 3.1 Accounts
+
+A persona may hold several accounts at one site. Each is selected by an
+`account` label of 1 to 64 bytes of UTF-8, which stays on the client. A
+labelled account's `info` always carries the suite byte, then the label's
+length and the label; the default account has no label and its `info` is
+unchanged. The three forms differ in length after the fixed `rp_id` and
+`epoch` fields (0, 1, or at least 3 bytes), so they never collide. Keys of
+different labels are independent, so the site cannot tell that two accounts
+belong to one persona.
+
+### 3.2 Site persona tag
+
+```
+persona = HKDF-SHA-512(salt = "knossos/v1/site-persona", ikm = root,
+                       info = u16(len(rp_id)) || rp_id, L = 16)
+```
+
+The tag is the same for every account, suite and epoch of a persona at one
+site, and unrelated between sites. A site that allows one account per
+person asks for it at registration; the client then sends it in metadata
+key 9, and the site refuses a registration whose tag an existing account
+already has. A client MUST NOT send the tag unless the site asks, since it
+links the persona's accounts at that site. The tag binds honest clients
+only: anyone can create a second root, so it is a policy aid, not a
+guarantee of one account per person. Clients whose keys are not derived from
+a root use a random tag kept per site.
 
 Keys created directly on a device, such as non-extractable WebCrypto keys,
 are not derived from a root and need not follow this section; only `X` is
@@ -114,6 +144,7 @@ encoding.
 | 6 | `channel_binding` | bytes | |
 | 7 | `site_token` | bytes | |
 | 8 | `ext` | map | text to text, non-empty |
+| 9 | `persona` | bytes | exactly 16 bytes; section 3.2 |
 
 ## 5. Envelope
 
@@ -378,6 +409,7 @@ passed, and discard it only on a definitive rejection (`401` or `409`).
 | `knossos/v1/p384-key` | P-384 scalar from a site seed, section 3 |
 | `knossos/v1/ml-dsa-44-key` | ML-DSA-44 seed from a site seed, section 3 |
 | `knossos/v1/key-id` | key identifier, section 3 |
+| `knossos/v1/site-persona` | HKDF salt for the persona tag, section 3.2 |
 | `knossos/v1/proof` | transcript, section 6.1 |
 | `knossos/v1/request` | request context, section 6.1 |
 | `knossos/v1/rotate` | rotate contexts, sections 6.1 and 6.5 (`0x00` current key, `0x01` next key) |

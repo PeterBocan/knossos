@@ -15,6 +15,7 @@
 //! | 6 | `channel_binding` | bytes |
 //! | 7 | `site_token` | bytes |
 //! | 8 | `ext` | map of text to text, non-empty |
+//! | 9 | `persona` | bytes, exactly 16: the site persona tag, at registration when the site asks |
 //!
 //! Empty metadata is encoded as zero bytes, never as an empty map. Absent
 //! fields are omitted. Unknown keys are rejected.
@@ -37,6 +38,7 @@ const KEY_CHALLENGE: u64 = 5;
 const KEY_CHANNEL_BINDING: u64 = 6;
 const KEY_SITE_TOKEN: u64 = 7;
 const KEY_EXT: u64 = 8;
+const KEY_PERSONA: u64 = 9;
 
 /// The kind of environment the proof was produced in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -92,6 +94,11 @@ pub struct Metadata {
     pub site_token: Option<Vec<u8>>,
     /// Application-defined entries. Empty means absent.
     pub ext: BTreeMap<String, String>,
+    /// The persona tag for this site
+    /// ([`RootSecret::site_persona`](crate::identity::RootSecret::site_persona)),
+    /// sent at registration only when the site allows one account per
+    /// person.
+    pub persona: Option<[u8; 16]>,
 }
 
 impl core::fmt::Debug for Metadata {
@@ -123,6 +130,7 @@ impl core::fmt::Debug for Metadata {
                 &Redacted(self.site_token.as_ref().map(Vec::len)),
             )
             .field("ext", &self.ext)
+            .field("persona", &Redacted(self.persona.map(|p| p.len())))
             .finish()
     }
 }
@@ -143,6 +151,7 @@ impl Metadata {
             + u64::from(self.channel_binding.is_some())
             + u64::from(self.site_token.is_some())
             + u64::from(!self.ext.is_empty())
+            + u64::from(self.persona.is_some())
     }
 
     /// Encodes the map canonically.
@@ -207,6 +216,10 @@ impl Metadata {
                 cbor::write_text(&mut out, v);
             }
         }
+        if let Some(v) = &self.persona {
+            key(&mut out, KEY_PERSONA);
+            cbor::write_bytes(&mut out, v);
+        }
         if out.len() > MAX_METADATA_LEN {
             return Err(Error::MetadataTooLong);
         }
@@ -256,6 +269,13 @@ impl Metadata {
                 KEY_CHANNEL_BINDING => md.channel_binding = Some(r.bytes()?.into()),
                 KEY_SITE_TOKEN => md.site_token = Some(r.bytes()?.into()),
                 KEY_EXT => md.ext = decode_ext(&mut r)?,
+                KEY_PERSONA => {
+                    let raw = r.bytes()?;
+                    md.persona = Some(
+                        raw.try_into()
+                            .map_err(|_| Error::InvalidMetadata("persona must be 16 bytes"))?,
+                    );
+                }
                 _ => return Err(Error::InvalidMetadata("unknown key")),
             }
         }

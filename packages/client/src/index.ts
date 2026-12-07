@@ -61,6 +61,8 @@ export type ProofKind = "register" | "authenticate" | "request";
 /** What a site sees about the stored key. */
 export interface KeyInfo {
   readonly rpId: string;
+  /** The account label at this site; absent for the default account. */
+  readonly account?: string;
   readonly suite: Suite;
   readonly parts: readonly KeyPart[];
   /** `webcrypto` or `wasm` if every part is stored that way, else `mixed`. */
@@ -81,6 +83,12 @@ export interface ProofOptions {
   siteToken?: Uint8Array;
   /** Application-defined string pairs, e.g. a display name. */
   ext?: Record<string, string>;
+  /**
+   * Send this site's persona tag, at registration, when the site allows one
+   * account per person. It links this browser's accounts at this site only;
+   * send it only when the site asks.
+   */
+  persona?: boolean;
 }
 
 /** The most recent proof, for diagnostics and demos. */
@@ -105,6 +113,11 @@ export interface OpenOptions {
   preferWasmSigner?: boolean;
   /** The suite for keys this client creates. Defaults to {@link DEFAULT_SUITE}. */
   suite?: Suite;
+  /**
+   * Which of this site's accounts to use, by label (1 to 64 bytes); absent
+   * for the default account. Each account has its own, independent key.
+   */
+  account?: string;
 }
 
 interface StoredPart {
@@ -402,7 +415,7 @@ function keyInfo(stored: StoredKey & { suite: Suite; parts: StoredPart[] }): Key
   const parts = stored.parts.map((p) => ({ algorithm: p.algorithm, storage: p.storage }));
   const kinds = new Set(parts.map((p) => p.storage));
   return {
-    rpId: stored.rpId,
+    ...splitRecordId(stored.rpId),
     suite: stored.suite,
     parts,
     storage: kinds.size === 1 ? [...kinds][0]! : "mixed",
@@ -454,6 +467,30 @@ async function activateParts(
     worker.terminate();
     throw e;
   }
+}
+
+/**
+ * IndexedDB key for a site's account: the host for the default account,
+ * `host#label` for a labelled one. A host never contains `#`.
+ */
+function recordIdFor(rpId: string, account?: string): string {
+  return account === undefined ? rpId : `${rpId}#${account}`;
+}
+
+function splitRecordId(id: string): { rpId: string; account?: string } {
+  const at = id.indexOf("#");
+  return at < 0 ? { rpId: id } : { rpId: id.slice(0, at), account: id.slice(at + 1) };
+}
+
+/** IndexedDB key of the site's persona tag; `!` never occurs in a host. */
+function personaIdFor(rpId: string): string {
+  return `${rpId}!persona`;
+}
+
+/** Checks an account label: 1 to 64 bytes of UTF-8 (spec section 3.1). */
+function checkAccountLabel(label: string): void {
+  const n = new TextEncoder().encode(label).length;
+  if (n < 1 || n > 64) throw new Error("an account label is 1 to 64 bytes");
 }
 
 /** The response header a server sets to confirm a rotation: lowercase hex of the new key id. */
@@ -552,6 +589,7 @@ async function signProof(
   context: Uint8Array,
   timestampMs: number,
   nonce: Uint8Array,
+  personaTag?: Uint8Array,
 ): Promise<Uint8Array> {
   const md = new MetadataBuilder();
   try {
@@ -562,6 +600,7 @@ async function signProof(
     if (options.challenge) md.challenge(options.challenge);
     if (options.siteToken) md.site_token(options.siteToken);
     for (const [k, v] of Object.entries(options.ext ?? {})) md.ext(k, v);
+    if (personaTag) md.persona(personaTag);
     const prepared = prepare(kind, rpId, active.info.suite, active.info.publicKey, timestampMs, nonce, md, context);
     try {
       const signature = await active.sign(prepared.transcript());
@@ -586,6 +625,8 @@ export class KnossosClient {
 
   private constructor(
     readonly rpId: string,
+    /** The account label, or undefined for the default account. */
+    readonly account: string | undefined,
     private readonly db: IDBDatabase,
     private readonly preferWasmSigner: boolean,
     private readonly wasmUrl: string,
@@ -606,15 +647,59 @@ export class KnossosClient {
     // is rejected rather than normalised.
     const rpId = location.hostname;
     check_rp_id(rpId);
+    if (options.account !== undefined) checkAccountLabel(options.account);
     const db = await openDb(options.dbName ?? "knossos");
-    const stored = await tx(db, "readonly", (s) => s.get(rpId) as IDBRequest<StoredKey | undefined>);
+    const recordId = recordIdFor(rpId, options.account);
+    const stored = await tx(db, "readonly", (s) => s.get(recordId) as IDBRequest<StoredKey | undefined>);
     const active = stored ? await activate(stored, wasmUrl) : null;
     const suite = options.suite ?? DEFAULT_SUITE;
     if (!Object.hasOwn(SUITE_PARTS, suite)) throw new Error(`unknown suite ${suite}`);
-    const client = new KnossosClient(rpId, db, options.preferWasmSigner ?? false, wasmUrl, suite, active);
+    const client = new KnossosClient(
+      rpId,
+      options.account,
+      db,
+      options.preferWasmSigner ?? false,
+      wasmUrl,
+      suite,
+      active,
+    );
     client.pending = stored?.pending ?? null;
     await client.settlePendingKey();
     return client;
+  }
+
+  /** The IndexedDB key of this client's account. */
+  private get recordId(): string {
+    return recordIdFor(this.rpId, this.account);
+  }
+
+  /**
+   * The labels of this site's accounts held in this browser; `""` stands
+   * for the default account.
+   */
+  async accounts(): Promise<string[]> {
+    const keys = (await tx(this.db, "readonly", (s) => s.getAllKeys())) as string[];
+    return keys
+      .filter((k) => k === this.rpId || k.startsWith(`${this.rpId}#`))
+      .map((k) => splitRecordId(k).account ?? "")
+      .sort();
+  }
+
+  /** This site's persona tag: random, created once, shared by its accounts. */
+  private async personaTag(): Promise<Uint8Array> {
+    const id = personaIdFor(this.rpId);
+    const existing = await tx(this.db, "readonly", (s) => s.get(id) as IDBRequest<{ persona: Uint8Array } | undefined>);
+    if (existing) return existing.persona;
+    const persona = random(16);
+    try {
+      await tx(this.db, "readwrite", (s) => s.add({ rpId: id, persona }));
+      return persona;
+    } catch {
+      // Another tab created it first.
+      const again = await tx(this.db, "readonly", (s) => s.get(id) as IDBRequest<{ persona: Uint8Array } | undefined>);
+      if (!again) throw new Error("could not store the persona tag");
+      return again.persona;
+    }
   }
 
   /** The stored key, or `null` before {@link createKey}. */
@@ -636,7 +721,7 @@ export class KnossosClient {
     const suite = this.suite;
     const { parts, worker } = await generateParts(suite, this.preferWasmSigner, this.wasmUrl);
     const stored = {
-      rpId: this.rpId,
+      rpId: this.recordId,
       suite,
       parts,
       publicKey: concat(parts.map((p) => p.publicKey)),
@@ -660,7 +745,7 @@ export class KnossosClient {
       const existing = await tx(
         this.db,
         "readonly",
-        (s) => s.get(this.rpId) as IDBRequest<StoredKey | undefined>,
+        (s) => s.get(this.recordId) as IDBRequest<StoredKey | undefined>,
       );
       if (!existing) throw e;
       this.active = await activate(existing, this.wasmUrl);
@@ -672,7 +757,7 @@ export class KnossosClient {
 
   /** Deletes the key. Accounts registered with it become unreachable. */
   async deleteKey(): Promise<void> {
-    await tx(this.db, "readwrite", (s) => s.delete(this.rpId));
+    await tx(this.db, "readwrite", (s) => s.delete(this.recordId));
     this.active?.dispose();
     this.active = null;
     this.pending = null;
@@ -689,6 +774,7 @@ export class KnossosClient {
     const active = this.active;
     if (!active) throw new Error("no key for this site; call createKey() first");
     const started = performance.now();
+    const personaTag = options.persona && kind === "register" ? await this.personaTag() : undefined;
     const bytes = await signProof(
       active,
       this.rpId,
@@ -697,6 +783,7 @@ export class KnossosClient {
       context ?? new Uint8Array(0),
       Date.now() + offsetMs,
       random(16),
+      personaTag,
     );
     this.lastProof = { kind, suite: active.info.suite, bytes, proveMs: performance.now() - started };
     return bytes;
@@ -778,7 +865,7 @@ export class KnossosClient {
     if (!Object.hasOwn(SUITE_PARTS, suite)) throw new Error(`unknown suite ${suite}`);
     const resolved = sameOrigin(url);
     // Read inside the lock: another tab may have rotated or left a pending key.
-    const raw = await tx(this.db, "readonly", (s) => s.get(this.rpId) as IDBRequest<StoredKey | undefined>);
+    const raw = await tx(this.db, "readonly", (s) => s.get(this.recordId) as IDBRequest<StoredKey | undefined>);
     if (!raw) throw new Error("the stored key is gone");
     if (raw.pending) {
       this.pending = raw.pending;
@@ -798,13 +885,13 @@ export class KnossosClient {
     };
     let nextActive: ActiveKey;
     try {
-      nextActive = activeKey({ rpId: this.rpId, deviceId: raw.deviceId, ...next }, worker);
+      nextActive = activeKey({ rpId: this.recordId, deviceId: raw.deviceId, ...next }, worker);
     } catch (e) {
       worker?.terminate();
       throw e;
     }
     try {
-      await updateRecord(this.db, this.rpId, (r) =>
+      await updateRecord(this.db, this.recordId, (r) =>
         r && !r.pending && sameBytes(r.publicKey, raw.publicKey) ? { ...r, pending: next } : undefined,
       ).then((written) => {
         if (!written) throw new Error("the stored key was changed in another tab; open the client again");
@@ -839,7 +926,7 @@ export class KnossosClient {
     } catch (e) {
       nextActive.dispose();
       if (sent) this.pending = next; // the server may have it
-      else await clearPending(this.db, this.rpId, next);
+      else await clearPending(this.db, this.recordId, next);
       throw e;
     }
 
@@ -850,7 +937,7 @@ export class KnossosClient {
       // Scheduled: the current key stays in use, and can cancel, until the
       // server applies the rotation. Then settle() switches keys.
       const scheduled: PendingKey = { ...next, effectiveAt: Date.now() + delayMs };
-      await updateRecord(this.db, this.rpId, (r) =>
+      await updateRecord(this.db, this.recordId, (r) =>
         r?.pending && sameBytes(r.pending.publicKey, next.publicKey) ? { ...r, pending: scheduled } : undefined,
       ).catch(() => undefined);
       this.pending = scheduled;
@@ -863,14 +950,14 @@ export class KnossosClient {
       this.pending = null;
       // If this write fails the record keeps the pending key, and the next
       // open() offers it through pendingKey.
-      await updateRecord(this.db, this.rpId, (r) =>
+      await updateRecord(this.db, this.recordId, (r) =>
         r?.pending && sameBytes(r.pending.publicKey, next.publicKey) ? promote(r, next) : undefined,
       ).catch(() => undefined);
       return res;
     }
     nextActive.dispose();
     if (res.status === 401 || res.status === 409) {
-      await clearPending(this.db, this.rpId, next);
+      await clearPending(this.db, this.recordId, next);
     } else {
       this.pending = next;
     }
@@ -880,11 +967,11 @@ export class KnossosClient {
   /** Switches to the pending key of an interrupted rotation. */
   async adoptPendingKey(): Promise<KeyInfo> {
     return this.exclusive(async () => {
-      const raw = await tx(this.db, "readonly", (s) => s.get(this.rpId) as IDBRequest<StoredKey | undefined>);
+      const raw = await tx(this.db, "readonly", (s) => s.get(this.recordId) as IDBRequest<StoredKey | undefined>);
       const next = raw?.pending;
       if (!raw || !next) throw new Error("no pending key");
       const active = await activate(promote(raw, next), this.wasmUrl);
-      const written = await updateRecord(this.db, this.rpId, (r) =>
+      const written = await updateRecord(this.db, this.recordId, (r) =>
         r?.pending && sameBytes(r.pending.publicKey, next.publicKey) ? promote(r, next) : undefined,
       );
       if (!written) {
@@ -901,8 +988,8 @@ export class KnossosClient {
   /** Forgets the pending key of an interrupted rotation. */
   async discardPendingKey(): Promise<void> {
     return this.exclusive(async () => {
-      const raw = await tx(this.db, "readonly", (s) => s.get(this.rpId) as IDBRequest<StoredKey | undefined>);
-      if (raw?.pending) await clearPending(this.db, this.rpId, raw.pending);
+      const raw = await tx(this.db, "readonly", (s) => s.get(this.recordId) as IDBRequest<StoredKey | undefined>);
+      if (raw?.pending) await clearPending(this.db, this.recordId, raw.pending);
       this.pending = null;
     });
   }
@@ -913,7 +1000,7 @@ export class KnossosClient {
     this.changing = true;
     try {
       const locks = (navigator as Navigator & { locks?: LockManager }).locks;
-      return locks ? await locks.request(`knossos-key:${this.rpId}`, fn) : await fn();
+      return locks ? await locks.request(`knossos-key:${this.recordId}`, fn) : await fn();
     } finally {
       this.changing = false;
     }

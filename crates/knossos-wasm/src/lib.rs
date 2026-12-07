@@ -121,6 +121,17 @@ impl MetadataBuilder {
         self.inner.site_token = Some(token);
     }
 
+    /// The site persona tag, 16 bytes, sent at registration only when the
+    /// site allows one account per person.
+    ///
+    /// # Errors
+    ///
+    /// If the tag is not 16 bytes.
+    pub fn persona(&mut self, tag: &[u8]) -> Result<(), JsError> {
+        self.inner.persona = Some(array(tag, "persona")?);
+        Ok(())
+    }
+
     /// An application-defined entry.
     pub fn ext(&mut self, key: String, value: String) {
         self.inner.ext.insert(key, value);

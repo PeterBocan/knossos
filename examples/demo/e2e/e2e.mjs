@@ -24,11 +24,11 @@ console.log(`${BROWSER} ${browser.version()}`);
 const results = [];
 const errors = [];
 
-async function page(ctx, query = "") {
+async function page(ctx, query = "", base = BASE) {
   const p = await ctx.newPage();
   p.on("console", (m) => m.type() === "error" && errors.push(m.text()));
   p.on("pageerror", (e) => errors.push(String(e)));
-  await p.goto(`${BASE}/${query}`);
+  await p.goto(`${base}/${query}`);
   await p.waitForFunction(() => document.body.dataset.ready);
   assert.equal(await p.evaluate(() => document.body.dataset.ready), "true");
   return p;
@@ -279,6 +279,57 @@ async function registered(ctx, query, name) {
   assert.equal(await p.evaluate(() => window.knossos.key.suite), "p384-mldsa44");
   assert.equal(await signIn(p), true, "the adopted key signs in");
   results.push({ label: "interrupted rotation", status: "lost request: kept old key; lost answer: adopted new key" });
+  await ctx.close();
+}
+
+// Several accounts at one site: each label has its own, independent key.
+{
+  const ctx = await browser.newContext();
+  const p = await registered(ctx, "?suite=p384", "Ada");
+  const personal = await p.evaluate(() => window.knossos.key.keyId.join());
+  await p.fill("#new-account", "work");
+  await p.click("#open-account");
+  await p.waitForFunction(() => document.body.dataset.ready === "true" && new URL(location.href).searchParams.get("account") === "work");
+  await p.click("#logout").catch(() => {});
+  await p.click("#create-key");
+  await p.waitForSelector("#key-facts:not([hidden])");
+  assert.equal(await text(p, "#key-account"), "work");
+  await p.fill("#name", "Ada at work");
+  await p.click("#register");
+  await p.waitForSelector("#signed-in:not([hidden])");
+  const work = await p.evaluate(() => window.knossos.key.keyId.join());
+  assert.notEqual(work, personal, "accounts have independent keys");
+  assert.deepEqual(await p.evaluate(() => window.knossos.accounts()), ["", "work"]);
+  // Back to the default account, which signs in as Ada.
+  await p.selectOption("#account", "");
+  await p.waitForFunction(() => document.body.dataset.ready === "true" && !new URL(location.href).searchParams.get("account"));
+  assert.equal(await signIn(p), true);
+  assert.equal(await text(p, "#acct-name"), "Ada");
+  results.push({ label: "two accounts", status: "default and work, independent keys, switchable" });
+  await ctx.close();
+}
+
+// A site that allows one account per person refuses the second, by the
+// persona tag its client sends at registration (BASE_SINGLE: a demo started
+// with --one-account-per-person).
+if (process.env.BASE_SINGLE) {
+  const ctx = await browser.newContext();
+  const p = await page(ctx, "?suite=p384", process.env.BASE_SINGLE);
+  await p.click("#create-key");
+  await p.waitForSelector("#key-facts:not([hidden])");
+  await p.click("#register");
+  await p.waitForSelector("#signed-in:not([hidden])");
+  assert.ok((await p.evaluate(async () => (await (await fetch("/api/me")).json()).account)).persona, "persona tag stored");
+  await p.fill("#new-account", "second");
+  await p.click("#open-account");
+  await p.waitForFunction(() => document.body.dataset.ready === "true" && new URL(location.href).searchParams.get("account") === "second");
+  await p.click("#logout").catch(() => {});
+  await p.click("#create-key");
+  await p.waitForSelector("#key-facts:not([hidden])");
+  await p.click("#register");
+  await p.waitForFunction(() => /one account per person/.test(document.querySelector("#account-status").textContent));
+  assert.match(await text(p, "#log"), /this persona already has an account here/);
+  results.push({ label: "one account per person", status: "second registration refused by persona tag" });
   await ctx.close();
 }
 

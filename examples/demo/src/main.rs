@@ -70,6 +70,9 @@ struct Account {
     balance: i64,
     /// A verified rotation waiting out its cooling-off period.
     pending: Option<PendingRotation>,
+    /// The site persona tag sent at registration, when the site allows one
+    /// account per person.
+    persona: Option<[u8; 16]>,
 }
 
 /// A rotation that takes effect at `effective_at_ms` unless the current key
@@ -93,7 +96,9 @@ impl Account {
             "suite": self.public_key.suite().name(),
             "epoch": self.epoch,
             "created_at_ms": self.created_at_ms,
-            "stored_bytes": 16 + 16 + 1 + self.public_key.as_bytes().len() + 4 + 8,
+            "stored_bytes": 16 + 16 + 1 + self.public_key.as_bytes().len() + 4 + 8
+                + if self.persona.is_some() { 16 } else { 0 },
+            "persona": self.persona.map(|p| hex(&p)),
             "name": self.name,
             "balance": self.balance,
             "pending_rotation": self.pending.as_ref().map(|p| json!({
@@ -128,6 +133,8 @@ struct App {
     rotation_window: Mutex<(u64, u32)>,
     /// Cooling-off period before a rotation takes effect; 0 applies it at once.
     rotation_delay_ms: u64,
+    /// Refuse a second account with the same persona tag.
+    one_account_per_person: bool,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -380,6 +387,7 @@ async fn config(State(app): State<Arc<App>>) -> Json<Value> {
         "max_skew_ms": app.verifier.max_skew_ms,
         "challenge_ttl_ms": app.verifier.challenge_ttl_ms,
         "suites": app.verifier.suites().iter().map(|s| s.name()).collect::<Vec<_>>(),
+        "one_account_per_person": app.one_account_per_person,
         "server_time_ms": now_ms(),
     }))
 }
@@ -439,6 +447,27 @@ async fn register<const CHALLENGE: bool>(
             )
                 .into_response();
         }
+        // Site policy: one account per person, by the persona tag the client
+        // sends at registration when asked. It binds honest clients only.
+        let persona = accepted.envelope.metadata().persona;
+        if app.one_account_per_person {
+            let refusal = match persona {
+                None => Some((
+                    "persona_required",
+                    "this site allows one account per person and the registration carries no persona tag",
+                )),
+                Some(p) if accounts.values().any(|a| a.persona == Some(p)) => Some((
+                    "one_account_per_person",
+                    "this persona already has an account here",
+                )),
+                Some(_) => None,
+            };
+            if let Some((error, detail)) = refusal {
+                drop(accounts);
+                app.log("register", "409", format!("proof valid, but {detail}"));
+                return (StatusCode::CONFLICT, Json(json!({ "error": error }))).into_response();
+            }
+        }
         if accounts.len() >= MAX_ACCOUNTS {
             drop(accounts);
             app.log("register", "503", "demo account limit reached");
@@ -458,6 +487,11 @@ async fn register<const CHALLENGE: bool>(
             name: name.unwrap_or_else(|| format!("Persona {n}")),
             balance: 1_000,
             pending: None,
+            persona: if app.one_account_per_person {
+                persona
+            } else {
+                None
+            },
         };
         accounts.insert(key_id, account.clone());
         account
@@ -824,6 +858,7 @@ struct Args {
     origin: Option<String>,
     suites: Vec<Suite>,
     rotation_delay_secs: u64,
+    one_account_per_person: bool,
 }
 
 fn args() -> Result<Args, String> {
@@ -833,6 +868,7 @@ fn args() -> Result<Args, String> {
         origin: None,
         suites: Suite::ALL.to_vec(),
         rotation_delay_secs: 10,
+        one_account_per_person: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
@@ -841,6 +877,7 @@ fn args() -> Result<Args, String> {
             "--addr" => out.addr = value()?.parse().map_err(|e| format!("--addr: {e}"))?,
             "--rp-id" => out.rp_id = value()?,
             "--origin" => out.origin = Some(value()?),
+            "--one-account-per-person" => out.one_account_per_person = true,
             "--rotation-delay-secs" => {
                 out.rotation_delay_secs = value()?
                     .parse()
@@ -857,7 +894,7 @@ fn args() -> Result<Args, String> {
             }
             "-h" | "--help" => {
                 return Err(
-                    "usage: knossos-demo [--addr 127.0.0.1:8080] [--rp-id localhost] [--origin http://localhost:8080] [--suites ed25519,p384,p384-mldsa44] [--rotation-delay-secs 10]".into(),
+                    "usage: knossos-demo [--addr 127.0.0.1:8080] [--rp-id localhost] [--origin http://localhost:8080] [--suites ed25519,p384,p384-mldsa44] [--rotation-delay-secs 10] [--one-account-per-person]".into(),
                 );
             }
             other => return Err(format!("unknown argument {other}")),
@@ -910,6 +947,7 @@ async fn main() {
         registration_window: Mutex::default(),
         rotation_window: Mutex::default(),
         rotation_delay_ms: args.rotation_delay_secs * 1000,
+        one_account_per_person: args.one_account_per_person,
     });
     let router = Router::new()
         .route("/api/config", get(config))

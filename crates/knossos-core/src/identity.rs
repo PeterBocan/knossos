@@ -3,6 +3,8 @@
 //! ```text
 //! info      = u16(len(rp_id)) || rp_id || u32(epoch)          (Ed25519)
 //!           = u16(len(rp_id)) || rp_id || u32(epoch) || suite (other suites)
+//!           = u16(len(rp_id)) || rp_id || u32(epoch) || suite
+//!             || u8(len(account)) || account              (a labelled account)
 //! site_seed = HKDF-SHA-512(ikm = root, salt = "knossos/v1/site-seed", info, L = 32)
 //! (x, X)    = the suite's key pair from site_seed (see SiteKey::from_seed)
 //! key_id    = SHA-256("knossos/v1/key-id" || X)[0..16]
@@ -29,6 +31,42 @@ use crate::{
 pub const P384_KEY_TAG: &[u8] = b"knossos/v1/p384-key";
 /// Label for deriving an ML-DSA-44 key-generation seed from a site seed.
 pub const ML_DSA_44_KEY_TAG: &[u8] = b"knossos/v1/ml-dsa-44-key";
+/// HKDF salt for the per-site persona tag.
+pub const SITE_PERSONA_SALT: &[u8] = b"knossos/v1/site-persona";
+/// Longest account label, in bytes.
+pub const MAX_ACCOUNT_LABEL_LEN: usize = 64;
+
+/// A label that selects one of several accounts a persona holds at one
+/// site, such as `work` or `personal`: 1 to 64 bytes of UTF-8. It stays on
+/// the client; the site sees only the independent key it selects.
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct AccountLabel(String);
+
+impl AccountLabel {
+    /// Validates a label.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidAccountLabel`] if it is empty or longer than 64 bytes.
+    pub fn new(label: &str) -> Result<Self, Error> {
+        if label.is_empty() || label.len() > MAX_ACCOUNT_LABEL_LEN {
+            return Err(Error::InvalidAccountLabel);
+        }
+        Ok(Self(String::from(label)))
+    }
+
+    /// The label as a string.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for AccountLabel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "AccountLabel({:?})", self.0)
+    }
+}
 
 /// HKDF salt for site-seed derivation.
 pub const SITE_SEED_SALT: &[u8] = b"knossos/v1/site-seed";
@@ -80,6 +118,31 @@ impl RootSecret {
     /// value is dropped.
     #[must_use]
     pub fn derive_site_seed(&self, suite: Suite, rp_id: &RpId, epoch: u32) -> Zeroizing<[u8; 32]> {
+        self.derive_seed(suite, rp_id, None, epoch)
+    }
+
+    /// Like [`RootSecret::derive_site_seed`], for the account `account` at
+    /// the site: the suite byte (for every suite, Ed25519 included), the
+    /// label's length and the label end the `info`, so every label gets an
+    /// independent key and the default account's key is unchanged.
+    #[must_use]
+    pub fn derive_account_seed(
+        &self,
+        suite: Suite,
+        rp_id: &RpId,
+        account: &AccountLabel,
+        epoch: u32,
+    ) -> Zeroizing<[u8; 32]> {
+        self.derive_seed(suite, rp_id, Some(account), epoch)
+    }
+
+    fn derive_seed(
+        &self,
+        suite: Suite,
+        rp_id: &RpId,
+        account: Option<&AccountLabel>,
+        epoch: u32,
+    ) -> Zeroizing<[u8; 32]> {
         let id = rp_id.as_str().as_bytes();
         // RpId guarantees the length fits in u16.
         let id_len = u16::try_from(id.len()).unwrap_or(u16::MAX).to_be_bytes();
@@ -90,11 +153,20 @@ impl RootSecret {
             .finalize()
             .into_bytes()
             .into();
-        // Ed25519 predates suite separation and keeps its original info.
+        // Ed25519 predates suite separation and keeps its original info for
+        // the default account. A labelled account always carries the suite
+        // byte, then u8(len(label)) || label.
         let suite_byte = [suite.to_byte()];
-        let suite_info: &[u8] = match suite {
-            Suite::Ed25519 => &[],
+        let suite_info: &[u8] = match (suite, account) {
+            (Suite::Ed25519, None) => &[],
             _ => &suite_byte,
+        };
+        let label = account.map_or(&[][..], |a| a.as_str().as_bytes());
+        // AccountLabel guarantees 1 to 64 bytes.
+        let label_len: &[u8] = if account.is_some() {
+            &[u8::try_from(label.len()).unwrap_or(u8::MAX)]
+        } else {
+            &[]
         };
         // HKDF-Expand, first block: T(1) = HMAC(PRK, info || 0x01).
         let mut t1: [u8; 64] = hmac_sha512(&prk)
@@ -102,6 +174,8 @@ impl RootSecret {
             .chain_update(id)
             .chain_update(epoch.to_be_bytes())
             .chain_update(suite_info)
+            .chain_update(label_len)
+            .chain_update(label)
             .chain_update([1u8])
             .finalize()
             .into_bytes()
@@ -118,6 +192,57 @@ impl RootSecret {
     #[must_use]
     pub fn derive_site_key(&self, suite: Suite, rp_id: &RpId, epoch: u32) -> SiteKey {
         SiteKey::from_seed(suite, &self.derive_site_seed(suite, rp_id, epoch))
+    }
+
+    /// Derives the `suite` signing key of the account `account` at `rp_id`.
+    #[must_use]
+    pub fn derive_account_key(
+        &self,
+        suite: Suite,
+        rp_id: &RpId,
+        account: &AccountLabel,
+        epoch: u32,
+    ) -> SiteKey {
+        SiteKey::from_seed(
+            suite,
+            &self.derive_account_seed(suite, rp_id, account, epoch),
+        )
+    }
+
+    /// The persona tag for `rp_id`: 16 bytes that are the same for every
+    /// account, suite and generation of this persona at the site, and
+    /// unrelated between sites.
+    ///
+    /// ```text
+    /// HKDF-SHA-512(ikm = root, salt = "knossos/v1/site-persona",
+    ///              info = u16(len(rp_id)) || rp_id, L = 16)
+    /// ```
+    ///
+    /// A client sends it at registration only when the site asks, so the
+    /// site can allow one account per person. It links this persona's
+    /// accounts at that one site, and nothing across sites. It binds honest
+    /// clients only: anyone can create a second root.
+    #[must_use]
+    pub fn site_persona(&self, rp_id: &RpId) -> [u8; 16] {
+        let id = rp_id.as_str().as_bytes();
+        let id_len = u16::try_from(id.len()).unwrap_or(u16::MAX).to_be_bytes();
+        let mut prk: [u8; 64] = hmac_sha512(SITE_PERSONA_SALT)
+            .chain_update(self.0)
+            .finalize()
+            .into_bytes()
+            .into();
+        let mut t1: [u8; 64] = hmac_sha512(&prk)
+            .chain_update(id_len)
+            .chain_update(id)
+            .chain_update([1u8])
+            .finalize()
+            .into_bytes()
+            .into();
+        prk.zeroize();
+        let mut out = [0u8; 16];
+        out.copy_from_slice(&t1[..16]);
+        t1.zeroize();
+        out
     }
 }
 

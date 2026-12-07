@@ -20,7 +20,15 @@
     <section class="card" id="identity-card" aria-labelledby="identity-h">
       <h2 id="identity-h"><span class="step">1</span> This browser's identity</h2>
       <p class="muted">A key for <code id="rp-id">…</code> only. It never leaves this browser, and other sites get nothing they can link.</p>
+      <div class="row" id="account-row">
+        <label class="check">Account
+          <select id="account"></select>
+        </label>
+        <input id="new-account" placeholder="new account, e.g. work" maxlength="64" size="18">
+        <button id="open-account">Open</button>
+      </div>
       <dl class="facts" id="key-facts" hidden>
+        <dt>Account</dt><dd id="key-account"></dd>
         <dt>Suite</dt><dd id="key-suite"></dd>
         <dt>Stored in</dt><dd id="key-storage"></dd>
         <dt>Key ID</dt><dd><code id="key-id"></code></dd>

@@ -61,6 +61,7 @@ function renderKey() {
   for (const id of ["register", "login"]) $(id).disabled = !k;
   $("send").disabled = !k;
   if (!k) return;
+  $("key-account").textContent = k.account ?? "default";
   $("key-suite").textContent = SUITES[k.suite].label;
   $("key-storage").textContent = k.parts
     .map(
@@ -100,6 +101,30 @@ async function forgetKey() {
 // ---- account ----------------------------------------------------------------
 
 let currentAccount = null;
+let siteConfig = {};
+
+/** Navigates to the same page with `account` selected (`""` for the default). */
+function switchAccount(account) {
+  const url = new URL(location.href);
+  if (account) url.searchParams.set("account", account);
+  else url.searchParams.delete("account");
+  location.replace(url);
+}
+
+async function renderAccounts() {
+  const sel = $("account");
+  const labels = new Set(await client.accounts());
+  labels.add(client.account ?? "");
+  sel.replaceChildren(
+    ...[...labels].sort().map((l) => {
+      const o = document.createElement("option");
+      o.value = l;
+      o.textContent = l || "default";
+      return o;
+    }),
+  );
+  sel.value = client.account ?? "";
+}
 
 let settleTimer = null;
 
@@ -170,6 +195,8 @@ async function authenticate(kind) {
     const options = {};
     if (challengeMode) options.challenge = await getChallenge();
     if (kind === "register" && name) options.ext = { name };
+    // The site asks for the persona tag only if it allows one account per person.
+    if (kind === "register" && siteConfig.one_account_per_person) options.persona = true;
     const res = await client.submit(
       // Each route has a fixed freshness policy; the client cannot pick it.
       endpoint + (challengeMode ? "/challenge" : ""),
@@ -183,6 +210,8 @@ async function authenticate(kind) {
       showProof(body.proof, total);
       const verb = kind === "register" ? "Registered" : "Signed in";
       status(el, `${verb} in ${challengeMode ? "two round trips" : "one round trip"}.`, "ok");
+    } else if (res.status === 409 && body.error === "one_account_per_person") {
+      status(el, "This site allows one account per person, and you already have one here. Switch to that account and sign in.", "warn");
     } else if (res.status === 409) {
       status(el, "This identity already has an account. Sign in instead.", "warn");
     } else {
@@ -441,7 +470,15 @@ async function start() {
   $("prefer-wasm").checked = prefer;
   const suite = params.get("suite") ?? "p384-mldsa44";
   $("suite").value = suite;
-  client = await KnossosClient.open({ preferWasmSigner: prefer, suite });
+  const account = params.get("account") || undefined;
+  client = await KnossosClient.open({ preferWasmSigner: prefer, suite, ...(account ? { account } : {}) });
+  siteConfig = await (await fetch("/api/config")).json();
+  await renderAccounts();
+  $("account").addEventListener("change", (e) => switchAccount(e.target.value));
+  $("open-account").addEventListener("click", () => {
+    const label = $("new-account").value.trim();
+    if (label) switchAccount(label);
+  });
   window.knossos = client; // for poking at in the console and in tests
   $("rp-id").textContent = client.rpId;
   renderKey();

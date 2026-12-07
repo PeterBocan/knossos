@@ -528,3 +528,89 @@ mod rotation {
         );
     }
 }
+
+mod accounts {
+    use super::*;
+    use knossos_core::identity::AccountLabel;
+
+    fn label(s: &str) -> AccountLabel {
+        AccountLabel::new(s).unwrap()
+    }
+
+    #[test]
+    fn labels_give_independent_keys() {
+        let root = RootSecret::from_bytes([0x42; 32]);
+        let rp_id = rp();
+        for suite in Suite::ALL {
+            let default = root.derive_site_key(suite, &rp_id, 0);
+            let work = root.derive_account_key(suite, &rp_id, &label("work"), 0);
+            let home = root.derive_account_key(suite, &rp_id, &label("home"), 0);
+            let work1 = root.derive_account_key(suite, &rp_id, &label("work"), 1);
+            let keys = [&default, &work, &home, &work1];
+            for (i, a) in keys.iter().enumerate() {
+                for b in &keys[i + 1..] {
+                    assert_ne!(a.public_key(), b.public_key(), "{suite:?}");
+                }
+            }
+            // Deterministic.
+            assert_eq!(
+                work.public_key(),
+                root.derive_account_key(suite, &rp_id, &label("work"), 0)
+                    .public_key()
+            );
+        }
+        // A labelled Ed25519 key differs from every suite's default key,
+        // although both carry a suite byte in their info.
+        let ed_work = root.derive_account_seed(Suite::Ed25519, &rp_id, &label("work"), 0);
+        for suite in Suite::ALL {
+            assert_ne!(*ed_work, *root.derive_site_seed(suite, &rp_id, 0));
+        }
+    }
+
+    #[test]
+    fn labels_are_validated() {
+        assert_eq!(
+            AccountLabel::new("").map(|_| ()),
+            Err(Error::InvalidAccountLabel)
+        );
+        assert!(AccountLabel::new(&"a".repeat(64)).is_ok());
+        assert_eq!(
+            AccountLabel::new(&"a".repeat(65)).map(|_| ()),
+            Err(Error::InvalidAccountLabel)
+        );
+        assert!(AccountLabel::new("trabajo 💼").is_ok());
+    }
+
+    #[test]
+    fn persona_is_per_site_and_per_root() {
+        let root = RootSecret::from_bytes([0x42; 32]);
+        let a = knossos_core::identity::RpId::new("a.example").unwrap();
+        let b = knossos_core::identity::RpId::new("b.example").unwrap();
+        assert_eq!(root.site_persona(&a), root.site_persona(&a));
+        assert_ne!(root.site_persona(&a), root.site_persona(&b));
+        assert_ne!(
+            root.site_persona(&a),
+            RootSecret::from_bytes([0x43; 32]).site_persona(&a)
+        );
+        // Not any key's identifier or seed prefix.
+        let seed = root.derive_site_seed(Suite::Ed25519, &a, 0);
+        assert_ne!(root.site_persona(&a)[..], seed[..16]);
+    }
+
+    #[test]
+    fn persona_travels_in_metadata() {
+        let md = Metadata {
+            persona: Some([7; 16]),
+            ..Metadata::default()
+        };
+        let enc = md.encode().unwrap();
+        assert_eq!(Metadata::decode(&enc).unwrap(), md);
+        // Key 9 must hold exactly 16 bytes.
+        assert!(
+            Metadata::decode(&[
+                0xa1, 0x09, 0x4f, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+            ])
+            .is_err()
+        );
+    }
+}

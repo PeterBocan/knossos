@@ -164,6 +164,13 @@ rotation), and a \emph{key identifier}
 \[ \mathit{kid} = \mathrm{SHA\text{-}256}(\str{knossos/v1/key-id} \cat X)[0{:}16], \]
 by which it finds the record. Nothing in the record is secret.
 
+\paragraph{Accounts.} A person may hold several accounts at one site, each
+with its own key, chosen by a label such as \texttt{work} that never leaves
+the client. The site cannot tell that two accounts belong to one person. A
+site that allows only one account per person can ask for a \emph{persona
+tag} at registration: a value the client derives for that site alone, the
+same for all of the person's accounts there and unrelated between sites.
+
 \paragraph{The proof.} Every flow sends a \emph{proof envelope}: a small
 binary message carrying the suite, the proof's purpose (register,
 authenticate, request or rotate), the key identifier, the client's clock, a
@@ -194,6 +201,8 @@ so that a client with a wrong clock can retry once.
   token from the site.
   \item The site verifies the proof under the $X$ it received, which shows the
   client holds the matching private key, and checks that $X$ is a valid key.
+  If it allows one account per person, it also requires the persona tag in
+  the proof's metadata and refuses a tag another account already has.
   \item It creates the record and starts a session.
 \end{enumerate}
 Since every registration brings a new key, the site must rate-limit
@@ -378,6 +387,7 @@ New device, recovery & restore $k$ & none \\
 A root-secret client derives a site seed and from it the suite's key pair:
 \begin{align*}
 \mathit{info} &= \mathrm{u16}(|\mathit{rp}|) \cat \mathit{rp} \cat \mathrm{u32}(e) \;[\,\cat\, s \text{ for } s \neq \mathtt{0x01}\,]\\
+\mathit{info}_a &= \mathrm{u16}(|\mathit{rp}|) \cat \mathit{rp} \cat \mathrm{u32}(e) \cat s \cat \mathrm{u8}(|a|) \cat a \quad \text{(account labelled } a\text{)}\\
 \mathit{seed} &= \mathrm{HKDF\text{-}SHA\text{-}512}(\mathit{ikm}=k,\ \mathit{salt}=\str{knossos/v1/site-seed},\ \mathit{info},\ 32)
 \end{align*}
 For Ed25519 the seed is the RFC~8032 secret key~\cite{rfc8032}. For P-384 and
@@ -389,8 +399,16 @@ d &= \text{first } c_i = \mathrm{HMAC\text{-}SHA\text{-}512}(\mathit{seed},\ \st
 where $d$ is the P-384 secret scalar and the ML-DSA-44 key comes from
 $\mathrm{KeyGen\_internal}(\xi)$~\cite{fips204}. The suite byte in
 $\mathit{info}$ gives each suite an independent key; Ed25519 omits it, so keys
-derived before suites existed are unchanged. The prototype's browser keys
-are generated, not derived. Figure~\ref{fig:derive} shows the tree.
+derived before suites existed are unchanged. A labelled account uses
+$\mathit{info}_a$, with a label of 1 to 64 bytes; the three forms differ in
+length after the fixed fields, so they never collide, and the default
+account's key is unaffected by labels. The persona tag is
+\[ \mathit{persona} = \mathrm{HKDF\text{-}SHA\text{-}512}(\mathit{ikm}=k,\
+\mathit{salt}=\str{knossos/v1/site-persona},\ \mathrm{u16}(|\mathit{rp}|) \cat
+\mathit{rp},\ 16), \]
+sent in metadata only when the site asks. The prototype's browser keys
+are generated, not derived, and its persona tag is a random value kept per
+site. Figure~\ref{fig:derive} shows the tree.
 
 \begin{figure}[H]
 \centering
@@ -400,23 +418,23 @@ are generated, not derived. Figure~\ref{fig:derive} shows the tree.
   \node[box, fill=gray!15] (k) at (0,0) {root secret $k$\\32 bytes, never sent};
   \node[box] (s1) at (-5.2,-2.4) {seed\\\texttt{bank.com}, $e=0$, \texttt{0x03}};
   \node[box] (s2) at (0,-2.4) {seed\\\texttt{mail.com}, $e=0$, \texttt{0x01}};
-  \node[box] (s3) at (5.2,-2.4) {seed\\\texttt{bank.com}, $e=1$, \texttt{0x03}};
+  \node[box] (s3) at (5.2,-2.4) {seed\\\texttt{bank.com}, \texttt{work}, $e=0$};
   \foreach \t in {s1,s2,s3} \draw[->] (k) -- (\t);
-  \node[lbl, fill=white, inner sep=2pt] at (0,-1.25) {HKDF-SHA-512 with $\mathit{info} = (\mathit{rp}, e, s)$};
+  \node[lbl, fill=white, inner sep=2pt] at (0,-1.25) {HKDF-SHA-512 with $\mathit{info} = (\mathit{rp}, a, e, s)$};
   \node[box] (p) at (-6.6,-4.8) {P-384 key\\$d$, $X_{\mathrm{ec}}$};
   \node[box] (q) at (-3.8,-4.8) {ML-DSA-44 key\\from $\xi$};
   \draw[->] (s1) -- node[lbl, left]{HMAC} (p);
   \draw[->] (s1) -- node[lbl, right]{HMAC} (q);
   \node[box] (e) at (0,-4.8) {Ed25519 key\\seed $=$ secret key};
   \draw[->] (s2) -- (e);
-  \node[lbl] at (5.2,-4.2) {the next key after a rotation;\\same shape as \texttt{bank.com}, $e=0$};
+  \node[lbl] at (5.2,-4.2) {a second account at the same site;\\unlinkable to the first};
   \node[lbl] at (-5.2,-5.9) {site stores $X = X_{\mathrm{ec}} \cat X_{\mathrm{pq}}$};
   \node[lbl] at (0,-5.9) {site stores $X$};
 \end{tikzpicture}
-\caption{Key derivation in the root-secret client. Every site, generation and
-suite gets an independent seed, so the public keys sites store cannot be
-linked to each other or to $k$; the hybrid suite derives its two halves under
-separate labels.}
+\caption{Key derivation in the root-secret client. Every site, account,
+generation and suite gets an independent seed, so the public keys sites store
+cannot be linked to each other or to $k$; the hybrid suite derives its two
+halves under separate labels. A rotation's next key is the seed with $e+1$.}
 \label{fig:derive}
 \end{figure}
 
@@ -594,9 +612,12 @@ or port of the same host.
 
 \paragraph{Unlinkability.} With a root-secret client, site seeds are HKDF
 outputs under $k$; treating HKDF as a PRF, keys for distinct
-$(\mathit{rp}, e, s)$ are independent to anyone without $k$. In the prototype
-keys are independent random values. Metadata could still link a persona, so
-the client draws a fresh device identifier for each site.
+$(\mathit{rp}, a, e, s)$ are independent to anyone without $k$, so neither
+different sites nor one site holding two of a person's accounts can link
+them; only a persona tag, sent when a site asks, links accounts within that
+site. In the prototype keys are independent random values. Metadata could
+still link a persona, so the client draws a fresh device identifier for each
+site.
 
 \paragraph{Enumeration.} The freshness check precedes the lookup, every
 rejection looks the same to the client, and an unknown $\mathit{kid}$ costs a
@@ -630,6 +651,10 @@ flaw alone does not break the hybrid.
   are out of scope, as are backup, recovery and synchronisation between
   devices: the parts of a password manager's job that remain. A service for
   these would be a party to trust for custody, though not for logins.
+  \item \emph{One account per person.} The persona tag binds honest clients
+  only: anyone can create a second root, or a second browser profile, and
+  register again. A site that needs one account per person needs identity
+  checks outside the protocol.
   \item \emph{Devices.} A record holds one key, and the prototype's keys stay
   in one browser: a second browser gets a second account, and clearing the
   site's storage loses the account.
