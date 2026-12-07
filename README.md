@@ -26,7 +26,7 @@ protect real accounts.
 | Component | State |
 | --- | --- |
 | `crates/knonos-core` | Three suites; key derivation, metadata codec, envelope, transcript, prove (including a two-step API for external signers), strict verify. Optional `aws-lc` feature for fast P-384 verification |
-| `crates/knonos-server` | Verifier pipeline with a per-site list of accepted suites, replay cache with per-key quotas (in memory, or Redis with the `redis` feature), stateless challenges, axum extractors |
+| `crates/knonos-server` | Verifier pipeline with a per-site list of accepted suites, key rotation (including to another suite), replay cache with per-key quotas (in memory, or Redis with the `redis` feature), stateless challenges, axum extractors |
 | `crates/knonos-wasm` | wasm-bindgen bindings for the browser |
 | `packages/client` | TypeScript SDK: non-extractable WebCrypto keys per algorithm, WebAssembly fallback signer in a worker for algorithms WebCrypto lacks, request proofs, bounded clock-skew retry |
 | `examples/demo` | Demo site: registration, login, challenge mode, signed requests, replay and tamper attempts |
@@ -48,7 +48,8 @@ with it. The server log on the page shows why each rejected request failed.
 Pick the suite before creating the identity (or add `?suite=p384` or
 `?suite=ed25519` to the URL). Add `?signer=wasm` to use the WebAssembly signer
 instead of WebCrypto. Start the server with `--suites p384-mldsa44` to see a
-site refuse the other suites.
+site refuse the other suites. Once signed in, "Rotate key" moves the account
+to a new key, for example from Ed25519 to the hybrid suite.
 
 Browser tests, with the demo running:
 

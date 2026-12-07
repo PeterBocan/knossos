@@ -29,4 +29,4 @@ mod verifier;
 #[cfg(feature = "redis")]
 pub use redis_cache::RedisReplayCache;
 pub use replay::{Insert, MemoryReplayCache, ReplayCache};
-pub use verifier::{Accepted, Freshness, Reason, Rejection, Verifier};
+pub use verifier::{Accepted, Freshness, Reason, Rejection, Rotated, Verifier};

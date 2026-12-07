@@ -134,6 +134,11 @@ or `type` values MUST be rejected.
 A **registration request** is `envelope || X`, where the envelope has type
 register and `X` is exactly the public-key length its suite fixes.
 
+A **rotation request** is `current || next || X_next`: two envelopes of type
+rotate, then the next public key, exactly the length the `next` envelope's
+suite fixes. `next.key_id` MUST equal the key identifier of `X_next`
+(section 6.5).
+
 ### 5.1 HTTP carriage
 
 The envelope (or registration request) is base64url-encoded without padding,
@@ -171,7 +176,8 @@ length its suite fixes, so no length prefix is needed.
 | --- | --- |
 | register, authenticate | empty |
 | request | `request_context` below |
-| rotate | `"knonos/v1/rotate" || 0x00 || suite_next || X_next || u32(epoch_next)` |
+| rotate, current key | `"knonos/v1/rotate" || 0x00 || suite_next || X_next || u32(epoch_next)` |
+| rotate, next key | `"knonos/v1/rotate" || 0x01 || key_id_current || nonce_current` |
 
 ```
 request_context = SHA-256("knonos/v1/request" || 0x00
@@ -186,8 +192,10 @@ differ. `body` is the body as sent, or zero bytes. Inputs longer than
 2^32 - 1 bytes MUST be rejected.
 
 Both prover and verifier MUST reject a `context` that does not have the form
-its type requires: empty, 32 bytes, or `"knonos/v1/rotate" || 0x00` followed
-by a known `suite_next`, a key of that suite's length and four bytes. In
+its type requires: empty, 32 bytes, or for rotate either
+`"knonos/v1/rotate" || 0x00` followed by a known `suite_next`, a key of that
+suite's length and four bytes, or `"knonos/v1/rotate" || 0x01` followed by 32
+bytes. In
 particular a request proof over an empty context MUST NOT be produced or
 accepted. The next key may be of a different suite than the current one;
 that is how a record moves to a stronger suite. A verifier MUST reject a
@@ -296,6 +304,50 @@ endpoint uses is server policy; a client MUST NOT be able to select it, or a
 challenge-mode endpoint could be downgraded. An endpoint in timestamp mode still performs step 3,
 and still rejects a proof carrying an invalid challenge.
 
+### 6.5 Rotation
+
+A rotation moves a record to a new key, possibly of another suite. The
+current key authorises the next key, and the next key proves possession of
+itself, bound to that authorisation:
+
+1. The current key signs an envelope of type rotate over the context
+   `"knonos/v1/rotate" || 0x00 || suite_next || X_next || u32(epoch_next)`.
+2. The next key signs an envelope of type rotate over the context
+   `"knonos/v1/rotate" || 0x01 || key_id_current || nonce_current`, where
+   `nonce_current` is the first envelope's nonce. This stops anyone from
+   attaching a captured next-key proof to a rotation of a different record.
+
+A verifier MUST:
+
+1. Decode the request (section 5) and check both suites against its policy
+   (section 1.1), including the next key's.
+2. Apply the freshness checks (section 6.3 step 3, or section 6.4) to both
+   envelopes. Rotation SHOULD use challenge mode.
+3. Look up the record by `current.key_id`; on a miss, proceed as for
+   section 6.3. `epoch_next` is the record's stored epoch plus one, computed
+   by the verifier, never taken from the client.
+4. Verify `current` under the stored key with the first context, and `next`
+   under `X_next` with the second (section 6.3 steps 4 to 6 for each).
+5. Reject if `X_next` equals the stored key, and reject an Ed25519 `X_next`
+   outside the prime-order subgroup.
+6. Insert both `(key_id, nonce)` pairs into the replay cache (section 6.3
+   step 7).
+7. Replace the record's key, suite and epoch atomically, rejecting the
+   rotation if another record already has `key_id_next`, or if the record
+   changed since step 3.
+
+A verifier MUST NOT accept a rotate proof through the ordinary
+authentication path (section 6.3): that would skip the next key's proof of
+possession. Each rotation brings a fresh `key_id_next`, so per-key replay
+limits do not bound it; a verifier MUST rate-limit rotation, as registration.
+
+A client SHOULD keep the next key until it learns the outcome: if the
+response is lost, only the server knows which key the record now has. Over
+HTTP a server SHOULD confirm a successful rotation with the response header
+`Knonos-Key-Id: <lowercase hex of key_id_next>`, and a client SHOULD switch
+to the next key only on that confirmation, and discard it only on a
+definitive rejection (`401` or `409`).
+
 ## 7. Domain-separation tags
 
 | Tag | Use |
@@ -306,12 +358,10 @@ and still rejects a proof carrying an invalid challenge.
 | `knonos/v1/key-id` | key identifier, section 3 |
 | `knonos/v1/proof` | transcript, section 6.1 |
 | `knonos/v1/request` | request context, section 6.1 |
-| `knonos/v1/rotate` | rotate context, section 6.1 |
+| `knonos/v1/rotate` | rotate contexts, sections 6.1 and 6.5 (`0x00` current key, `0x01` next key) |
 | `knonos/v1/hedge` | Ed25519 nonce hedging, section 6.2 |
 | `knonos/v1/challenge` | challenge MAC, section 6.4 |
 
 ## 8. Not yet specified
 
-- Rotation request layout on the wire, and the new key's own proof of
-  possession (P3-8).
 - Recovery phrase and backup file formats (P3-7).

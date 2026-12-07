@@ -15,12 +15,12 @@ use common::Deterministic;
 use knonos_core::envelope::Suite;
 use knonos_core::{
     Error,
-    envelope::{Envelope, ProofType, Registration},
+    envelope::{Envelope, ProofType, Registration, RotationRequest},
     identity::{PublicKey, RootSecret, RpId},
     metadata::{Metadata, Platform},
-    prove::{ProofInput, prove, register},
+    prove::{ProofInput, prove, register, rotate},
     transcript::{self, TranscriptFields, body_digest, request_context, rotate_context},
-    verify::{VerifyInput, verify, verify_registration},
+    verify::{VerifyInput, verify, verify_registration, verify_rotation},
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -695,6 +695,55 @@ fn generate() -> Value {
         );
     }
 
+    // Rotation requests, moving a record to the hybrid suite.
+    let mut rotations = vec![];
+    for (from, nonce) in [(Suite::Ed25519, 0x21u8), (Suite::EcdsaP384, 0x22)] {
+        let rs = RootSecret::from_bytes(root(0x10));
+        let rp_id = RpId::new("example.com").unwrap();
+        let current = Deterministic(rs.derive_site_key(from, &rp_id, 0));
+        let next = Deterministic(rs.derive_site_key(Suite::P384MlDsa44, &rp_id, 1));
+        let md = Metadata {
+            challenge: Some(vec![0xcc; 24]),
+            ..Metadata::default()
+        };
+        let input = ProofInput {
+            rp_id: &rp_id,
+            kind: ProofType::Rotate,
+            timestamp_ms: TS,
+            nonce: [nonce; 16],
+            metadata: &md,
+            context: &[],
+        };
+        let req = rotate(&current, &next, 1, &input).unwrap();
+        let wire = req.encode();
+        let parsed = RotationRequest::decode(&wire).unwrap();
+        let _ = verify_rotation(
+            &parsed,
+            current.0.public_key(),
+            1,
+            &VerifyInput::new(&rp_id, ProofType::Rotate, TS),
+        )
+        .unwrap();
+        rotations.push(json!({
+            "description": format!("rotate {} at epoch 0 to p384-mldsa44 at epoch 1", from.name()),
+            "root": hex::encode(root(0x10)),
+            "rp_id": "example.com",
+            "current_suite": from.name(),
+            "current_public_key": hex::encode(current.0.public_key().as_bytes()),
+            "next_suite": Suite::P384MlDsa44.name(),
+            "next_public_key": hex::encode(next.0.public_key().as_bytes()),
+            "next_epoch": 1,
+            "timestamp_ms": TS,
+            "metadata_hex": hex::encode(md.encode().unwrap()),
+            "current_context_hex": hex::encode(transcript::rotate_context(next.0.public_key(), 1)),
+            "next_context_hex": hex::encode(transcript::rotate_accept_context(
+                current.0.key_id(),
+                &[nonce; 16]
+            )),
+            "rotation_hex": hex::encode(&wire),
+        }));
+    }
+
     // Metadata encodings that must be rejected.
     let invalid_metadata: Vec<Value> = [
         ("empty map; empty metadata is zero bytes", "a0"),
@@ -722,6 +771,7 @@ fn generate() -> Value {
         "request_contexts": request_contexts,
         "proofs": proofs,
         "invalid_proofs": invalid,
+        "rotations": rotations,
         "invalid_metadata": invalid_metadata,
     })
 }

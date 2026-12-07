@@ -24,6 +24,8 @@ import initWasm, {
   p384_compress,
   prepare,
   request_context,
+  rotate_accept_context,
+  rotate_context,
 } from "./wasm/knonos_wasm.js";
 import type { Algorithm, SealedSeed, WorkerReply, WorkerRequest } from "./worker.js";
 
@@ -65,6 +67,8 @@ export interface KeyInfo {
   readonly storage: KeyStorage | "mixed";
   readonly publicKey: Uint8Array;
   readonly keyId: Uint8Array;
+  /** Key generation: 0 for a new key, one more after each rotation. */
+  readonly epoch: number;
   readonly deviceId: Uint8Array;
   readonly createdAt: number;
 }
@@ -81,9 +85,12 @@ export interface ProofOptions {
 
 /** The most recent proof, for diagnostics and demos. */
 export interface ProofRecord {
-  readonly kind: ProofKind;
+  readonly kind: ProofKind | "rotate";
   readonly suite: Suite;
-  /** The bytes sent: `envelope || X` for registration, else the envelope. */
+  /**
+   * The bytes sent: `envelope || X` for registration, `current || next ||
+   * X_next` for rotation, else the envelope.
+   */
   readonly bytes: Uint8Array;
   /** Time to build, sign and check the proof, in milliseconds. */
   readonly proveMs: number;
@@ -111,6 +118,15 @@ interface StoredPart {
   publicKey: Uint8Array;
 }
 
+/** A key sent to the server in a rotation whose outcome is not yet known. */
+interface PendingKey {
+  suite: Suite;
+  parts: StoredPart[];
+  publicKey: Uint8Array;
+  epoch: number;
+  createdAt: number;
+}
+
 interface StoredKey {
   rpId: string;
   /** Absent in records written by SDK 0.1, which were all Ed25519. */
@@ -120,6 +136,10 @@ interface StoredKey {
   publicKey: Uint8Array;
   deviceId: Uint8Array;
   createdAt: number;
+  /** Absent before the first rotation; 0. */
+  epoch?: number;
+  /** The next key of a rotation that may or may not have reached the server. */
+  pending?: PendingKey;
   /** SDK 0.1 fields for its single Ed25519 key. */
   storage?: KeyStorage;
   privateKey?: CryptoKey;
@@ -384,6 +404,7 @@ function keyInfo(stored: StoredKey & { suite: Suite; parts: StoredPart[] }): Key
     storage: kinds.size === 1 ? [...kinds][0]! : "mixed",
     publicKey: stored.publicKey,
     keyId: key_id(stored.suite, stored.publicKey),
+    epoch: stored.epoch ?? 0,
     deviceId: stored.deviceId,
     createdAt: stored.createdAt,
   };
@@ -405,6 +426,14 @@ function activeKey(stored: StoredKey & { suite: Suite; parts: StoredPart[] }, wo
 
 async function activate(raw: StoredKey, wasmUrl: string): Promise<ActiveKey> {
   const stored = normalize(raw);
+  return activateParts(stored, wasmUrl);
+}
+
+/** The signer for a key whose parts may be held by a worker. */
+async function activateParts(
+  stored: StoredKey & { suite: Suite; parts: StoredPart[] },
+  wasmUrl: string,
+): Promise<ActiveKey> {
   const wasmParts = stored.parts.filter((p) => p.storage === "wasm");
   if (wasmParts.length === 0) return activeKey(stored, null);
   const worker = await SignerWorker.start(wasmUrl);
@@ -423,6 +452,121 @@ async function activate(raw: StoredKey, wasmUrl: string): Promise<ActiveKey> {
   }
 }
 
+/** The response header a server sets to confirm a rotation: lowercase hex of the new key id. */
+export const KEY_ID_HEADER = "Knonos-Key-Id";
+
+function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
+  return a.length === b.length && a.every((x, i) => x === b[i]);
+}
+
+/**
+ * Reads, changes and writes the stored record in one transaction, so a
+ * concurrent writer cannot be overwritten with a stale copy. `change`
+ * returns the new record, or `undefined` to leave it as it is. Resolves to
+ * whether it wrote.
+ */
+function updateRecord(
+  db: IDBDatabase,
+  rpId: string,
+  change: (r: StoredKey | undefined) => StoredKey | undefined,
+): Promise<boolean> {
+  return new Promise((resolve, reject) => {
+    const t = db.transaction(STORE, "readwrite");
+    const store = t.objectStore(STORE);
+    let wrote = false;
+    const get = store.get(rpId) as IDBRequest<StoredKey | undefined>;
+    get.onsuccess = () => {
+      const updated = change(get.result);
+      if (updated) {
+        store.put(updated);
+        wrote = true;
+      }
+    };
+    t.oncomplete = () => resolve(wrote);
+    t.onerror = () => reject(t.error);
+    t.onabort = () => reject(t.error);
+  });
+}
+
+/** Removes `next` as the pending key, if it still is. */
+async function clearPending(db: IDBDatabase, rpId: string, next: PendingKey): Promise<void> {
+  await updateRecord(db, rpId, (r) => {
+    if (!r?.pending || !sameBytes(r.pending.publicKey, next.publicKey)) return undefined;
+    const { pending: _, ...rest } = r;
+    return rest;
+  });
+}
+
+/** The stored record after a rotation to `next`: SDK 0.1 fields and the pending key removed. */
+function promote(raw: StoredKey, next: PendingKey): StoredKey {
+  return {
+    rpId: raw.rpId,
+    deviceId: raw.deviceId,
+    suite: next.suite,
+    parts: next.parts,
+    publicKey: next.publicKey,
+    epoch: next.epoch,
+    createdAt: next.createdAt,
+  };
+}
+
+/** New key parts for `suite`, in WebCrypto where possible. */
+async function generateParts(
+  suite: Suite,
+  preferWasmSigner: boolean,
+  wasmUrl: string,
+): Promise<{ parts: StoredPart[]; worker: SignerWorker | null }> {
+  let worker: SignerWorker | null = null;
+  const parts: StoredPart[] = [];
+  try {
+    for (const alg of SUITE_PARTS[suite]) {
+      if (!preferWasmSigner && (await webCryptoSupports(alg))) {
+        parts.push(await generateWebCrypto(alg));
+        continue;
+      }
+      worker ??= await SignerWorker.start(wasmUrl);
+      const created = await worker.call({ op: "create", alg });
+      if (!created.publicKey || !created.sealed) throw new Error("worker did not create a key");
+      parts.push({ algorithm: alg, storage: "wasm", sealed: created.sealed, publicKey: created.publicKey });
+    }
+  } catch (e) {
+    worker?.terminate();
+    throw e;
+  }
+  return { parts, worker };
+}
+
+/** Builds, signs and checks one proof; returns the bytes to send. */
+async function signProof(
+  active: ActiveKey,
+  rpId: string,
+  kind: ProofKind | "rotate",
+  options: ProofOptions,
+  context: Uint8Array,
+  timestampMs: number,
+  nonce: Uint8Array,
+): Promise<Uint8Array> {
+  const md = new MetadataBuilder();
+  try {
+    md.origin(location.origin);
+    md.platform("web");
+    md.device_id(active.info.deviceId);
+    md.client_version(SDK_VERSION);
+    if (options.challenge) md.challenge(options.challenge);
+    if (options.siteToken) md.site_token(options.siteToken);
+    for (const [k, v] of Object.entries(options.ext ?? {})) md.ext(k, v);
+    const prepared = prepare(kind, rpId, active.info.suite, active.info.publicKey, timestampMs, nonce, md, context);
+    try {
+      const signature = await active.sign(prepared.transcript());
+      return kind === "register" ? prepared.finish_registration(signature) : prepared.finish(signature);
+    } finally {
+      prepared.free();
+    }
+  } finally {
+    md.free();
+  }
+}
+
 /** A site-scoped Knonos client. */
 export class KnonosClient {
   /** Server time minus local time, learned from `clock_skew` replies. */
@@ -430,6 +574,8 @@ export class KnonosClient {
   /** The most recent proof produced. */
   lastProof: ProofRecord | null = null;
   private creating: Promise<KeyInfo> | null = null;
+  private pending: PendingKey | null = null;
+  private changing = false;
 
   private constructor(
     readonly rpId: string,
@@ -456,7 +602,9 @@ export class KnonosClient {
     const active = stored ? await activate(stored, wasmUrl) : null;
     const suite = options.suite ?? DEFAULT_SUITE;
     if (!Object.hasOwn(SUITE_PARTS, suite)) throw new Error(`unknown suite ${suite}`);
-    return new KnonosClient(rpId, db, options.preferWasmSigner ?? false, wasmUrl, suite, active);
+    const client = new KnonosClient(rpId, db, options.preferWasmSigner ?? false, wasmUrl, suite, active);
+    client.pending = stored?.pending ?? null;
+    return client;
   }
 
   /** The stored key, or `null` before {@link createKey}. */
@@ -476,23 +624,7 @@ export class KnonosClient {
   private async createKeyOnce(): Promise<KeyInfo> {
     if (this.active) throw new Error("a key already exists for this site");
     const suite = this.suite;
-    let worker: SignerWorker | null = null;
-    const parts: StoredPart[] = [];
-    try {
-      for (const alg of SUITE_PARTS[suite]) {
-        if (!this.preferWasmSigner && (await webCryptoSupports(alg))) {
-          parts.push(await generateWebCrypto(alg));
-          continue;
-        }
-        worker ??= await SignerWorker.start(this.wasmUrl);
-        const created = await worker.call({ op: "create", alg });
-        if (!created.publicKey || !created.sealed) throw new Error("worker did not create a key");
-        parts.push({ algorithm: alg, storage: "wasm", sealed: created.sealed, publicKey: created.publicKey });
-      }
-    } catch (e) {
-      worker?.terminate();
-      throw e;
-    }
+    const { parts, worker } = await generateParts(suite, this.preferWasmSigner, this.wasmUrl);
     const stored = {
       rpId: this.rpId,
       suite,
@@ -500,6 +632,7 @@ export class KnonosClient {
       publicKey: concat(parts.map((p) => p.publicKey)),
       deviceId: random(16),
       createdAt: Date.now(),
+      epoch: 0,
     };
     let active: ActiveKey;
     try {
@@ -532,6 +665,7 @@ export class KnonosClient {
     await tx(this.db, "readwrite", (s) => s.delete(this.rpId));
     this.active?.dispose();
     this.active = null;
+    this.pending = null;
   }
 
   /** Builds a proof and returns the bytes to send. */
@@ -544,36 +678,184 @@ export class KnonosClient {
     const active = this.active;
     if (!active) throw new Error("no key for this site; call createKey() first");
     const started = performance.now();
-    const md = new MetadataBuilder();
+    const bytes = await signProof(
+      active,
+      this.rpId,
+      kind,
+      options,
+      context ?? new Uint8Array(0),
+      Date.now() + offsetMs,
+      random(16),
+    );
+    this.lastProof = { kind, suite: active.info.suite, bytes, proveMs: performance.now() - started };
+    return bytes;
+  }
+
+  /** The next key of a rotation whose outcome is unknown, if any. See {@link rotateKey}. */
+  get pendingKey(): { suite: Suite; publicKey: Uint8Array; epoch: number } | null {
+    const p = this.pending;
+    return p ? { suite: p.suite, publicKey: p.publicKey, epoch: p.epoch } : null;
+  }
+
+  /**
+   * Moves this site's account to a new key, possibly of another suite
+   * (`options.suite`, default the client's suite), by posting a rotation
+   * request to `url` in the `knonos` form field. Sites should require a
+   * challenge; pass it in `options.challenge`. `options.currentEpoch` is the
+   * record's epoch as the site reports it, if the site's count may differ
+   * from this browser's.
+   *
+   * The new key is saved as pending before the request is sent, and adopted
+   * only when the server confirms it with the `Knonos-Key-Id` response
+   * header. It is discarded on a definitive rejection (401 or 409). After
+   * any other outcome (a network error, a 5xx, a redirect) only the server
+   * knows which key the account has, so the new key stays pending:
+   * {@link pendingKey} is set, and the site calls {@link adoptPendingKey} if
+   * the account has the new key, or {@link discardPendingKey} if not.
+   */
+  async rotateKey(
+    url: string,
+    options: ProofOptions & { suite?: Suite; currentEpoch?: number } = {},
+  ): Promise<Response> {
+    return this.exclusive(() => this.rotateOnce(url, options));
+  }
+
+  private async rotateOnce(
+    url: string,
+    options: ProofOptions & { suite?: Suite; currentEpoch?: number },
+  ): Promise<Response> {
+    const current = this.active;
+    if (!current) throw new Error("no key for this site; call createKey() first");
+    const suite = options.suite ?? this.suite;
+    if (!Object.hasOwn(SUITE_PARTS, suite)) throw new Error(`unknown suite ${suite}`);
+    const resolved = sameOrigin(url);
+    // Read inside the lock: another tab may have rotated or left a pending key.
+    const raw = await tx(this.db, "readonly", (s) => s.get(this.rpId) as IDBRequest<StoredKey | undefined>);
+    if (!raw) throw new Error("the stored key is gone");
+    if (raw.pending) {
+      this.pending = raw.pending;
+      throw new Error("a rotation is pending; adopt or discard it first");
+    }
+    if (!sameBytes(raw.publicKey, current.info.publicKey)) {
+      throw new Error("the stored key was changed in another tab; open the client again");
+    }
+
+    const { parts, worker } = await generateParts(suite, this.preferWasmSigner, this.wasmUrl);
+    const next: PendingKey = {
+      suite,
+      parts,
+      publicKey: concat(parts.map((p) => p.publicKey)),
+      epoch: (options.currentEpoch ?? raw.epoch ?? 0) + 1,
+      createdAt: Date.now(),
+    };
+    let nextActive: ActiveKey;
     try {
-      md.origin(location.origin);
-      md.platform("web");
-      md.device_id(active.info.deviceId);
-      md.client_version(SDK_VERSION);
-      if (options.challenge) md.challenge(options.challenge);
-      if (options.siteToken) md.site_token(options.siteToken);
-      for (const [k, v] of Object.entries(options.ext ?? {})) md.ext(k, v);
-      const prepared = prepare(
-        kind,
-        this.rpId,
-        active.info.suite,
-        active.info.publicKey,
-        Date.now() + offsetMs,
-        random(16),
-        md,
-        context ?? new Uint8Array(0),
+      nextActive = activeKey({ rpId: this.rpId, deviceId: raw.deviceId, ...next }, worker);
+    } catch (e) {
+      worker?.terminate();
+      throw e;
+    }
+    try {
+      await updateRecord(this.db, this.rpId, (r) =>
+        r && !r.pending && sameBytes(r.publicKey, raw.publicKey) ? { ...r, pending: next } : undefined,
+      ).then((written) => {
+        if (!written) throw new Error("the stored key was changed in another tab; open the client again");
+      });
+    } catch (e) {
+      nextActive.dispose();
+      throw e;
+    }
+
+    let sent = false;
+    let res: Response;
+    try {
+      res = await this.withSkewRetry(async (offset) => {
+        const started = performance.now();
+        const timestamp = Date.now() + offset;
+        const nonce = random(16);
+        const authorise = rotate_context(suite, next.publicKey, next.epoch);
+        const first = await signProof(current, this.rpId, "rotate", options, authorise, timestamp, nonce);
+        const accept = rotate_accept_context(current.info.keyId, nonce);
+        const second = await signProof(nextActive, this.rpId, "rotate", options, accept, timestamp, random(16));
+        const bytes = concat([first, second, next.publicKey]);
+        this.lastProof = { kind: "rotate", suite, bytes, proveMs: performance.now() - started };
+        const form = new URLSearchParams({ knonos: toBase64Url(bytes) });
+        sent = true;
+        return fetch(resolved, {
+          method: "POST",
+          headers: { "Content-Type": "application/x-www-form-urlencoded" },
+          body: form.toString(),
+          credentials: "same-origin",
+        });
+      });
+    } catch (e) {
+      nextActive.dispose();
+      if (sent) this.pending = next; // the server may have it
+      else await clearPending(this.db, this.rpId, next);
+      throw e;
+    }
+
+    const confirmed =
+      res.ok && !res.redirected && res.headers.get(KEY_ID_HEADER)?.toLowerCase() === toHex(nextActive.info.keyId);
+    if (confirmed) {
+      this.active = nextActive;
+      current.dispose();
+      this.pending = null;
+      // If this write fails the record keeps the pending key, and the next
+      // open() offers it through pendingKey.
+      await updateRecord(this.db, this.rpId, (r) =>
+        r?.pending && sameBytes(r.pending.publicKey, next.publicKey) ? promote(r, next) : undefined,
+      ).catch(() => undefined);
+      return res;
+    }
+    nextActive.dispose();
+    if (res.status === 401 || res.status === 409) {
+      await clearPending(this.db, this.rpId, next);
+    } else {
+      this.pending = next;
+    }
+    return res;
+  }
+
+  /** Switches to the pending key of an interrupted rotation. */
+  async adoptPendingKey(): Promise<KeyInfo> {
+    return this.exclusive(async () => {
+      const raw = await tx(this.db, "readonly", (s) => s.get(this.rpId) as IDBRequest<StoredKey | undefined>);
+      const next = raw?.pending;
+      if (!raw || !next) throw new Error("no pending key");
+      const active = await activate(promote(raw, next), this.wasmUrl);
+      const written = await updateRecord(this.db, this.rpId, (r) =>
+        r?.pending && sameBytes(r.pending.publicKey, next.publicKey) ? promote(r, next) : undefined,
       );
-      try {
-        const signature = await active.sign(prepared.transcript());
-        const bytes =
-          kind === "register" ? prepared.finish_registration(signature) : prepared.finish(signature);
-        this.lastProof = { kind, suite: active.info.suite, bytes, proveMs: performance.now() - started };
-        return bytes;
-      } finally {
-        prepared.free();
+      if (!written) {
+        active.dispose();
+        throw new Error("the stored key was changed in another tab; open the client again");
       }
+      this.active?.dispose();
+      this.active = active;
+      this.pending = null;
+      return active.info;
+    });
+  }
+
+  /** Forgets the pending key of an interrupted rotation. */
+  async discardPendingKey(): Promise<void> {
+    return this.exclusive(async () => {
+      const raw = await tx(this.db, "readonly", (s) => s.get(this.rpId) as IDBRequest<StoredKey | undefined>);
+      if (raw?.pending) await clearPending(this.db, this.rpId, raw.pending);
+      this.pending = null;
+    });
+  }
+
+  /** Runs `fn` alone: one key change at a time in this tab and, where supported, across tabs. */
+  private async exclusive<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.changing) throw new Error("a key change is already in progress");
+    this.changing = true;
+    try {
+      const locks = (navigator as Navigator & { locks?: LockManager }).locks;
+      return locks ? await locks.request(`knonos-key:${this.rpId}`, fn) : await fn();
     } finally {
-      md.free();
+      this.changing = false;
     }
   }
 

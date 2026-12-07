@@ -55,6 +55,7 @@ function renderKey() {
   $("create-key").hidden = !!k;
   $("prefer-wasm").parentElement.hidden = !!k;
   $("suite-pick").hidden = !!k;
+  $("pending-row").hidden = !client.pendingKey;
   $("forget-key").hidden = !k;
   for (const id of ["register", "login"]) $(id).disabled = !k;
   $("send").disabled = !k;
@@ -97,7 +98,10 @@ async function forgetKey() {
 
 // ---- account ----------------------------------------------------------------
 
+let currentAccount = null;
+
 function showAccount(account) {
+  currentAccount = account;
   $("signed-out").hidden = !!account;
   $("signed-in").hidden = !account;
   if (!account) return;
@@ -153,6 +157,39 @@ async function authenticate(kind) {
   } catch (e) {
     status(el, `Failed: ${e.message ?? e}`, "bad");
   } finally {
+    renderKey();
+    refreshLog();
+  }
+}
+
+async function rotateKey() {
+  const el = $("account-status");
+  const suite = $("rotate-suite").value;
+  $("rotate").disabled = true;
+  try {
+    const started = performance.now();
+    // Rotation hands the account to a new key, so the server requires a challenge.
+    const res = await client.rotateKey("/api/rotate", {
+      suite,
+      challenge: await getChallenge(),
+      // The server's count of key generations is authoritative.
+      ...(currentAccount ? { currentEpoch: currentAccount.epoch } : {}),
+    });
+    const total = performance.now() - started;
+    const body = await res.json().catch(() => ({}));
+    if (client.pendingKey) {
+      status(el, `Server answered ${res.status}; the outcome is unknown, so the new key is kept as pending.`, "warn");
+    } else if (res.ok) {
+      showAccount(body.account);
+      showProof(body.proof, total);
+      status(el, `Account moved to a new ${SUITES[suite].label} key (epoch ${body.account.epoch}). The old key no longer signs in.`, "ok");
+    } else {
+      status(el, `Server answered ${res.status} ${body.error ?? ""}; the old key is kept.`, "bad");
+    }
+  } catch (e) {
+    status(el, `Failed: ${e.message ?? e}`, "bad");
+  } finally {
+    $("rotate").disabled = false;
     renderKey();
     refreshLog();
   }
@@ -237,17 +274,37 @@ const HEADER = [
   ["mlen", "Metadata length", 2],
 ];
 
-/** Splits an envelope (followed, for registration, by the public key) into labelled fields. */
-function segments(bytes, isRegistration) {
-  const suite = SUITES[SUITE_BY_BYTE[bytes[0]]];
-  const mlen = (bytes[42] << 8) | bytes[43];
-  const fields = [...HEADER, ["md", "Metadata (CBOR)", mlen], ...suite.proof];
-  if (isRegistration) fields.push(...suite.key);
+/** Labels the fields of the envelope at `at`; returns them, its suite and where it ends. */
+function envelopeAt(bytes, at, prefix) {
+  const suite = SUITES[SUITE_BY_BYTE[bytes[at]]];
+  const mlen = (bytes[at + 42] << 8) | bytes[at + 43];
   const segs = [];
-  let at = 0;
-  for (const [cls, label, n] of fields) {
-    segs.push([cls, label, bytes.subarray(at, at + n)]);
+  for (const [cls, label, n] of [...HEADER, ["md", "Metadata (CBOR)", mlen], ...suite.proof]) {
+    segs.push([cls, prefix + label, bytes.subarray(at, at + n)]);
     at += n;
+  }
+  return { segs, suite, end: at };
+}
+
+/**
+ * Splits what was sent into labelled fields: an envelope; for registration
+ * followed by the public key; for rotation the current key's envelope, the
+ * next key's envelope and the next public key.
+ */
+function segments(bytes, kind) {
+  const first = envelopeAt(bytes, 0, kind === "rotate" ? "Current key: " : "");
+  const segs = first.segs;
+  let { suite, end } = first;
+  if (kind === "rotate") {
+    const second = envelopeAt(bytes, end, "Next key: ");
+    segs.push(...second.segs);
+    ({ suite, end } = second);
+  }
+  if (kind === "register" || kind === "rotate") {
+    for (const [cls, label, n] of suite.key) {
+      segs.push([cls, (kind === "rotate" ? "Next key: " : "") + label, bytes.subarray(end, end + n)]);
+      end += n;
+    }
   }
   return segs;
 }
@@ -265,7 +322,7 @@ function showProof(proof, totalMs) {
   const legend = $("legend");
   dump.replaceChildren();
   legend.replaceChildren();
-  for (const [cls, label, bytes] of segments(rec.bytes, rec.kind === "register")) {
+  for (const [cls, label, bytes] of segments(rec.bytes, rec.kind)) {
     if (bytes.length === 0) continue;
     const span = document.createElement("span");
     span.className = `seg ${cls}`;
@@ -368,6 +425,17 @@ async function start() {
   $("register").addEventListener("click", () => authenticate("register"));
   $("login").addEventListener("click", () => authenticate("authenticate"));
   $("logout").addEventListener("click", logout);
+  $("rotate").addEventListener("click", rotateKey);
+  $("adopt-key").addEventListener("click", async () => {
+    await client.adoptPendingKey();
+    renderKey();
+    status($("account-status"), "Now using the new key. Sign in to check.", "");
+  });
+  $("discard-key").addEventListener("click", async () => {
+    await client.discardPendingKey();
+    renderKey();
+    status($("account-status"), "Kept the old key; the new one is forgotten.", "");
+  });
   $("send").addEventListener("click", sendTransfer);
   $("replay").addEventListener("click", () => resend(false));
   $("tamper").addEventListener("click", () => resend(true));

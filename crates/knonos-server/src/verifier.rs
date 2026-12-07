@@ -4,9 +4,11 @@ use core::{fmt, future::Future};
 
 use knonos_core::{
     Error,
-    envelope::{Envelope, ProofType, Registration, Suite},
+    envelope::{Envelope, ProofType, Registration, RotationRequest, Suite},
     identity::{KeyId, PublicKey, RpId},
-    verify::{Verified, VerifyInput, verify, verify_registration, verify_unknown_key},
+    verify::{
+        Verified, VerifyInput, verify, verify_registration, verify_rotation, verify_unknown_key,
+    },
 };
 
 use crate::{
@@ -96,6 +98,38 @@ pub struct Accepted {
     pub verified: Verified,
     /// Whether freshness came from a server challenge.
     pub challenged: bool,
+}
+
+/// A rotation that passed every check, including the replay cache. The
+/// caller replaces the record for `current.public_key` with
+/// `next.public_key` at `next_epoch`, after checking that no other record
+/// already has the next key.
+#[derive(Debug, Clone)]
+pub struct Rotated {
+    /// The current key's proof.
+    pub current: Accepted,
+    /// The next key's proof; `next.public_key` is the key to store.
+    pub next: Accepted,
+    /// The record's new generation: the stored epoch plus one.
+    pub next_epoch: u32,
+}
+
+impl Rotated {
+    /// The value for the `Knonos-Key-Id` response header: lowercase hex of
+    /// the next key's identifier.
+    #[must_use]
+    pub fn key_id_header(&self) -> String {
+        use core::fmt::Write as _;
+        self.next
+            .verified
+            .key_id
+            .0
+            .iter()
+            .fold(String::with_capacity(32), |mut s, b| {
+                let _ = write!(s, "{b:02x}");
+                s
+            })
+    }
 }
 
 /// The verifier for one relying party.
@@ -197,11 +231,13 @@ impl<C: ReplayCache> Verifier<C> {
         })
     }
 
-    /// Checks an authentication, request or rotation proof.
+    /// Checks an authentication or request proof.
     ///
     /// `context` is what the server computed itself: empty for
     /// authentication, the request context for request proofs. `lookup`
-    /// returns the stored public key for a key identifier.
+    /// returns the stored public key for a key identifier. Rotation proofs
+    /// are refused here; use [`Verifier::rotate`], which also checks the
+    /// next key's proof of possession.
     ///
     /// # Errors
     ///
@@ -221,7 +257,7 @@ impl<C: ReplayCache> Verifier<C> {
     {
         // 1. Parse.
         let env = Envelope::decode(wire).map_err(|e| reject(Reason::Malformed(e)))?;
-        if env.kind() != kind {
+        if env.kind() != kind || kind == ProofType::Rotate {
             return Err(reject(Reason::WrongType));
         }
         self.check_suite(env.suite())?;
@@ -249,6 +285,79 @@ impl<C: ReplayCache> Verifier<C> {
             public_key,
             verified,
             challenged,
+        })
+    }
+
+    /// Checks a rotation request (`current || next || X_next`).
+    ///
+    /// Every rotation brings a fresh next `key_id`, so per-key replay quotas
+    /// do not bound it: rate-limit rotation per account, as for
+    /// registration.
+    ///
+    /// `lookup` returns the stored key and epoch for the current key's
+    /// identifier. The suite policy applies to both the current and the
+    /// next key, so a record cannot rotate to a suite this verifier refuses.
+    /// Rotation is a sensitive action: prefer [`Freshness::Challenge`].
+    ///
+    /// # Errors
+    ///
+    /// A [`Rejection`]; see its documentation for what to show the client.
+    pub async fn rotate<F, Fut>(
+        &self,
+        wire: &[u8],
+        now_ms: u64,
+        freshness: Freshness,
+        lookup: F,
+    ) -> Result<Rotated, Rejection>
+    where
+        F: FnOnce(KeyId) -> Fut,
+        Fut: Future<Output = Option<(PublicKey, u32)>>,
+    {
+        let req = RotationRequest::decode(wire).map_err(|e| reject(Reason::Malformed(e)))?;
+        let (current, next) = (req.current(), req.next());
+        self.check_suite(current.suite())?;
+        self.check_suite(next.suite())?;
+        let (max_skew_ms, current_challenged, current_expiry) =
+            self.freshness(current, now_ms, freshness)?;
+        let (_, next_challenged, next_expiry) = self.freshness(next, now_ms, freshness)?;
+        let input = VerifyInput {
+            max_skew_ms,
+            ..VerifyInput::new(&self.rp_id, ProofType::Rotate, now_ms)
+        };
+        let Some((public_key, epoch)) = lookup(current.key_id()).await else {
+            // Hash a context of the same size as a hit would.
+            let context = knonos_core::transcript::rotate_context(req.next_public_key(), 1);
+            let _ = verify_unknown_key(
+                current,
+                &VerifyInput {
+                    context: &context,
+                    ..input
+                },
+            );
+            return Err(reject(Reason::UnknownKey));
+        };
+        let next_epoch = epoch
+            .checked_add(1)
+            .ok_or(reject(Reason::Proof(Error::InvalidContext)))?;
+        let verified = verify_rotation(&req, &public_key, next_epoch, &input)
+            .map_err(|e| reject(Reason::Proof(e)))?;
+        self.remember(&verified.current, current_expiry, now_ms)
+            .await?;
+        self.remember(&verified.next, next_expiry, now_ms).await?;
+        Ok(Rotated {
+            current: Accepted {
+                envelope: current.clone(),
+                public_key,
+                verified: verified.current,
+                challenged: current_challenged,
+            },
+            next: Accepted {
+                envelope: next.clone(),
+                public_key: req.next_public_key().clone(),
+                verified: verified.next,
+                challenged: next_challenged,
+            },
+            next_epoch,
         })
     }
 

@@ -15,6 +15,10 @@
 //!
 //! A registration request is an envelope of type register followed by the
 //! public key being registered, whose length the envelope's suite fixes.
+//!
+//! A rotation request is two envelopes of type rotate followed by the next
+//! public key: the current key's proof, the next key's proof, then `X_next`,
+//! whose length the second envelope's suite fixes.
 
 use alloc::vec::Vec;
 
@@ -36,6 +40,8 @@ pub const MIN_ENVELOPE_LEN: usize = HEADER_LEN + Suite::Ed25519.proof_len();
 pub const MAX_ENVELOPE_LEN: usize = HEADER_LEN + MAX_METADATA_LEN + MAX_PROOF_LEN;
 /// Length of the longest possible registration request of any suite.
 pub const MAX_REGISTRATION_LEN: usize = MAX_ENVELOPE_LEN + MAX_PUBLIC_KEY_LEN;
+/// Length of the longest possible rotation request of any suites.
+pub const MAX_ROTATION_LEN: usize = 2 * MAX_ENVELOPE_LEN + MAX_PUBLIC_KEY_LEN;
 
 /// Length of a P-384 public key: a compressed SEC1 point.
 pub const P384_PUBLIC_KEY_LEN: usize = 49;
@@ -368,6 +374,88 @@ impl Registration {
         Ok(Self {
             public_key,
             envelope,
+        })
+    }
+}
+
+/// A rotation request: the current key authorises the next key, and the
+/// next key proves possession, bound to the current key's proof.
+///
+/// The current key's envelope carries the context
+/// [`rotate_context`](crate::transcript::rotate_context)`(X_next, epoch_next)`
+/// and the next key's envelope carries
+/// [`rotate_accept_context`](crate::transcript::rotate_accept_context)`(current
+/// key_id, current nonce)`. Neither context is transmitted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RotationRequest {
+    pub(crate) current: Envelope,
+    pub(crate) next: Envelope,
+    pub(crate) next_public_key: PublicKey,
+}
+
+impl RotationRequest {
+    /// The current key's rotate proof.
+    #[must_use]
+    pub fn current(&self) -> &Envelope {
+        &self.current
+    }
+
+    /// The next key's rotate proof.
+    #[must_use]
+    pub fn next(&self) -> &Envelope {
+        &self.next
+    }
+
+    /// The key the record moves to; possibly of another suite.
+    #[must_use]
+    pub fn next_public_key(&self) -> &PublicKey {
+        &self.next_public_key
+    }
+
+    /// Serialises as `current || next || X_next`.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let key = self.next_public_key.as_bytes();
+        let mut out =
+            Vec::with_capacity(self.current.encoded_len() + self.next.encoded_len() + key.len());
+        self.current.encode_into(&mut out);
+        self.next.encode_into(&mut out);
+        out.extend_from_slice(key);
+        out
+    }
+
+    /// Parses a rotation request.
+    ///
+    /// # Errors
+    ///
+    /// Any [`Envelope::decode`] error, [`Error::UnexpectedType`] unless both
+    /// envelopes are of type rotate, [`Error::Truncated`] or
+    /// [`Error::TrailingBytes`] if the key is not exactly the next suite's
+    /// key length, [`Error::InvalidPublicKey`] or [`Error::WeakPublicKey`]
+    /// for a bad key, and [`Error::KeyIdMismatch`] if the next envelope's
+    /// key identifier is not the next key's.
+    pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
+        let (current, a) = Envelope::decode_prefix(bytes)?;
+        let (next, b) = Envelope::decode_prefix(&bytes[a..])?;
+        if current.kind != ProofType::Rotate || next.kind != ProofType::Rotate {
+            return Err(Error::UnexpectedType);
+        }
+        let key = &bytes[a + b..];
+        let want = next.suite.public_key_len();
+        if key.len() < want {
+            return Err(Error::Truncated);
+        }
+        if key.len() > want {
+            return Err(Error::TrailingBytes);
+        }
+        let next_public_key = PublicKey::from_bytes(next.suite, key)?;
+        if next.key_id != next_public_key.key_id() {
+            return Err(Error::KeyIdMismatch);
+        }
+        Ok(Self {
+            current,
+            next,
+            next_public_key,
         })
     }
 }

@@ -16,7 +16,7 @@ use signature::Verifier as _;
 
 use crate::{
     DEFAULT_MAX_SKEW_MS, Error,
-    envelope::{Envelope, P384_SIGNATURE_LEN, ProofType, Registration, Suite},
+    envelope::{Envelope, P384_SIGNATURE_LEN, ProofType, Registration, RotationRequest, Suite},
     identity::{Inner, KeyId, PublicKey, RpId},
     transcript::{self, TranscriptFields},
 };
@@ -279,6 +279,66 @@ pub fn verify_registration(
     let verified = verify(&registration.envelope, &registration.public_key, input)?;
     registration.public_key.check_prime_order()?;
     Ok(verified)
+}
+
+/// Both halves of a verified rotation. The caller must insert both replay
+/// keys, atomically, before replacing the record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use = "insert both replay keys into the replay cache before replacing the record"]
+pub struct VerifiedRotation {
+    /// The current key's proof.
+    pub current: Verified,
+    /// The next key's proof.
+    pub next: Verified,
+}
+
+/// Verifies a rotation request against the stored `current_key`, for the
+/// record's next generation `next_epoch` (the stored epoch plus one).
+///
+/// Checks the current key's proof over
+/// `rotate_context(X_next, next_epoch)`, the next key's proof over
+/// `rotate_accept_context(current key_id, current nonce)`, that the next
+/// key differs from the current one, and that an Ed25519 next key has
+/// prime order. `input.kind` must be [`ProofType::Rotate`] and
+/// `input.context` is ignored. The verifier must also apply its suite
+/// policy to the next key's suite.
+///
+/// # Errors
+///
+/// As for [`verify`], for either proof, plus [`Error::WeakPublicKey`], and
+/// [`Error::InvalidContext`] if the next key is the current key.
+pub fn verify_rotation(
+    request: &RotationRequest,
+    current_key: &PublicKey,
+    next_epoch: u32,
+    input: &VerifyInput<'_>,
+) -> Result<VerifiedRotation, Error> {
+    if input.kind != ProofType::Rotate {
+        return Err(Error::UnexpectedType);
+    }
+    let authorise = transcript::rotate_context(&request.next_public_key, next_epoch);
+    let current = verify(
+        &request.current,
+        current_key,
+        &VerifyInput {
+            context: &authorise,
+            ..*input
+        },
+    )?;
+    if request.next_public_key == *current_key {
+        return Err(Error::InvalidContext);
+    }
+    let accept = transcript::rotate_accept_context(request.current.key_id, &request.current.nonce);
+    let next = verify(
+        &request.next,
+        &request.next_public_key,
+        &VerifyInput {
+            context: &accept,
+            ..*input
+        },
+    )?;
+    request.next_public_key.check_prime_order()?;
+    Ok(VerifiedRotation { current, next })
 }
 
 /// Does the work of [`verify`] for an envelope whose `key_id` has no record,

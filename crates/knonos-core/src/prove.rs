@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 
 use crate::{
     Error, Signer,
-    envelope::{Envelope, ProofType, Registration, Suite},
+    envelope::{Envelope, ProofType, Registration, RotationRequest, Suite},
     identity::{PublicKey, RpId},
     metadata::Metadata,
     transcript::{self, TranscriptFields},
@@ -202,6 +202,47 @@ pub fn register<S: Signer + ?Sized>(
     Ok(Registration {
         public_key: signer.public_key().clone(),
         envelope,
+    })
+}
+
+/// Produces a rotation request moving `current`'s record to `next`'s key
+/// at generation `next_epoch`. The next key may be of another suite.
+///
+/// `input.kind` and `input.context` are ignored. Both proofs use
+/// `input`'s timestamp, nonce and metadata; the nonce is used once with
+/// each key.
+///
+/// # Errors
+///
+/// As for [`prove`].
+pub fn rotate<S: Signer + ?Sized, N: Signer + ?Sized>(
+    current: &S,
+    next: &N,
+    next_epoch: u32,
+    input: &ProofInput<'_>,
+) -> Result<RotationRequest, Error> {
+    let authorise = transcript::rotate_context(next.public_key(), next_epoch);
+    let current_env = prove(
+        current,
+        &ProofInput {
+            kind: ProofType::Rotate,
+            context: &authorise,
+            ..*input
+        },
+    )?;
+    let accept = transcript::rotate_accept_context(current_env.key_id, &current_env.nonce);
+    let next_env = prove(
+        next,
+        &ProofInput {
+            kind: ProofType::Rotate,
+            context: &accept,
+            ..*input
+        },
+    )?;
+    Ok(RotationRequest {
+        current: current_env,
+        next: next_env,
+        next_public_key: next.public_key().clone(),
     })
 }
 

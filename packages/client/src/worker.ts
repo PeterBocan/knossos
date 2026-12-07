@@ -100,9 +100,11 @@ async function handle(msg: WorkerRequest): Promise<WorkerReply> {
       const key = keys.get(msg.alg);
       if (!key) throw new Error(`no ${msg.alg} key loaded`);
       const entropy = crypto.getRandomValues(new Uint8Array(32));
-      const signature = key.sign(msg.transcript, entropy);
-      entropy.fill(0);
-      return { id: msg.id, ok: true, signature };
+      try {
+        return { id: msg.id, ok: true, signature: key.sign(msg.transcript, entropy) };
+      } finally {
+        entropy.fill(0);
+      }
     }
   }
 }

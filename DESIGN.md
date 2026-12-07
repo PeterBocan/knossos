@@ -533,9 +533,14 @@ compromised keys, algorithms) is handled at the site-key level.
 - **Several devices.** Devices sharing the root produce the same site key and
   are told apart by `device_id`. In site-scoped mode an authenticated session
   can register an additional key; each costs one more 77-byte record.
-- **Key rotation.** A `type = 0x04` proof under the current key, in challenge
-  mode, carries the next public key derived with `epoch + 1`. The server
-  replaces the record.
+- **Key rotation.** One request, in challenge mode, carries two `type = 0x04`
+  proofs and the next public key: the current key authorises the next key,
+  suite and `epoch + 1`, and the next key proves possession, bound to the
+  current key's identifier and nonce so it cannot be attached to another
+  record's rotation. The server applies its suite policy to both keys, then
+  replaces the record (spec section 6.5). A rotation from Ed25519 to the
+  hybrid suite is about 4.2 kB. The browser SDK keeps the next key as pending
+  until the server answers.
 - **Revocation.** The site deletes the record. The user can do this from any
   authenticated session.
 - **Algorithm agility.** The suite byte selects the proof system, and the

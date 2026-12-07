@@ -391,3 +391,139 @@ fn suite_mismatch_costs_a_verification() {
     // Same order of magnitude; before the fix the mismatch was ~1000x faster.
     assert!(mismatch * 4 > unknown, "{mismatch:?} vs {unknown:?}");
 }
+
+mod rotation {
+    use super::*;
+    use knonos_core::{envelope::RotationRequest, prove::rotate, verify::verify_rotation};
+
+    fn request(current: &SiteKey, next: &SiteKey, epoch: u32, nonce: u8) -> RotationRequest {
+        let rp_id = rp();
+        let md = Metadata::default();
+        let mut i = input(&rp_id, ProofType::Rotate, &md, &[]);
+        i.nonce = [nonce; 16];
+        rotate(
+            &Fixed(current_clone(current)),
+            &Fixed(current_clone(next)),
+            epoch,
+            &i,
+        )
+        .unwrap()
+    }
+
+    fn current_clone(k: &SiteKey) -> SiteKey {
+        SiteKey::from_seed(k.suite(), k.expose_seed())
+    }
+
+    fn vi(rp_id: &knonos_core::identity::RpId) -> VerifyInput<'_> {
+        VerifyInput::new(rp_id, ProofType::Rotate, NOW)
+    }
+
+    #[test]
+    fn every_suite_to_every_suite() {
+        let rp_id = rp();
+        for from in Suite::ALL {
+            for to in Suite::ALL {
+                let current = site(from, 0x42);
+                let next = RootSecret::from_bytes([0x42; 32]).derive_site_key(to, &rp_id, 1);
+                let wire = request(&current, &next, 1, 7).encode();
+                let parsed = RotationRequest::decode(&wire).unwrap();
+                assert_eq!(parsed.next_public_key(), next.public_key());
+                let v = verify_rotation(&parsed, current.public_key(), 1, &vi(&rp_id)).unwrap();
+                assert_eq!(v.current.key_id, current.key_id());
+                assert_eq!(v.next.key_id, next.key_id());
+                assert_ne!(v.current.replay_key(), v.next.replay_key());
+            }
+        }
+    }
+
+    #[test]
+    fn epoch_is_bound() {
+        let rp_id = rp();
+        let current = site(Suite::Ed25519, 0x42);
+        let next = site(Suite::P384MlDsa44, 0x43);
+        let req = request(&current, &next, 1, 7);
+        assert_eq!(
+            verify_rotation(&req, current.public_key(), 2, &vi(&rp_id)),
+            Err(Error::InvalidProof)
+        );
+    }
+
+    /// An attacker who captures a victim's rotation cannot point their own
+    /// record at the victim's next key: the next key's proof names the
+    /// victim's key_id and nonce.
+    #[test]
+    fn next_proof_cannot_be_reused_by_another_record() {
+        let rp_id = rp();
+        let victim = site(Suite::Ed25519, 0x42);
+        let victim_next = site(Suite::P384MlDsa44, 0x43);
+        let attacker = site(Suite::Ed25519, 0x99);
+        let victims = request(&victim, &victim_next, 1, 7);
+        // The attacker authorises the victim's next key with their own key
+        // and the same nonce, then attaches the victim's next-key proof.
+        let attackers = request(&attacker, &victim_next, 1, 7);
+        let mut wire = attackers.current().encode();
+        wire.extend_from_slice(&victims.next().encode());
+        wire.extend_from_slice(victim_next.public_key().as_bytes());
+        let forged = RotationRequest::decode(&wire).unwrap();
+        assert_eq!(
+            verify_rotation(&forged, attacker.public_key(), 1, &vi(&rp_id)),
+            Err(Error::InvalidProof)
+        );
+    }
+
+    #[test]
+    fn next_key_must_differ_and_match_its_envelope() {
+        let rp_id = rp();
+        let current = site(Suite::EcdsaP384, 0x42);
+        let same = request(&current, &current, 1, 7);
+        assert_eq!(
+            verify_rotation(&same, current.public_key(), 1, &vi(&rp_id)),
+            Err(Error::InvalidContext)
+        );
+        // The trailing key must be the one the next envelope names.
+        let next = site(Suite::EcdsaP384, 0x43);
+        let other = site(Suite::EcdsaP384, 0x44);
+        let req = request(&current, &next, 1, 7);
+        let mut wire = req.current().encode();
+        wire.extend_from_slice(&req.next().encode());
+        wire.extend_from_slice(other.public_key().as_bytes());
+        assert_eq!(RotationRequest::decode(&wire), Err(Error::KeyIdMismatch));
+    }
+
+    #[test]
+    fn lengths_and_types_are_exact() {
+        let current = site(Suite::Ed25519, 0x42);
+        let next = site(Suite::P384MlDsa44, 0x43);
+        let wire = request(&current, &next, 1, 7).encode();
+        assert_eq!(
+            RotationRequest::decode(&wire[..wire.len() - 1]),
+            Err(Error::Truncated)
+        );
+        let mut long = wire.clone();
+        long.push(0);
+        assert_eq!(RotationRequest::decode(&long), Err(Error::TrailingBytes));
+        // An authenticate envelope in first place is refused.
+        let rp_id = rp();
+        let md = Metadata::default();
+        let auth = prove(&current, &input(&rp_id, ProofType::Authenticate, &md, &[])).unwrap();
+        let req = request(&current, &next, 1, 7);
+        let mut w = auth.encode();
+        w.extend_from_slice(&req.next().encode());
+        w.extend_from_slice(next.public_key().as_bytes());
+        assert_eq!(RotationRequest::decode(&w), Err(Error::UnexpectedType));
+    }
+
+    #[test]
+    fn contexts_are_not_interchangeable() {
+        // A current-key proof made over an accept context is refused.
+        use knonos_core::transcript::{check_context, rotate_accept_context};
+        let ctx = rotate_accept_context(site(Suite::Ed25519, 1).key_id(), &[0; 16]);
+        assert_eq!(check_context(ProofType::Rotate, &ctx), Ok(()));
+        let mut bad = ctx.clone();
+        bad[16] = 2;
+        assert_eq!(
+            check_context(ProofType::Rotate, &bad),
+            Err(Error::InvalidContext)
+        );
+    }
+}

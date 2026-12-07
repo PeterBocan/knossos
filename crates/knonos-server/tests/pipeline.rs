@@ -524,3 +524,130 @@ async fn stored_suite_must_match_envelope() {
         Rejection::InvalidProof(Reason::Proof(knonos_core::Error::SuiteMismatch))
     );
 }
+
+fn rotation(current: &SiteKey, next: &SiteKey, next_epoch: u32, md: &Metadata) -> Vec<u8> {
+    let rp_id = rp();
+    knonos_core::prove::rotate(
+        current,
+        next,
+        next_epoch,
+        &ProofInput {
+            rp_id: &rp_id,
+            kind: ProofType::Rotate,
+            timestamp_ms: NOW,
+            nonce: [5; 16],
+            metadata: md,
+            context: &[],
+        },
+    )
+    .unwrap()
+    .encode()
+}
+
+#[tokio::test]
+async fn rotation_to_the_hybrid_suite() {
+    let v = verifier();
+    let current = site_key_for(Suite::Ed25519);
+    let next = RootSecret::from_bytes([0x42; 32]).derive_site_key(Suite::P384MlDsa44, &rp(), 1);
+    let md = Metadata {
+        challenge: Some(v.issue_challenge(NOW).to_vec()),
+        ..Metadata::default()
+    };
+    let wire = rotation(&current, &next, 1, &md);
+    let pk = current.public_key().clone();
+    let record = |id| {
+        let found = (id == pk.key_id()).then(|| (pk.clone(), 0));
+        async move { found }
+    };
+    let rotated = v
+        .rotate(&wire, NOW, Freshness::Challenge, record)
+        .await
+        .unwrap();
+    assert_eq!(&rotated.next.public_key, next.public_key());
+    assert_eq!(rotated.next_epoch, 1);
+    assert!(rotated.current.challenged && rotated.next.challenged);
+    assert_eq!(
+        v.rotate(&wire, NOW, Freshness::Challenge, record)
+            .await
+            .unwrap_err(),
+        Rejection::InvalidProof(Reason::Replay)
+    );
+}
+
+#[tokio::test]
+async fn rotation_checks_epoch_key_and_policy() {
+    let current = site_key_for(Suite::Ed25519);
+    let next = site_key_for(Suite::EcdsaP384);
+    let md = Metadata::default();
+    let wire = rotation(&current, &next, 1, &md);
+    let pk = current.public_key().clone();
+
+    // The stored epoch is 3, so the next must be 4, not 1.
+    let v = verifier();
+    let err = v
+        .rotate(&wire, NOW, Freshness::Timestamp, |_| {
+            let r = Some((pk.clone(), 3));
+            async move { r }
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err,
+        Rejection::InvalidProof(Reason::Proof(knonos_core::Error::InvalidProof))
+    );
+
+    // Unknown current key.
+    let err = v
+        .rotate(&wire, NOW, Freshness::Timestamp, |_| async { None })
+        .await
+        .unwrap_err();
+    assert_eq!(err, Rejection::InvalidProof(Reason::UnknownKey));
+
+    // The suite policy applies to the next key too.
+    let strict = verifier().with_suites(&[Suite::Ed25519, Suite::P384MlDsa44]);
+    let err = strict
+        .rotate(&wire, NOW, Freshness::Timestamp, |_| {
+            let r = Some((pk.clone(), 0));
+            async move { r }
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err,
+        Rejection::InvalidProof(Reason::Suite(Suite::EcdsaP384))
+    );
+
+    // Challenge mode refuses a rotation without challenges.
+    let err = verifier()
+        .rotate(&wire, NOW, Freshness::Challenge, |_| {
+            let r = Some((pk.clone(), 0));
+            async move { r }
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err, Rejection::InvalidProof(Reason::Challenge));
+}
+
+/// A rotate proof is never accepted through `verify`: that would skip the
+/// next key's proof of possession.
+#[tokio::test]
+async fn rotate_proofs_only_through_rotate() {
+    let v = verifier();
+    let key = site_key();
+    let next = site_key_for(Suite::P384MlDsa44);
+    let ctx = knonos_core::transcript::rotate_context(next.public_key(), 1);
+    let wire = proof(&key, ProofType::Rotate, NOW, 9, &Metadata::default(), &ctx);
+    let pk = key.public_key().clone();
+    let err = v
+        .verify(
+            &wire,
+            ProofType::Rotate,
+            &ctx,
+            NOW,
+            Freshness::Timestamp,
+            |_| found(pk.clone()),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err, Rejection::InvalidProof(Reason::WrongType));
+}

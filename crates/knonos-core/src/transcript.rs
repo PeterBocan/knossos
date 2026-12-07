@@ -21,7 +21,7 @@ use sha2::{Digest, Sha256};
 use crate::{
     Error,
     envelope::{ProofType, Suite},
-    identity::{PublicKey, RpId},
+    identity::{KeyId, PublicKey, RpId},
 };
 
 /// Domain-separation prefix of every transcript, followed by a zero byte.
@@ -141,9 +141,13 @@ pub fn request_context(
     Ok(h.finalize().into())
 }
 
+/// Length of the context the next key signs in a rotation request.
+pub const ROTATE_ACCEPT_CONTEXT_LEN: usize = ROTATE_TAG.len() + 1 + 16 + 16;
+
 /// Checks that `context` has the form `kind` requires: empty for register
-/// and authenticate, 32 bytes for request, and a rotate context (with a
-/// known suite and a key of that suite's length) for rotate.
+/// and authenticate, 32 bytes for request, and for rotate either a rotate
+/// context (with a known suite and a key of that suite's length) or a
+/// rotate-accept context.
 ///
 /// # Errors
 ///
@@ -156,9 +160,12 @@ pub fn check_context(kind: ProofType, context: &[u8]) -> Result<(), Error> {
             let at = ROTATE_TAG.len();
             context.len() > at + 1
                 && context.starts_with(ROTATE_TAG)
-                && context[at] == 0
-                && Suite::from_byte(context[at + 1])
-                    .is_ok_and(|next| context.len() == rotate_context_len(next))
+                && match context[at] {
+                    0 => Suite::from_byte(context[at + 1])
+                        .is_ok_and(|next| context.len() == rotate_context_len(next)),
+                    1 => context.len() == ROTATE_ACCEPT_CONTEXT_LEN,
+                    _ => false,
+                }
         }
     };
     if ok {
@@ -189,5 +196,22 @@ pub fn rotate_context(next_public_key: &PublicKey, next_epoch: u32) -> Vec<u8> {
     c.push(next_public_key.suite().to_byte());
     c.extend_from_slice(next_public_key.as_bytes());
     c.extend_from_slice(&next_epoch.to_be_bytes());
+    c
+}
+
+/// The context the next key signs in a rotation request: binds the
+/// current key's identifier and the nonce of its rotate proof, so the
+/// next key's proof cannot be attached to anyone else's rotation.
+///
+/// ```text
+/// ROTATE_TAG || 0x01 || current_key_id || current_nonce
+/// ```
+#[must_use]
+pub fn rotate_accept_context(current_key_id: KeyId, current_nonce: &[u8; 16]) -> Vec<u8> {
+    let mut c = Vec::with_capacity(ROTATE_ACCEPT_CONTEXT_LEN);
+    c.extend_from_slice(ROTATE_TAG);
+    c.push(1);
+    c.extend_from_slice(&current_key_id.0);
+    c.extend_from_slice(current_nonce);
     c
 }

@@ -164,6 +164,94 @@ await flow("skewed-clock", "", () => {
   await ctx.close();
 }
 
+// Rotation: an Ed25519 account moves to the hybrid suite and keeps working.
+{
+  const ctx = await browser.newContext({ viewport: { width: 1280, height: 1600 } });
+  const p = await page(ctx, "?suite=ed25519");
+  await p.click("#create-key");
+  await p.waitForSelector("#key-facts:not([hidden])");
+  await p.fill("#name", "Lin");
+  await p.click("#register");
+  await p.waitForSelector("#signed-in:not([hidden])");
+  const before = await p.evaluate(() => window.knonos.key.keyId.join());
+  await p.selectOption("#rotate-suite", "p384-mldsa44");
+  await p.click("#rotate");
+  await p.waitForFunction(() => /Account moved/.test(document.querySelector("#account-status").textContent));
+  const after = await p.evaluate(() => ({ ...window.knonos.key, keyId: window.knonos.key.keyId.join() }));
+  assert.equal(after.suite, "p384-mldsa44");
+  assert.equal(after.epoch, 1);
+  assert.notEqual(after.keyId, before);
+  assert.equal(await text(p, "#acct-name"), "Lin");
+  const rotateSize = await text(p, "#m-size");
+  assert.match(await text(p, "#log"), /moved from ed25519 key .* to p384-mldsa44 key .* at epoch 1/);
+  // The new key persists and signs in.
+  await p.reload();
+  await p.waitForFunction(() => document.body.dataset.ready === "true");
+  assert.equal(await p.evaluate(() => window.knonos.key.suite), "p384-mldsa44");
+  assert.equal(await p.evaluate(() => window.knonos.pendingKey), null);
+  await p.click("#logout").catch(() => {});
+  await p.click("#login");
+  await p.waitForSelector("#signed-in:not([hidden])");
+  assert.equal(await text(p, "#acct-name"), "Lin");
+  await p.screenshot({ path: new URL(`./${BROWSER}-rotation.png`, import.meta.url).pathname, fullPage: true });
+  results.push({ label: "rotation", status: `ed25519 -> p384-mldsa44, ${rotateSize} B request, signs in after reload` });
+  await ctx.close();
+}
+
+// Interrupted rotations: the SDK keeps the new key pending when it cannot
+// tell what the server did, and the page lets the user resolve it.
+{
+  const ctx = await browser.newContext();
+  const p = await page(ctx, "?suite=p384");
+  await p.click("#create-key");
+  await p.waitForSelector("#key-facts:not([hidden])");
+  await p.click("#register");
+  await p.waitForSelector("#signed-in:not([hidden])");
+  const login = async () => {
+    await p.click("#logout").catch(() => {});
+    await p.waitForSelector("#signed-out:not([hidden])");
+    await p.click("#login");
+    await p.waitForFunction(() => {
+      const t = document.querySelector("#account-status").textContent;
+      return /Signed in|401/.test(t);
+    });
+    const ok = /Signed in/.test(await text(p, "#account-status"));
+    await p.evaluate(() => (document.querySelector("#account-status").textContent = ""));
+    return ok;
+  };
+
+  // 1. The request never reaches the server.
+  await ctx.route("**/api/rotate", (route) => route.abort());
+  await p.click("#rotate");
+  await p.waitForSelector("#pending-row:not([hidden])");
+  assert.ok(await p.evaluate(() => window.knonos.pendingKey));
+  assert.equal(await login(), true, "the old key still works");
+  await p.click("#discard-key");
+  await p.waitForSelector("#pending-row", { state: "hidden" });
+  await ctx.unroute("**/api/rotate");
+
+  // 2. The server commits, but the answer is lost behind a 502.
+  await p.click("#login").catch(() => {});
+  await p.waitForSelector("#signed-in:not([hidden])");
+  await ctx.route("**/api/rotate", async (route) => {
+    await route.fetch();
+    await route.fulfill({ status: 502, body: "bad gateway" });
+  });
+  await p.click("#rotate");
+  await p.waitForSelector("#pending-row:not([hidden])");
+  await ctx.unroute("**/api/rotate");
+  await p.reload();
+  await p.waitForFunction(() => document.body.dataset.ready === "true");
+  assert.ok(await p.evaluate(() => window.knonos.pendingKey), "pending survives a reload");
+  assert.equal(await login(), false, "the old key no longer works");
+  await p.click("#adopt-key");
+  await p.waitForSelector("#pending-row", { state: "hidden" });
+  assert.equal(await p.evaluate(() => window.knonos.key.suite), "p384-mldsa44");
+  assert.equal(await login(), true, "the adopted key signs in");
+  results.push({ label: "interrupted rotation", status: "lost request: kept old key; lost answer: adopted new key" });
+  await ctx.close();
+}
+
 // A key stored by SDK 0.1 (Ed25519, no suite field) still loads and logs in.
 {
   const ctx = await browser.newContext();
@@ -229,7 +317,9 @@ for (const q of ["?suite=ed25519", "?suite=p384", "", "?suite=ed25519&signer=was
 await browser.close();
 console.table(results);
 console.log(JSON.stringify(results.filter((r) => r.median_ms || r.proveMs)));
-const unexpected = errors.filter((e) => !/401 \(Unauthorized\)|409 \(Conflict\)/.test(e));
+const unexpected = errors.filter(
+  (e) => !/401 \(Unauthorized\)|409 \(Conflict\)|502 \(Bad Gateway\)|net::ERR_FAILED|NetworkError|Load failed|network connection was lost/.test(e),
+);
 if (unexpected.length) {
   console.error("page errors:", unexpected);
   process.exit(1);

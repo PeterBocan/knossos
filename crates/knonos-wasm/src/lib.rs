@@ -247,6 +247,39 @@ pub fn request_context(method: &str, target: &str, body: &[u8]) -> Result<Vec<u8
         .map_err(js_err)
 }
 
+/// The context the current key signs in a rotation request: binds the next
+/// key, its suite and its epoch.
+///
+/// # Errors
+///
+/// If the suite is unknown or the key is malformed.
+#[wasm_bindgen]
+pub fn rotate_context(
+    next_suite: &str,
+    next_public_key: &[u8],
+    next_epoch: u32,
+) -> Result<Vec<u8>, JsError> {
+    let pk = PublicKey::from_bytes(suite(next_suite)?, next_public_key).map_err(js_err)?;
+    Ok(transcript::rotate_context(&pk, next_epoch))
+}
+
+/// The context the next key signs in a rotation request: binds the current
+/// key's identifier and the nonce of its rotate proof.
+///
+/// # Errors
+///
+/// If the key identifier or nonce is not 16 bytes.
+#[wasm_bindgen]
+pub fn rotate_accept_context(
+    current_key_id: &[u8],
+    current_nonce: &[u8],
+) -> Result<Vec<u8>, JsError> {
+    Ok(transcript::rotate_accept_context(
+        knonos_core::identity::KeyId(array(current_key_id, "key id")?),
+        &array(current_nonce, "nonce")?,
+    ))
+}
+
 /// The 16-byte key identifier for a `suite` public key.
 ///
 /// # Errors
@@ -305,8 +338,11 @@ impl WasmKey {
     ///
     /// If the algorithm is unknown or the seed is not 32 bytes.
     #[wasm_bindgen(js_name = fromSeed)]
-    pub fn from_seed(algorithm: &str, seed: &[u8]) -> Result<WasmKey, JsError> {
-        let seed = Zeroizing::new(array::<32>(seed, "seed")?);
+    pub fn from_seed(algorithm: &str, seed: Vec<u8>) -> Result<WasmKey, JsError> {
+        // Owned, so the copy wasm-bindgen made in WebAssembly memory is
+        // erased here rather than freed with the seed still in it.
+        let raw = Zeroizing::new(seed);
+        let seed = Zeroizing::new(array::<32>(&raw, "seed")?);
         let inner = match algorithm {
             "ed25519" => Key::Site(Box::new(SiteKey::from_seed(Suite::Ed25519, &seed))),
             "p384" => Key::Site(Box::new(SiteKey::from_seed(Suite::EcdsaP384, &seed))),
@@ -339,8 +375,9 @@ impl WasmKey {
     /// # Errors
     ///
     /// If `entropy` is not 32 bytes.
-    pub fn sign(&self, transcript: &[u8], entropy: &[u8]) -> Result<Vec<u8>, JsError> {
-        let entropy = Zeroizing::new(array::<32>(entropy, "entropy")?);
+    pub fn sign(&self, transcript: &[u8], entropy: Vec<u8>) -> Result<Vec<u8>, JsError> {
+        let raw = Zeroizing::new(entropy);
+        let entropy = Zeroizing::new(array::<32>(&raw, "entropy")?);
         Ok(match &self.inner {
             Key::Site(k) => k.sign_hedged(transcript, &entropy),
             Key::MlDsa44(k, _) => {

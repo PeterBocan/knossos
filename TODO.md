@@ -53,14 +53,17 @@ Core functions done in `crates/knonos-core`.
     - [x] Native benchmark example; smoke run in CI
     - [x] One-off WASM measurement in Node (32 µs prove, 91 µs verify, 94 kB gzip)
     - [ ] Fail CI when a threshold is exceeded; keep a WASM benchmark in the repo
-- [ ] Rotation request wire layout and the new key's own proof of possession (spec section 8; needed by P3-8). Now also the path from Ed25519 to a post-quantum suite, so it is more urgent; the rotate context already names the next key's suite
+- [x] Rotation request wire layout and the new key's own proof of possession (spec section 6.5): core `rotate`/`verify_rotation`, vectors, `Verifier::rotate` and the `Rotation` extractor (challenge mode by default), SDK `rotateKey` with a pending key, demo and three-browser test (2026-12-07)
+    - [x] Review fixes: rotate proofs refused by `Verifier::verify`; servers confirm with `Knonos-Key-Id`; SDK adopts only on confirmation, discards only on 401/409, serialises key changes across tabs, and lets the page resolve an interrupted rotation; demo rate-limits rotation
+    - [ ] Per-account rotation limits in `knonos-server` (the demo limits globally)
+    - [ ] Additional-device flows (rest of P3-8)
 - [x] Suites `0x02` ECDSA P-384 and `0x03` P-384 + ML-DSA-44: core, vectors, server suite policy, WASM, SDK, demo, three-browser tests (2026-12-07)
     - [ ] Review the `ml-dsa` crate (0.1.x, unaudited) or switch to an audited implementation when one exists for Rust
     - [ ] P-384 verification throughput: about 5,800 per second per core with AWS-LC, below the 10,000 threshold; decide whether to accept or change the threshold for P-384 suites
     - [ ] CI: `aws-lc` needs a C compiler, and on Windows possibly NASM; confirm the test matrix builds
-    - [ ] MSRV raised to 1.87 by `ml-dsa` and `crypto-bigint`; not yet tested locally
-    - [ ] Rotation (P3-8) must apply the verifier's suite policy to the next key, not only to the proof
-    - [ ] wasm-bindgen copies seeds and entropy into the WASM heap and frees them without zeroing; zero the buffers (pre-existing, now covers P-384 and ML-DSA seeds)
+    - [x] MSRV raised to 1.87 by `ml-dsa` and `crypto-bigint`; core, server and demo build and test under 1.87.0 locally
+    - [x] Rotation applies the verifier's suite policy to the next key
+    - [x] Seeds and entropy passed to the WASM signer are erased in WebAssembly memory (owned `Vec` arguments, zeroed on drop)
 - [x] Address the first security review: own `s < l` check, context checked per proof type, `#[must_use]` verify result with replay key, HKDF intermediates erased, unambiguous request digest, redacted metadata `Debug`
 - [ ] Gate: vectors pass, performance thresholds met
 

@@ -39,7 +39,7 @@ use knonos_core::{
 use knonos_server::{
     Accepted, MemoryReplayCache, Reason, Rejection, Verifier,
     challenge::ChallengeKey,
-    http::{Authenticated, ProofVerifier, Registered, SignedRequest},
+    http::{Authenticated, ProofVerifier, Registered, Rotation, RotationVerifier, SignedRequest},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -53,6 +53,8 @@ const MAX_ACCOUNTS: usize = 10_000;
 /// Registrations accepted per second, across all clients. Each one takes a
 /// replay-cache entry under a new key, which per-key quotas cannot limit.
 const REGISTRATIONS_PER_SECOND: u32 = 20;
+/// Rotations accepted per second, across all accounts.
+const ROTATIONS_PER_SECOND: u32 = 20;
 
 /// What the server keeps per account: the 77 bytes from DESIGN.md
 /// section 5, plus a display name for the demo.
@@ -101,6 +103,8 @@ struct App {
     accounts_created: AtomicU64,
     /// (second, registrations in it), for the registration rate limit.
     registration_window: Mutex<(u64, u32)>,
+    /// (second, rotations in it), for the rotation rate limit.
+    rotation_window: Mutex<(u64, u32)>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -159,6 +163,19 @@ impl App {
         }
         w.1 += 1;
         w.1 <= REGISTRATIONS_PER_SECOND && lock(&self.accounts).len() < MAX_ACCOUNTS
+    }
+
+    /// Every rotation brings fresh key ids into the replay cache, which
+    /// per-key quotas do not bound, so rotations are rate-limited like
+    /// registrations. A real site would also limit each account.
+    fn allow_rotation(&self) -> bool {
+        let second = now_ms() / 1000;
+        let mut w = lock(&self.rotation_window);
+        if w.0 != second {
+            *w = (second, 0);
+        }
+        w.1 += 1;
+        w.1 <= ROTATIONS_PER_SECOND
     }
 
     fn session(&self, headers: &HeaderMap) -> Option<Account> {
@@ -233,6 +250,15 @@ impl ProofVerifier for App {
             .get(&key_id)
             .map(|a| a.public_key.clone());
         std::future::ready(pk)
+    }
+}
+
+impl RotationVerifier for App {
+    fn record(&self, key_id: KeyId) -> impl Future<Output = Option<(PublicKey, u32)>> + Send {
+        let record = lock(&self.accounts)
+            .get(&key_id)
+            .map(|a| (a.public_key.clone(), a.epoch));
+        std::future::ready(record)
     }
 }
 
@@ -448,6 +474,82 @@ async fn login<const CHALLENGE: bool>(
         .into_response()
 }
 
+/// Moves the account to a new key, possibly of another suite. Requires a
+/// server challenge (`Rotation` defaults to challenge mode).
+async fn rotate(
+    State(app): State<Arc<App>>,
+    Extension(Started(started)): Extension<Started>,
+    headers: HeaderMap,
+    proof: Result<Rotation, Rejection>,
+) -> Response {
+    let rotated = match proof {
+        Ok(Rotation(r)) => r,
+        Err(r) => return app.reject("rotate", r),
+    };
+    for half in [&rotated.current, &rotated.next] {
+        if let Some(r) = app.bad_claimed_origin("rotate", half) {
+            return r;
+        }
+    }
+    let server_us = started.elapsed().as_micros();
+    let old_id = rotated.current.verified.key_id;
+    let new_id = rotated.next.verified.key_id;
+    let conflict = |detail: &str| {
+        app.log("rotate", "409", format!("proof valid, but {detail}"));
+        (StatusCode::CONFLICT, Json(json!({ "error": "conflict" }))).into_response()
+    };
+    let account = {
+        let mut accounts = lock(&app.accounts);
+        if accounts.contains_key(&new_id) {
+            drop(accounts);
+            return conflict("the new key already has an account");
+        }
+        // The record must still be the one the proof was checked against.
+        let unchanged = accounts.get(&old_id).is_some_and(|a| {
+            a.public_key == rotated.current.public_key
+                && a.epoch.checked_add(1) == Some(rotated.next_epoch)
+        });
+        if !unchanged {
+            drop(accounts);
+            return conflict("the account changed while the rotation was checked");
+        }
+        let mut account = accounts.remove(&old_id).expect("checked above");
+        account.key_id = new_id;
+        account.public_key = rotated.next.public_key.clone();
+        account.epoch = rotated.next_epoch;
+        accounts.insert(new_id, account.clone());
+        account
+    };
+    // Sessions of the old key end with it.
+    lock(&app.sessions).retain(|_, (k, _)| *k != old_id);
+    app.log(
+        "rotate",
+        "200",
+        format!(
+            "{} moved from {} key {} to {} key {} at epoch {} ({server_us} us on the server)",
+            account.name,
+            rotated.current.public_key.suite().name(),
+            hex(&old_id.0[..4]),
+            rotated.next.public_key.suite().name(),
+            hex(&new_id.0[..4]),
+            account.epoch,
+        ),
+    );
+    let cookie = app.start_session(new_id);
+    let proof = inspect(&rotated.next.envelope, &rotated.next, &headers, server_us);
+    (
+        [
+            (header::SET_COOKIE, cookie),
+            (
+                header::HeaderName::from_static("knonos-key-id"),
+                rotated.key_id_header(),
+            ),
+        ],
+        Json(json!({ "account": account.json(), "proof": proof })),
+    )
+        .into_response()
+}
+
 async fn me(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     match app.session(&headers) {
         Some(a) => Json(json!({ "account": a.json() })).into_response(),
@@ -567,6 +669,7 @@ async fn guard(State(app): State<Arc<App>>, mut req: Request, next: Next) -> Res
             "/api/transfer" => "transfer",
             "/api/challenge" => "challenge",
             "/api/logout" => "logout",
+            "/api/rotate" => "rotate",
             _ => "post",
         };
         if let Some(r) = app.bad_origin(action, req.headers()) {
@@ -574,6 +677,14 @@ async fn guard(State(app): State<Arc<App>>, mut req: Request, next: Next) -> Res
         }
         // Checked before the proof is verified, so refused registrations
         // consume nothing.
+        if action == "rotate" && !app.allow_rotation() {
+            app.log("rotate", "429", "rotation rate limit reached");
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(json!({ "error": "slow_down" })),
+            )
+                .into_response();
+        }
         if action == "register" && !app.allow_registration() {
             app.log("register", "429", "registration rate limit reached");
             return (
@@ -683,6 +794,7 @@ async fn main() {
         events: Mutex::default(),
         accounts_created: AtomicU64::new(0),
         registration_window: Mutex::default(),
+        rotation_window: Mutex::default(),
     });
     let router = Router::new()
         .route("/api/config", get(config))
@@ -693,6 +805,7 @@ async fn main() {
         .route("/api/login/challenge", post(login::<true>))
         .route("/api/me", get(me))
         .route("/api/logout", post(logout))
+        .route("/api/rotate", post(rotate))
         .route("/api/transfer", post(transfer))
         .route("/api/events", get(events))
         .route_layer(middleware::from_fn_with_state(app.clone(), guard))

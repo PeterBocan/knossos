@@ -22,18 +22,22 @@ use knonos_core::{
 
 use crate::{
     replay::ReplayCache,
-    verifier::{Accepted, Freshness, Reason, Rejection, Verifier},
+    verifier::{Accepted, Freshness, Reason, Rejection, Rotated, Verifier},
 };
 
 /// The form field that carries an envelope.
 pub const FORM_FIELD: &str = "knonos";
 
+/// The response header that confirms which key a record now has, as
+/// lowercase hex of the key identifier.
+pub const KEY_ID_HEADER: &str = "Knonos-Key-Id";
+
 /// The `Authorization` scheme that carries an envelope.
 pub const AUTH_SCHEME: &str = "Knonos";
 
-/// Upper bound on an encoded envelope or registration, in characters: the
-/// largest registration of any suite in base64url.
-const MAX_ENCODED: usize = (knonos_core::envelope::MAX_REGISTRATION_LEN * 4).div_ceil(3);
+/// Upper bound on an encoded envelope, registration or rotation, in
+/// characters: the largest rotation request of any suites in base64url.
+const MAX_ENCODED: usize = (knonos_core::envelope::MAX_ROTATION_LEN * 4).div_ceil(3);
 
 fn carrier_err(what: &'static str) -> Rejection {
     Rejection::InvalidProof(Reason::Carrier(what))
@@ -320,6 +324,51 @@ impl<S: ProofVerifier, const CHALLENGE: bool> FromRequest<S> for SignedRequest<C
             )
             .await?;
         Ok(Self { proof, body })
+    }
+}
+
+/// A site that supports key rotation: it can also return a record's epoch.
+pub trait RotationVerifier: ProofVerifier {
+    /// The stored public key and epoch for `key_id`, if an account has it.
+    /// As for [`ProofVerifier::public_key`], return an already parsed key.
+    fn record(&self, key_id: KeyId) -> impl Future<Output = Option<(PublicKey, u32)>> + Send;
+}
+
+impl<T: RotationVerifier> RotationVerifier for Arc<T> {
+    fn record(&self, key_id: KeyId) -> impl Future<Output = Option<(PublicKey, u32)>> + Send {
+        (**self).record(key_id)
+    }
+}
+
+/// A verified rotation request, from the form field or the header. The
+/// handler replaces the record, after checking that no other record already
+/// has the next key.
+///
+/// Challenge mode is the default (`CHALLENGE = true`), since rotation hands
+/// the account to a new key. Rate-limit this endpoint per account: each
+/// rotation brings a fresh `key_id`, which per-key replay quotas do not
+/// bound.
+///
+/// Answer a successful rotation with [`KEY_ID_HEADER`] set to
+/// [`Rotated::key_id_header`]: the browser SDK adopts the new key only when
+/// the response confirms it, and keeps it pending otherwise.
+#[derive(Debug, Clone)]
+pub struct Rotation<const CHALLENGE: bool = true>(pub Rotated);
+
+impl<S: RotationVerifier, const CHALLENGE: bool> FromRequest<S> for Rotation<CHALLENGE> {
+    type Rejection = Rejection;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Rejection> {
+        let headers = req.headers().clone();
+        let body = body_bytes(req, state).await?;
+        let wire = envelope(&headers, &body)?;
+        state
+            .verifier()
+            .rotate(&wire, knonos_core::now_ms(), freshness(CHALLENGE), |id| {
+                state.record(id)
+            })
+            .await
+            .map(Self)
     }
 }
 

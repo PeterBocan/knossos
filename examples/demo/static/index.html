@@ -28,6 +28,11 @@
         <dt>Device ID</dt><dd><code id="key-device"></code></dd>
       </dl>
       <p id="no-key" class="empty">No identity yet.</p>
+      <div id="pending-row" class="row" hidden>
+        <p class="status warn">A key rotation was interrupted, so this page cannot tell which key the account now has. If signing in fails, use the new key.</p>
+        <button id="adopt-key">Use the new key</button>
+        <button id="discard-key">Keep the old key</button>
+      </div>
       <div class="row">
         <button id="create-key" class="primary">Create identity</button>
         <label class="check" id="suite-pick">Suite
@@ -65,6 +70,16 @@
           <pre id="acct-record" class="record"></pre>
         </details>
         <div class="row"><button id="logout">Sign out</button></div>
+        <div class="row" id="rotate-row">
+          <label class="check">Move this account to a new
+            <select id="rotate-suite">
+              <option value="p384-mldsa44">P-384 + ML-DSA-44 key</option>
+              <option value="p384">P-384 key</option>
+              <option value="ed25519">Ed25519 key</option>
+            </select>
+          </label>
+          <button id="rotate">Rotate key</button>
+        </div>
       </div>
       <p class="status" id="account-status" role="status" aria-live="polite"></p>
     </section>
