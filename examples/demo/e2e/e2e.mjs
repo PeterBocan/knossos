@@ -86,6 +86,9 @@ async function flow(label, query, initScript) {
 await flow("webcrypto", "");
 await flow("p384", "?suite=p384");
 await flow("ed25519", "?suite=ed25519");
+await flow("rsa2048", "?suite=rsa2048");
+await flow("rsa3072", "?suite=rsa3072");
+await flow("rsa3072-mldsa44", "?suite=rsa3072-mldsa44");
 await flow("wasm", "?signer=wasm");
 // A client clock five minutes fast: the SDK must recover from clock_skew.
 await flow("skewed-clock", "", () => {

@@ -42,7 +42,7 @@ export type { Algorithm } from "./worker.js";
 export const SDK_VERSION = "knossos-web/0.2.0";
 
 /** The proof systems: see the module documentation. */
-export type Suite = "ed25519" | "p384" | "p384-mldsa44";
+export type Suite = "ed25519" | "p384" | "p384-mldsa44" | "rsa2048" | "rsa3072" | "rsa3072-mldsa44";
 
 /** The suite for new keys unless {@link OpenOptions.suite} says otherwise. */
 export const DEFAULT_SUITE: Suite = "p384-mldsa44";
@@ -59,7 +59,14 @@ export const SUITE_PARTS: Readonly<Record<Suite, readonly Algorithm[]>> = {
   ed25519: ["ed25519"],
   p384: ["p384"],
   "p384-mldsa44": ["p384", "ml-dsa-44"],
+  // Experimental RSA-PSS suites; RSA keys are always WebCrypto keys.
+  rsa2048: ["rsa-2048"],
+  rsa3072: ["rsa-3072"],
+  "rsa3072-mldsa44": ["rsa-3072", "ml-dsa-44"],
 };
+
+/** Algorithms only WebCrypto holds: the worker has no RSA signer. */
+const WEBCRYPTO_ONLY: ReadonlySet<Algorithm> = new Set(["rsa-2048", "rsa-3072"]);
 
 /** Where one part of the site key lives. */
 export type KeyStorage = "webcrypto" | "wasm";
@@ -277,8 +284,8 @@ async function tx<T>(
 const WEBCRYPTO: Record<
   Algorithm,
   {
-    generate: EcKeyGenParams | Algorithm_;
-    sign: EcdsaParams | Algorithm_;
+    generate: EcKeyGenParams | RsaHashedKeyGenParams | Algorithm_;
+    sign: EcdsaParams | RsaPssParams | Algorithm_;
     exportFormat: string;
     signatureLength: number;
   }
@@ -297,7 +304,28 @@ const WEBCRYPTO: Record<
     exportFormat: "raw-public",
     signatureLength: 2420,
   },
+  "rsa-2048": {
+    generate: { name: "RSA-PSS", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" },
+    sign: { name: "RSA-PSS", saltLength: 32 },
+    exportFormat: "jwk",
+    signatureLength: 256,
+  },
+  "rsa-3072": {
+    generate: { name: "RSA-PSS", modulusLength: 3072, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-384" },
+    sign: { name: "RSA-PSS", saltLength: 48 },
+    exportFormat: "jwk",
+    signatureLength: 384,
+  },
 };
+
+/** The modulus of an exported RSA JWK, big-endian, `len` bytes. */
+function rsaModulus(jwk: JsonWebKey, len: number): Uint8Array {
+  const b = atob((jwk.n ?? "").replace(/-/g, "+").replace(/_/g, "/"));
+  const n = Uint8Array.from(b, (c) => c.charCodeAt(0));
+  const start = n.length > len && n[0] === 0 ? 1 : 0;
+  if (n.length - start !== len) throw new Error("unexpected RSA modulus length");
+  return n.subarray(start);
+}
 type Algorithm_ = { name: string };
 
 const support = new Map<Algorithm, Promise<boolean>>();
@@ -311,7 +339,7 @@ export function webCryptoSupports(alg: Algorithm): Promise<boolean> {
         const params = WEBCRYPTO[alg];
         const k = (await crypto.subtle.generateKey(params.generate, false, ["sign", "verify"])) as CryptoKeyPair;
         const sig = await crypto.subtle.sign(params.sign, k.privateKey, new Uint8Array(1));
-        await crypto.subtle.exportKey(params.exportFormat as "raw", k.publicKey);
+        await crypto.subtle.exportKey(params.exportFormat as "raw" | "jwk", k.publicKey);
         return sig.byteLength === params.signatureLength;
       } catch {
         return false;
@@ -331,9 +359,13 @@ export function webCryptoEd25519(): Promise<boolean> {
 async function generateWebCrypto(alg: Algorithm): Promise<StoredPart> {
   const params = WEBCRYPTO[alg];
   const pair = (await crypto.subtle.generateKey(params.generate, false, ["sign", "verify"])) as CryptoKeyPair;
-  let publicKey: Uint8Array = new Uint8Array(
-    await crypto.subtle.exportKey(params.exportFormat as "raw", pair.publicKey),
-  );
+  let publicKey: Uint8Array;
+  if (params.exportFormat === "jwk") {
+    // RSA: Knossos sends the modulus alone; the exponent is always 65537.
+    publicKey = rsaModulus(await crypto.subtle.exportKey("jwk", pair.publicKey), params.signatureLength);
+  } else {
+    publicKey = new Uint8Array(await crypto.subtle.exportKey(params.exportFormat as "raw", pair.publicKey));
+  }
   // WebCrypto exports the 97-byte uncompressed point; Knossos uses 49 bytes.
   if (alg === "p384") publicKey = p384_compress(publicKey);
   return { algorithm: alg, storage: "webcrypto", privateKey: pair.privateKey, publicKey };
@@ -589,10 +621,11 @@ async function generateParts(
   const parts: StoredPart[] = [];
   try {
     for (const alg of SUITE_PARTS[suite]) {
-      if (!preferWasmSigner && (await webCryptoSupports(alg))) {
+      if ((!preferWasmSigner || WEBCRYPTO_ONLY.has(alg)) && (await webCryptoSupports(alg))) {
         parts.push(await generateWebCrypto(alg));
         continue;
       }
+      if (WEBCRYPTO_ONLY.has(alg)) throw new Error(`this browser's WebCrypto lacks ${alg}`);
       worker ??= await SignerWorker.start(wasmUrl);
       const created = await worker.call({ op: "create", alg });
       if (!created.publicKey || !created.sealed) throw new Error("worker did not create a key");

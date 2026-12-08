@@ -76,6 +76,7 @@ pub mod identity;
 pub mod metadata;
 pub mod prove;
 pub mod recovery;
+mod rsa_suite;
 pub mod signer;
 pub mod transcript;
 pub mod verify;

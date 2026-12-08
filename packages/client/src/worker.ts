@@ -18,7 +18,7 @@
 import initWasm, { WasmKey } from "./wasm/knossos_wasm.js";
 
 /** An algorithm the worker can hold a key for. */
-export type Algorithm = "ed25519" | "p384" | "ml-dsa-44";
+export type Algorithm = "ed25519" | "p384" | "ml-dsa-44" | "rsa-2048" | "rsa-3072";
 
 /** A seed sealed under a non-extractable AES-GCM key. */
 export interface SealedSeed {

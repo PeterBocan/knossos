@@ -32,7 +32,7 @@ impl Signer for Fixed {
 fn every_suite_round_trips() {
     let rp_id = rp();
     let md = Metadata::default();
-    for suite in Suite::ALL {
+    for suite in common::suites() {
         let key = site(suite, 0x42);
         assert_eq!(key.suite(), suite);
         assert_eq!(key.public_key().as_bytes().len(), suite.public_key_len());
@@ -62,7 +62,7 @@ fn every_suite_round_trips() {
 fn hedged_signatures_differ_and_verify() {
     let rp_id = rp();
     let md = Metadata::default();
-    for suite in Suite::ALL {
+    for suite in common::suites() {
         let key = site(suite, 0x42);
         let a = prove(&key, &input(&rp_id, ProofType::Authenticate, &md, &[])).unwrap();
         let b = prove(&key, &input(&rp_id, ProofType::Authenticate, &md, &[])).unwrap();
@@ -86,7 +86,7 @@ fn hedged_signatures_differ_and_verify() {
 #[test]
 fn suites_derive_independent_keys() {
     let root = RootSecret::from_bytes([0x42; 32]);
-    let seeds: Vec<_> = Suite::ALL
+    let seeds: Vec<_> = common::suites()
         .iter()
         .map(|&s| *root.derive_site_seed(s, &rp(), 0))
         .collect();
@@ -233,7 +233,7 @@ fn rotation_can_change_suite() {
 fn unknown_key_path_runs_for_every_suite() {
     let rp_id = rp();
     let md = Metadata::default();
-    for suite in Suite::ALL {
+    for suite in common::suites() {
         let key = site(suite, 0x42);
         let env = prove(&key, &input(&rp_id, ProofType::Authenticate, &md, &[])).unwrap();
         let vi = VerifyInput::new(&rp_id, ProofType::Authenticate, NOW);
@@ -284,7 +284,7 @@ fn p384_keys_are_validated() {
 fn registration_key_length_is_exact() {
     let rp_id = rp();
     let md = Metadata::default();
-    for suite in Suite::ALL {
+    for suite in common::suites() {
         let key = site(suite, 0x42);
         let wire = register(&key, &input(&rp_id, ProofType::Register, &md, &[]))
             .unwrap()
@@ -305,7 +305,7 @@ fn registration_key_length_is_exact() {
 
 #[test]
 fn suite_names_round_trip() {
-    for suite in Suite::ALL {
+    for suite in common::suites() {
         assert_eq!(Suite::from_name(suite.name()), Ok(suite));
         assert_eq!(Suite::from_byte(suite.to_byte()), Ok(suite));
     }
@@ -426,8 +426,8 @@ mod rotation {
     #[test]
     fn every_suite_to_every_suite() {
         let rp_id = rp();
-        for from in Suite::ALL {
-            for to in Suite::ALL {
+        for from in common::suites() {
+            for to in common::suites() {
                 let current = site(from, 0x42);
                 let next = RootSecret::from_bytes([0x42; 32]).derive_site_key(to, &rp_id, 1);
                 let wire = request(&current, &next, 1, 7).encode();
@@ -545,7 +545,7 @@ mod accounts {
     fn labels_give_independent_keys() {
         let root = RootSecret::from_bytes([0x42; 32]);
         let rp_id = rp();
-        for suite in Suite::ALL {
+        for suite in common::suites() {
             let default = root.derive_site_key(suite, &rp_id, 0);
             let work = root.derive_account_key(suite, &rp_id, &label("work"), 0);
             let home = root.derive_account_key(suite, &rp_id, &label("home"), 0);
@@ -566,7 +566,7 @@ mod accounts {
         // A labelled Ed25519 key differs from every suite's default key,
         // although both carry a suite byte in their info.
         let ed_work = root.derive_account_seed(Suite::Ed25519, &rp_id, &label("work"), 0);
-        for suite in Suite::ALL {
+        for suite in common::suites() {
             assert_ne!(*ed_work, *root.derive_site_seed(suite, &rp_id, 0));
         }
     }
@@ -615,6 +615,89 @@ mod accounts {
                 0xa1, 0x09, 0x4f, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
             ])
             .is_err()
+        );
+    }
+}
+
+#[test]
+#[cfg(feature = "rsa-keygen")]
+fn rsa_keys_and_signatures_are_strict() {
+    let rp_id = rp();
+    let md = Metadata::default();
+    for suite in [Suite::Rsa2048, Suite::Rsa3072] {
+        let key = site(suite, 0x42);
+        let pk = key.public_key().as_bytes().to_vec();
+        assert_eq!(pk.len(), suite.public_key_len());
+        assert!(pk[0] & 0x80 != 0, "top bit set");
+        // A modulus that is even, or shorter than the suite's size, is refused.
+        let mut even = pk.clone();
+        *even.last_mut().unwrap() &= 0xfe;
+        assert_eq!(
+            PublicKey::from_bytes(suite, &even),
+            Err(Error::InvalidPublicKey)
+        );
+        let mut short = pk.clone();
+        short[0] = 0x7f;
+        assert_eq!(
+            PublicKey::from_bytes(suite, &short),
+            Err(Error::InvalidPublicKey)
+        );
+
+        let env = prove(&key, &input(&rp_id, ProofType::Authenticate, &md, &[])).unwrap();
+        let vi = VerifyInput::new(&rp_id, ProofType::Authenticate, NOW);
+        let _ = verify(&env, key.public_key(), &vi).unwrap();
+        // A signature at or above the modulus is refused, as is a flipped bit.
+        let mut wire = env.encode();
+        let at = wire.len() - suite.proof_len();
+        wire[at..].copy_from_slice(&pk);
+        let bad = Envelope::decode(&wire).unwrap();
+        assert_eq!(
+            verify(&bad, key.public_key(), &vi),
+            Err(Error::InvalidProof)
+        );
+        let mut wire = env.encode();
+        let last = wire.len() - 1;
+        wire[last] ^= 1;
+        let bad = Envelope::decode(&wire).unwrap();
+        assert_eq!(
+            verify(&bad, key.public_key(), &vi),
+            Err(Error::InvalidProof)
+        );
+        // Deterministic signing is reproducible; hedged signing differs.
+        let p = prepare(
+            key.public_key(),
+            &input(&rp_id, ProofType::Authenticate, &md, &[]),
+        )
+        .unwrap();
+        assert_eq!(
+            key.sign_deterministic(p.transcript()),
+            key.sign_deterministic(p.transcript())
+        );
+        assert_ne!(
+            key.sign_hedged(p.transcript(), &[1; 32]),
+            key.sign_hedged(p.transcript(), &[2; 32])
+        );
+    }
+}
+
+#[test]
+#[cfg(feature = "rsa-keygen")]
+fn rsa_hybrid_needs_both_halves() {
+    let rp_id = rp();
+    let md = Metadata::default();
+    let key = site(Suite::Rsa3072MlDsa44, 0x42);
+    let env = prove(&key, &input(&rp_id, ProofType::Authenticate, &md, &[])).unwrap();
+    let vi = VerifyInput::new(&rp_id, ProofType::Authenticate, NOW);
+    let _ = verify(&env, key.public_key(), &vi).unwrap();
+    for flip in [0usize, 384] {
+        let mut wire = env.encode();
+        let at = wire.len() - Suite::Rsa3072MlDsa44.proof_len() + flip + 5;
+        wire[at] ^= 1;
+        let bad = Envelope::decode(&wire).unwrap();
+        assert_eq!(
+            verify(&bad, key.public_key(), &vi),
+            Err(Error::InvalidProof),
+            "half at {flip}"
         );
     }
 }

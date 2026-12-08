@@ -56,3 +56,11 @@ pub fn authenticate(signer: &impl Signer, metadata: &Metadata) -> Envelope {
     )
     .unwrap()
 }
+
+/// The suites whose keys this build can derive: RSA needs `rsa-keygen`.
+pub fn suites() -> Vec<Suite> {
+    Suite::ALL
+        .into_iter()
+        .filter(|s| cfg!(feature = "rsa-keygen") || !s.name().starts_with("rsa"))
+        .collect()
+}

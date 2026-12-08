@@ -33,8 +33,22 @@ const SUITES = {
     ],
   },
 };
+SUITES.rsa2048 = { byte: 4, label: "RSA-2048 PSS (experimental)", proof: [["proof", "RSA-PSS signature", 256]], key: [["pk", "Public key (modulus)", 256]] };
+SUITES.rsa3072 = { byte: 5, label: "RSA-3072 PSS (experimental)", proof: [["proof", "RSA-PSS signature", 384]], key: [["pk", "Public key (modulus)", 384]] };
+SUITES["rsa3072-mldsa44"] = {
+  byte: 6,
+  label: "RSA-3072 + ML-DSA-44, both must verify (experimental)",
+  proof: [
+    ["proof", "RSA-PSS signature", 384],
+    ["pq", "ML-DSA-44 signature", 2420],
+  ],
+  key: [
+    ["pk", "Public key (RSA-3072 modulus)", 384],
+    ["pq", "Public key (ML-DSA-44)", 1312],
+  ],
+};
 const SUITE_BY_BYTE = Object.fromEntries(Object.entries(SUITES).map(([name, s]) => [s.byte, name]));
-const ALGORITHMS = { ed25519: "Ed25519", p384: "P-384", "ml-dsa-44": "ML-DSA-44" };
+const ALGORITHMS = { ed25519: "Ed25519", p384: "P-384", "ml-dsa-44": "ML-DSA-44", "rsa-2048": "RSA-2048", "rsa-3072": "RSA-3072" };
 
 /** Hex, shortened in the middle when long. */
 function shortHex(bytes, keep = 48) {

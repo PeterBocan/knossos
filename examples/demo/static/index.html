@@ -48,6 +48,9 @@
             <option value="p384-mldsa44">P-384 + ML-DSA-44 (post-quantum hybrid)</option>
             <option value="p384">ECDSA P-384</option>
             <option value="ed25519">Ed25519</option>
+            <option value="rsa3072-mldsa44">RSA-3072 + ML-DSA-44 (experimental, no curves)</option>
+            <option value="rsa3072">RSA-3072 PSS (experimental)</option>
+            <option value="rsa2048">RSA-2048 PSS (experimental)</option>
           </select>
         </label>
         <label class="check"><input type="checkbox" id="prefer-wasm"> Use the WebAssembly signer</label>
@@ -103,6 +106,9 @@
               <option value="p384-mldsa44">P-384 + ML-DSA-44 key</option>
               <option value="p384">P-384 key</option>
               <option value="ed25519">Ed25519 key</option>
+              <option value="rsa3072-mldsa44">RSA-3072 + ML-DSA-44 key</option>
+              <option value="rsa3072">RSA-3072 key</option>
+              <option value="rsa2048">RSA-2048 key</option>
             </select>
           </label>
           <button id="rotate">Rotate key</button>

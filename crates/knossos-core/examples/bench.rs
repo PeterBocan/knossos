@@ -67,10 +67,16 @@ fn main() {
         let wire = env.encode();
         let pk_bytes = key.public_key().as_bytes().to_vec();
         let pk = PublicKey::from_bytes(suite, &pk_bytes).unwrap();
-        let n = if suite == Suite::P384MlDsa44 {
-            2_000
+        let n = match suite {
+            Suite::P384MlDsa44 | Suite::Rsa3072MlDsa44 => 2_000,
+            Suite::Rsa2048 | Suite::Rsa3072 => 5_000,
+            _ => 20_000,
+        };
+        // RSA key derivation is a prime search, tens to hundreds of ms.
+        let n_derive = if suite.name().starts_with("rsa") {
+            20
         } else {
-            20_000
+            n
         };
 
         println!(
@@ -79,7 +85,7 @@ fn main() {
             wire.len(),
             pk_bytes.len()
         );
-        measure("derive site key", n, || {
+        measure("derive site key", n_derive, || {
             black_box(root.derive_site_key(suite, black_box(&rp_id), 0));
         });
         measure("prove (hedged, incl. getrandom)", n, || {

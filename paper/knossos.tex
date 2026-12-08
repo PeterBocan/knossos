@@ -674,6 +674,25 @@ signature over module lattices~\cite{lyubashevsky}; like the others it signs
 $M$ as it is. ML-DSA-44 targets NIST category~2, below P-384's classical
 strength; ML-DSA-65 would match it at about 900 more bytes per signature.
 
+\paragraph{RSA suites (an experiment).} Three further suites replace the
+curve with RSA-PSS~\cite{rfc8017}, with $e = 65537$ and a salt as long as
+the hash: \texttt{0x04} RSA-2048 with SHA-256, \texttt{0x05} RSA-3072 with
+SHA-384, and \texttt{0x06} RSA-3072 with ML-DSA-44, a hybrid with no
+elliptic curve at all. The public key is the modulus alone, 256 or 384
+bytes with its top bit set, and a signature is as long and must lie below
+the modulus. RSA rests on factoring rather than on elliptic-curve
+discrete logarithms, so if the advance behind the 2026 advisory is specific
+to curves, \texttt{0x06} keeps both of its halves; a quantum computer
+breaks RSA as it breaks the curves, and then \texttt{0x06} rests on
+ML-DSA-44 alone, like \texttt{0x03}. RSA fits the site and the prototype
+well: every major browser's WebCrypto holds a non-extractable RSA-PSS key,
+and verification is cheap (Table~\ref{tab:rsa}). It fits the root-secret
+design poorly. An RSA key is not a simple function of a seed but the result
+of a prime search, which takes tens to hundreds of milliseconds, and whose
+outcome depends on the implementation's search: a derived RSA key is
+portable only between clients that run the same search. We therefore treat
+these suites as an experiment, not part of the design.
+
 \subsection{Freshness and replay}
 \label{sec:fresh}
 In the default \emph{timestamp mode} the site accepts
@@ -1010,8 +1029,8 @@ A server crate adds the verifier with suite and origin policy, in-memory and
 Redis replay caches, stateless challenges, rotation, recovery and axum
 extractors; a test-vector file fixes every byte of the encoding.
 
-In the browser the core runs as WebAssembly (144\,kB compressed for all three
-suites), and the browser SDK holds each part of the site key as a
+In the browser the core runs as WebAssembly (144\,kB compressed for the
+three main suites, 169\,kB with the experimental RSA suites), and the browser SDK holds each part of the site key as a
 non-extractable WebCrypto key in IndexedDB where the browser supports the
 algorithm. As of December 2026, Chrome, Firefox and WebKit all support Ed25519
 and P-384; only Chrome supports ML-DSA-44. Elsewhere the ML-DSA half lives in
@@ -1075,6 +1094,50 @@ verification and in browsers is P-384; in native signing, ML-DSA takes two
 thirds. Neither suite with P-384 meets the goal of 10\,000 verifications per
 second per core, and no P-384 library we measured does (AWS-LC about 5\,800,
 \texttt{ring} about 1\,600, pure Rust about 1\,400).
+
+\begin{table}[!tb]
+\centering
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+ & RSA-2048 & RSA-3072 & RSA hybrid \\
+\midrule
+Login request (bytes) & 366 & 494 & 2914 \\
+Registration request (bytes) & 633 & 889 & 4621 \\
+Stored per account (bytes) & 301 & 429 & 1741 \\
+Sign, native, pure Rust (ms) & 1.8 & 4.8 & 5.0 \\
+Verify, native, pure Rust (ms) & 0.047 & 0.10 & 0.16 \\
+Verifications per second per core & 20\,000 & 9\,500 & 6\,100 \\
+Derive the key from a seed, native (ms) & 26 & 96 & 223 \\
+\addlinespace
+\multicolumn{4}{@{}l}{\emph{Sign and self-check in the browser, median / p99 (ms)}} \\
+Chrome 158 & 0.8 / 1.1 & 2.3 / 2.6 & 3.1 / 3.5 \\
+Firefox 159 & 4 / 6 & 11 / 14 & 12 / 16 \\
+WebKit 27.2 (Playwright) & 2 / 4 & 4 / 6 & 5 / 9 \\
+\addlinespace
+\multicolumn{4}{@{}l}{\emph{Create the key in the browser, one run (ms)}} \\
+Chrome 158 & 72 & 482 & 522 \\
+Firefox 159 & 155 & 2637 & 1294 \\
+WebKit 27.2 (Playwright) & 85 & 808 & 330 \\
+\bottomrule
+\end{tabular}
+\caption{The experimental RSA-PSS suites, measured as in
+Table~\ref{tab:eval}; the RSA hybrid is RSA-3072 with ML-DSA-44, and its ML-DSA half is in WebCrypto in Chrome
+and in WebAssembly elsewhere. RSA key generation is a random prime search,
+so its time varies widely between runs.}
+\label{tab:rsa}
+\end{table}
+
+Table~\ref{tab:rsa} shows where RSA fits. Verification is RSA's strength:
+RSA-2048 is the only suite besides Ed25519 that meets the goal of 10\,000
+verifications per second per core, RSA-3072 nearly does, and the RSA hybrid
+verifies faster than the P-384 hybrid (0.16 against 0.22\,ms). Signing is
+fast in Chrome, which signs RSA-3072 faster than P-384, but slow in pure
+Rust and in Firefox. The costs are size and key generation: an RSA-3072
+login is 2.4 times a P-384 one, and creating an RSA-3072 key takes from a
+third of a second to several seconds in a browser, once per account.
+Checking RSA signatures adds about 25\,kB to the compressed WebAssembly
+module; the prime search, which only a root-secret client needs, would add
+another 70\,kB, so the browser build leaves it out.
 
 \section{Building it into the browser}
 \label{sec:browser}
@@ -1269,6 +1332,7 @@ the protocol, an external audit, and measurements on phones.
 \bibitem{sec1} Certicom Research. \emph{SEC 1: Elliptic Curve Cryptography}, version 2.0. 2009.
 \bibitem{dilithium} L. Ducas, E. Kiltz, T. Lepoint, V. Lyubashevsky, P. Schwabe, G. Seiler and D. Stehlé. CRYSTALS-Dilithium: a lattice-based digital signature scheme. \emph{IACR Transactions on Cryptographic Hardware and Embedded Systems} 2018(1).
 \bibitem{lyubashevsky} V. Lyubashevsky. Fiat-Shamir with aborts: applications to lattice and factoring-based signatures. \emph{ASIACRYPT}, 2009.
+\bibitem{rfc8017} K. Moriarty, B. Kaliski, J. Jonsson and A. Rusch. \emph{PKCS \#1: RSA Cryptography Specifications Version 2.2}. RFC 8017, 2016.
 \bibitem{fips203} NIST. \emph{Module-Lattice-Based Key-Encapsulation Mechanism Standard}. FIPS 203, 2024.
 \bibitem{brendel} J. Brendel, C. Cremers, D. Jackson and M. Zhao. The provable security of Ed25519: theory and practice. \emph{IEEE Symposium on Security and Privacy}, 2021.
 \bibitem{brown} D. R. L. Brown. Generic groups, collision resistance, and ECDSA. \emph{Designs, Codes and Cryptography} 35(1), 2005.

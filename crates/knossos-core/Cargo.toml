@@ -10,7 +10,10 @@ publish.workspace = true
 workspace = true
 
 [features]
-default = ["std", "getrandom", "precomputed-tables", "identity-lock"]
+default = ["std", "getrandom", "precomputed-tables", "identity-lock", "rsa-keygen"]
+# Derive RSA site keys from a seed (a prime search). Verifiers and the
+# browser, whose RSA keys come from WebCrypto, do not need it.
+rsa-keygen = []
 # Recovery for root-secret clients: a hybrid P-384 + ML-KEM-768 identity
 # lock, so the everyday client can enrol recovery keys without holding the
 # rescue code. Not needed to verify, nor by the browser prototype.
@@ -28,6 +31,8 @@ aws-lc = ["std", "dep:aws-lc-rs"]
 ecdsa = { version = "0.17.0", default-features = false, features = ["algorithm"] }
 ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc", "zeroize"] }
 ml-kem = { version = "0.3.4", default-features = false, features = ["zeroize"], optional = true }
+# RSA-PSS suites (experimental): constant-time arithmetic from crypto-bigint.
+rsa = { version = "0.10.0", default-features = false }
 p384 = { version = "0.14.0", default-features = false, features = ["ecdsa"] }
 curve25519-dalek = { version = "5.1.0", default-features = false }
 ed25519-dalek = { version = "3.0.0", default-features = false, features = ["zeroize", "hazmat", "fast"] }

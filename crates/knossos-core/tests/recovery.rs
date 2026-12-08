@@ -42,7 +42,7 @@ fn vi(kind: ProofType) -> VerifyInput<'static> {
 fn registration_enrols_a_recovery_key_under_the_proof() {
     let rp_id = rp();
     let md = Metadata::default();
-    for suite in Suite::ALL {
+    for suite in common::suites() {
         let key = account_key(Suite::P384MlDsa44);
         let blk = block(&code(7), suite);
         let reg = register_with_recovery(

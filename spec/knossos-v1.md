@@ -28,11 +28,22 @@ proof is valid only under the suite it was made for.
 | `0x01` | `ed25519` | Ed25519 point, 32 bytes | Ed25519 signature `R || s`, 64 bytes |
 | `0x02` | `p384` | compressed SEC 1 P-384 point, 49 bytes | ECDSA P-384 / SHA-384 `r || s`, 96 bytes |
 | `0x03` | `p384-mldsa44` | P-384 key `||` ML-DSA-44 key, 49 + 1312 = 1361 bytes | ECDSA signature `||` ML-DSA-44 signature, 96 + 2420 = 2516 bytes |
+| `0x04` | `rsa2048` (experimental) | RSA modulus, 256 bytes | RSA-PSS, SHA-256, 256 bytes |
+| `0x05` | `rsa3072` (experimental) | RSA modulus, 384 bytes | RSA-PSS, SHA-384, 384 bytes |
+| `0x06` | `rsa3072-mldsa44` (experimental) | RSA-3072 modulus `||` ML-DSA-44 key, 384 + 1312 = 1696 bytes | RSA-PSS signature `||` ML-DSA-44 signature, 384 + 2420 = 2804 bytes |
 
 Suite `0x03` is a hybrid: both signatures are over the same transcript and
 both MUST verify. It stays secure if either P-384 or ML-DSA-44 is broken,
 and is the only suite expected to resist a quantum computer. Suites `0x01`
 and `0x02` rest on elliptic curves alone.
+
+Suites `0x04` to `0x06` are an experiment. They use RSA-PSS (RFC 8017,
+section 8.1) with `e = 65537`, MGF1 over the suite's hash and a salt as long
+as the hash (32 bytes with SHA-256 for RSA-2048, 48 bytes with SHA-384 for
+RSA-3072). They rest on factoring rather than on elliptic curves, so suite
+`0x06` is a hybrid with no curve at all, which stays secure if either
+factoring or ML-DSA-44 holds. A quantum computer breaks RSA as it breaks
+the curves.
 
 A verifier MUST be configurable with the set of suites it accepts, and MUST
 reject any proof or registration of another suite (section 6.3, step 2).
@@ -82,6 +93,15 @@ The key pair `(x, X)` comes from `site_seed` as follows.
 `epoch` starts at 0 and increments by one on each rotation. The suite byte in
 `info` gives each suite an independent key from the same root; suite `0x01`
 omits it for compatibility with keys derived before suites existed.
+
+For suites `0x04` to `0x06` a key is not a simple function of the seed: the
+reference implementation runs the `rsa` crate's prime search (two primes,
+`e = 65537`) on a random stream of `HMAC-SHA-512(K, u64(i))` blocks, `i = 0,
+1, ...`, where `K = HMAC-SHA-512(site_seed, "knossos/v1/rsa-key" || 0x00 ||
+suite)`. Another implementation would have to reproduce that search exactly
+to derive the same key, so derived RSA keys are portable only within one
+implementation. The ML-DSA-44 half of suite `0x06` is derived as for suite
+`0x03`. Browser clients generate RSA keys with WebCrypto instead.
 
 ### 3.1 Accounts
 
@@ -353,6 +373,10 @@ rotation whose `suite_next` it does not accept.
 - Suite `0x03`: `proof = ecdsa || mldsa`, where `ecdsa` is as for suite
   `0x02` and `mldsa = ML-DSA.Sign(sk, M, ctx = "")` (FIPS 204, algorithm 2,
   pure mode, empty context string), both over the same `M`.
+- Suites `0x04` and `0x05`: `proof = RSASSA-PSS-SIGN(M)` with the suite's
+  hash and salt length, exactly the modulus length.
+- Suite `0x06`: `proof = rsa || mldsa`, the suite `0x05` signature then the
+  ML-DSA-44 signature, both over the same `M`.
 
 Signers SHOULD hedge. In the reference implementation: for Ed25519 the
 RFC 8032 nonce prefix is replaced by
@@ -405,6 +429,18 @@ pass:
    `0x02` rules, or `ML-DSA.Verify(pk, M, mldsa, ctx = "")` (FIPS 204,
    algorithm 3) fails, including on a malformed signature encoding. Both
    halves MUST be checked; neither may be skipped when the other passes.
+
+   Suites `0x04` and `0x05`, RSA-PSS:
+   - `X` is not exactly the modulus length (256 or 384 bytes) with its top
+     bit set, or `n` is even;
+   - the signature is not exactly the modulus length, or read as a
+     big-endian integer is not below `n`;
+   - RSASSA-PSS-VERIFY (RFC 8017, section 8.1.2) of `M` fails with the
+     suite's hash, MGF1 and salt length.
+
+   Suite `0x06`, hybrid: the RSA-3072 half of `X` and the RSA signature
+   fail the suite `0x05` rules, or the ML-DSA-44 half fails as for suite
+   `0x03`. Both halves MUST be checked.
 7. Atomically insert `(key_id, nonce)` into a replay cache, and reject if the
    pair is already present. An entry MUST be kept until the proof can no
    longer be accepted by any endpoint sharing the cache: until the
@@ -580,6 +616,8 @@ available as section 3.3 requires.
 | `knossos/v1/request` | request context, section 6.1 |
 | `knossos/v1/rotate` | rotate contexts, sections 6.1 and 6.5 (`0x00` current key, `0x01` next key) |
 | `knossos/v1/hedge` | Ed25519 nonce hedging, section 6.2 |
+| `knossos/v1/rsa-key` | RSA prime-search stream from a site seed, section 3 (experimental) |
+| `knossos/v1/rsa-pss` | RSA-PSS salt and blinding stream in the reference signer (experimental) |
 | `knossos/v1/challenge` | challenge MAC, section 6.4 |
 | `knossos/v1/rescue-code` | rescue-code check value, section 3.3 |
 | `knossos/v1/recovery-key` | HKDF salt for a recovery key, section 3.3 |

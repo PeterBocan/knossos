@@ -330,6 +330,10 @@ pub(crate) enum Secret {
     Ed25519(SigningKey),
     EcdsaP384(p384_ecdsa::SigningKey),
     P384MlDsa44(p384_ecdsa::SigningKey, Box<ExpandedSigningKey<MlDsa44>>),
+    #[cfg(feature = "rsa-keygen")]
+    Rsa(crate::rsa_suite::Private),
+    #[cfg(feature = "rsa-keygen")]
+    RsaMlDsa44(crate::rsa_suite::Private, Box<ExpandedSigningKey<MlDsa44>>),
 }
 
 impl SiteKey {
@@ -358,21 +362,34 @@ impl SiteKey {
             }
             Suite::P384MlDsa44 => {
                 let ec = p384_from_seed(seed);
-                let mut xi = hmac_sha512(seed)
-                    .chain_update(ML_DSA_44_KEY_TAG)
-                    .chain_update([0u8])
-                    .finalize()
-                    .into_bytes();
-                let mut xi32 = ml_dsa::Seed::default();
-                xi32.copy_from_slice(&xi[..32]);
-                xi.zeroize();
-                let pq = Box::new(ExpandedSigningKey::<MlDsa44>::from_seed(&xi32));
-                xi32.zeroize();
+                let pq = ml_dsa_from_seed(seed);
                 let public = PublicKey::from_inner(Inner::P384MlDsa44(
                     *ec.verifying_key(),
                     Box::new(pq.verifying_key()),
                 ));
                 (Secret::P384MlDsa44(ec, pq), public)
+            }
+            #[cfg(feature = "rsa-keygen")]
+            Suite::Rsa2048 | Suite::Rsa3072 => {
+                let size = rsa_size(suite);
+                let (private, public) = crate::rsa_suite::from_seed(size, seed);
+                (
+                    Secret::Rsa(private),
+                    PublicKey::from_inner(Inner::Rsa(size, public)),
+                )
+            }
+            #[cfg(feature = "rsa-keygen")]
+            Suite::Rsa3072MlDsa44 => {
+                let size = crate::rsa_suite::Size::Rsa3072;
+                let (private, public) = crate::rsa_suite::from_seed(size, seed);
+                let pq = ml_dsa_from_seed(seed);
+                let public =
+                    PublicKey::from_inner(Inner::RsaMlDsa44(public, Box::new(pq.verifying_key())));
+                (Secret::RsaMlDsa44(private, pq), public)
+            }
+            #[cfg(not(feature = "rsa-keygen"))]
+            Suite::Rsa2048 | Suite::Rsa3072 | Suite::Rsa3072MlDsa44 => {
+                panic!("deriving an RSA key needs the rsa-keygen feature")
             }
         };
         Self {
@@ -408,6 +425,29 @@ impl SiteKey {
 }
 
 /// The P-384 secret scalar for a site seed, by rejection sampling.
+/// The ML-DSA-44 key of a hybrid suite from its site seed.
+fn ml_dsa_from_seed(seed: &[u8; 32]) -> Box<ExpandedSigningKey<MlDsa44>> {
+    let mut xi = hmac_sha512(seed)
+        .chain_update(ML_DSA_44_KEY_TAG)
+        .chain_update([0u8])
+        .finalize()
+        .into_bytes();
+    let mut xi32 = ml_dsa::Seed::default();
+    xi32.copy_from_slice(&xi[..32]);
+    xi.zeroize();
+    let pq = Box::new(ExpandedSigningKey::<MlDsa44>::from_seed(&xi32));
+    xi32.zeroize();
+    pq
+}
+
+/// The RSA size of an RSA-only suite.
+pub(crate) fn rsa_size(suite: Suite) -> crate::rsa_suite::Size {
+    match suite {
+        Suite::Rsa2048 => crate::rsa_suite::Size::Rsa2048,
+        _ => crate::rsa_suite::Size::Rsa3072,
+    }
+}
+
 fn p384_from_seed(seed: &[u8; 32]) -> p384_ecdsa::SigningKey {
     p384_scalar(seed, P384_KEY_TAG)
 }
@@ -455,6 +495,8 @@ pub(crate) enum Inner {
     Ed25519(VerifyingKey),
     EcdsaP384(p384_ecdsa::VerifyingKey),
     P384MlDsa44(p384_ecdsa::VerifyingKey, Box<ml_dsa::VerifyingKey<MlDsa44>>),
+    Rsa(crate::rsa_suite::Size, crate::rsa_suite::Public),
+    RsaMlDsa44(crate::rsa_suite::Public, Box<ml_dsa::VerifyingKey<MlDsa44>>),
 }
 
 fn p384_bytes(key: &p384_ecdsa::VerifyingKey) -> [u8; P384_PUBLIC_KEY_LEN] {
@@ -487,6 +529,18 @@ impl PublicKey {
                 let mut b = p384_bytes(ec).to_vec();
                 b.extend_from_slice(&pq.encode());
                 (Suite::P384MlDsa44, b)
+            }
+            Inner::Rsa(size, k) => (
+                match size {
+                    crate::rsa_suite::Size::Rsa2048 => Suite::Rsa2048,
+                    crate::rsa_suite::Size::Rsa3072 => Suite::Rsa3072,
+                },
+                crate::rsa_suite::encode(k),
+            ),
+            Inner::RsaMlDsa44(rsa, pq) => {
+                let mut b = crate::rsa_suite::encode(rsa);
+                b.extend_from_slice(&pq.encode());
+                (Suite::Rsa3072MlDsa44, b)
             }
         };
         Self {
@@ -537,6 +591,17 @@ impl PublicKey {
                 let pq = EncodedVerifyingKey::<MlDsa44>::try_from(pq)
                     .map_err(|_| Error::InvalidPublicKey)?;
                 Inner::P384MlDsa44(ec, Box::new(ml_dsa::VerifyingKey::decode(&pq)))
+            }
+            Suite::Rsa2048 | Suite::Rsa3072 => {
+                let size = rsa_size(suite);
+                Inner::Rsa(size, crate::rsa_suite::decode(size, bytes)?)
+            }
+            Suite::Rsa3072MlDsa44 => {
+                let (rsa, pq) = bytes.split_at(crate::envelope::RSA_3072_LEN);
+                let rsa = crate::rsa_suite::decode(crate::rsa_suite::Size::Rsa3072, rsa)?;
+                let pq = EncodedVerifyingKey::<MlDsa44>::try_from(pq)
+                    .map_err(|_| Error::InvalidPublicKey)?;
+                Inner::RsaMlDsa44(rsa, Box::new(ml_dsa::VerifyingKey::decode(&pq)))
             }
         };
         Ok(Self {

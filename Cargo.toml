@@ -23,3 +23,11 @@ opt-level = "s"
 lto = true
 codegen-units = 1
 panic = "abort"
+
+# RSA key generation (a prime search) is very slow unoptimised; keep tests fast.
+[profile.dev.package.crypto-bigint]
+opt-level = 3
+[profile.dev.package.crypto-primes]
+opt-level = 3
+[profile.dev.package.rsa]
+opt-level = 3

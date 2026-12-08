@@ -109,6 +109,13 @@ pub(crate) fn check_signature(
             let pq_ok = check_ml_dsa_44(pq, message, pq_proof);
             ec_ok.and(pq_ok)
         }
+        Inner::Rsa(_, key) => crate::rsa_suite::verify(key, message, proof),
+        Inner::RsaMlDsa44(rsa, pq) => {
+            let (rsa_proof, pq_proof) = proof.split_at(crate::envelope::RSA_3072_LEN);
+            let rsa_ok = crate::rsa_suite::verify(rsa, message, rsa_proof);
+            let pq_ok = check_ml_dsa_44(pq, message, pq_proof);
+            rsa_ok.and(pq_ok)
+        }
     }
 }
 
@@ -479,17 +486,32 @@ fn dummy_key(suite: Suite) -> PublicKey {
                 .verifying_key();
             PublicKey::from_inner(Inner::P384MlDsa44(p384(), alloc::boxed::Box::new(pq)))
         }
+        Suite::Rsa2048 | Suite::Rsa3072 => {
+            let size = crate::identity::rsa_size(suite);
+            PublicKey::from_inner(Inner::Rsa(size, crate::rsa_suite::dummy(size)))
+        }
+        Suite::Rsa3072MlDsa44 => {
+            let pq = ml_dsa::ExpandedSigningKey::<MlDsa44>::from_seed(&ml_dsa::Seed::default())
+                .verifying_key();
+            PublicKey::from_inner(Inner::RsaMlDsa44(
+                crate::rsa_suite::dummy(crate::rsa_suite::Size::Rsa3072),
+                alloc::boxed::Box::new(pq),
+            ))
+        }
     }
 }
 
 #[cfg(feature = "std")]
 fn with_dummy_key<R>(suite: Suite, f: impl FnOnce(&PublicKey) -> R) -> R {
     use std::sync::OnceLock;
-    static KEYS: [OnceLock<PublicKey>; 3] = [OnceLock::new(), OnceLock::new(), OnceLock::new()];
+    static KEYS: [OnceLock<PublicKey>; 6] = [const { OnceLock::new() }; 6];
     let slot = match suite {
         Suite::Ed25519 => &KEYS[0],
         Suite::EcdsaP384 => &KEYS[1],
         Suite::P384MlDsa44 => &KEYS[2],
+        Suite::Rsa2048 => &KEYS[3],
+        Suite::Rsa3072 => &KEYS[4],
+        Suite::Rsa3072MlDsa44 => &KEYS[5],
     };
     f(slot.get_or_init(|| dummy_key(suite)))
 }

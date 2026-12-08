@@ -7,6 +7,9 @@
 //! KNOSSOS_UPDATE_VECTORS=1 cargo test -p knossos-core --test vectors
 //! ```
 
+// RSA vectors need key derivation, so the file is generated only with it.
+#![cfg(feature = "rsa-keygen")]
+
 mod common;
 
 use std::path::PathBuf;

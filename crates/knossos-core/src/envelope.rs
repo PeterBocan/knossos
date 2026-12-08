@@ -37,9 +37,9 @@ use crate::{
 /// Length of the fixed fields before the metadata.
 pub const HEADER_LEN: usize = 44;
 /// Length of the longest proof of any suite.
-pub const MAX_PROOF_LEN: usize = Suite::P384MlDsa44.proof_len();
+pub const MAX_PROOF_LEN: usize = Suite::Rsa3072MlDsa44.proof_len();
 /// Length of the longest public key of any suite.
-pub const MAX_PUBLIC_KEY_LEN: usize = Suite::P384MlDsa44.public_key_len();
+pub const MAX_PUBLIC_KEY_LEN: usize = Suite::Rsa3072MlDsa44.public_key_len();
 /// Length of the shortest possible envelope: Ed25519, no metadata.
 pub const MIN_ENVELOPE_LEN: usize = HEADER_LEN + Suite::Ed25519.proof_len();
 /// Length of the longest possible envelope of any suite.
@@ -69,6 +69,10 @@ pub const P384_SIGNATURE_LEN: usize = 96;
 pub const ML_DSA_44_PUBLIC_KEY_LEN: usize = 1312;
 /// Length of an ML-DSA-44 signature.
 pub const ML_DSA_44_SIGNATURE_LEN: usize = 2420;
+/// Length of an RSA-2048 modulus, public key and signature.
+pub const RSA_2048_LEN: usize = 256;
+/// Length of an RSA-3072 modulus, public key and signature.
+pub const RSA_3072_LEN: usize = 384;
 
 /// The proof system an envelope uses. The suite is part of the transcript,
 /// so a proof made under one suite cannot be presented as another.
@@ -85,11 +89,30 @@ pub enum Suite {
     /// must verify. Public key `P-384 key || ML-DSA-44 key`, 1361 bytes;
     /// proof `ECDSA signature || ML-DSA-44 signature`, 2516 bytes.
     P384MlDsa44 = 0x03,
+    /// Experimental. RSA-PSS (RFC 8017) with a 2048-bit modulus, SHA-256,
+    /// MGF1-SHA-256, a 32-byte salt and `e = 65537`. Public key: the
+    /// modulus, 256 bytes; proof 256 bytes.
+    Rsa2048 = 0x04,
+    /// Experimental. RSA-PSS with a 3072-bit modulus, SHA-384,
+    /// MGF1-SHA-384, a 48-byte salt and `e = 65537`. Public key 384 bytes,
+    /// proof 384 bytes.
+    Rsa3072 = 0x05,
+    /// Experimental. RSA-3072 and ML-DSA-44 over the same transcript, both
+    /// required: a hybrid with no elliptic curve. Public key 384 + 1312 =
+    /// 1696 bytes; proof 384 + 2420 = 2804 bytes.
+    Rsa3072MlDsa44 = 0x06,
 }
 
 impl Suite {
     /// Every suite this implementation knows, oldest first.
-    pub const ALL: [Self; 3] = [Self::Ed25519, Self::EcdsaP384, Self::P384MlDsa44];
+    pub const ALL: [Self; 6] = [
+        Self::Ed25519,
+        Self::EcdsaP384,
+        Self::P384MlDsa44,
+        Self::Rsa2048,
+        Self::Rsa3072,
+        Self::Rsa3072MlDsa44,
+    ];
 
     /// Parses the suite byte.
     ///
@@ -101,6 +124,9 @@ impl Suite {
             0x01 => Ok(Self::Ed25519),
             0x02 => Ok(Self::EcdsaP384),
             0x03 => Ok(Self::P384MlDsa44),
+            0x04 => Ok(Self::Rsa2048),
+            0x05 => Ok(Self::Rsa3072),
+            0x06 => Ok(Self::Rsa3072MlDsa44),
             other => Err(Error::UnsupportedSuite(other)),
         }
     }
@@ -118,6 +144,9 @@ impl Suite {
             Self::Ed25519 => 32,
             Self::EcdsaP384 => P384_PUBLIC_KEY_LEN,
             Self::P384MlDsa44 => P384_PUBLIC_KEY_LEN + ML_DSA_44_PUBLIC_KEY_LEN,
+            Self::Rsa2048 => RSA_2048_LEN,
+            Self::Rsa3072 => RSA_3072_LEN,
+            Self::Rsa3072MlDsa44 => RSA_3072_LEN + ML_DSA_44_PUBLIC_KEY_LEN,
         }
     }
 
@@ -128,6 +157,9 @@ impl Suite {
             Self::Ed25519 => 64,
             Self::EcdsaP384 => P384_SIGNATURE_LEN,
             Self::P384MlDsa44 => P384_SIGNATURE_LEN + ML_DSA_44_SIGNATURE_LEN,
+            Self::Rsa2048 => RSA_2048_LEN,
+            Self::Rsa3072 => RSA_3072_LEN,
+            Self::Rsa3072MlDsa44 => RSA_3072_LEN + ML_DSA_44_SIGNATURE_LEN,
         }
     }
 
@@ -138,6 +170,9 @@ impl Suite {
             Self::Ed25519 => "ed25519",
             Self::EcdsaP384 => "p384",
             Self::P384MlDsa44 => "p384-mldsa44",
+            Self::Rsa2048 => "rsa2048",
+            Self::Rsa3072 => "rsa3072",
+            Self::Rsa3072MlDsa44 => "rsa3072-mldsa44",
         }
     }
 

@@ -23,6 +23,9 @@ holds its key; the idea is SQRL's identity lock, which Knossos builds on.
 | `ed25519` (`0x01`) | 108 B | 64 B | 32 B | Schnorr signature, Ed25519 encoding |
 | `p384` (`0x02`) | 140 B | 96 B | 49 B | ECDSA P-384 |
 | `p384-mldsa44` (`0x03`, default) | 2560 B | 2516 B | 1361 B | ECDSA P-384 and ML-DSA-44; both must verify |
+| `rsa2048` (`0x04`, experimental) | 300 B | 256 B | 256 B | RSA-PSS, SHA-256 |
+| `rsa3072` (`0x05`, experimental) | 428 B | 384 B | 384 B | RSA-PSS, SHA-384 |
+| `rsa3072-mldsa44` (`0x06`, experimental) | 2848 B | 2804 B | 1696 B | RSA-3072 and ML-DSA-44, no elliptic curve; both must verify |
 
 ## What is here
 

@@ -83,6 +83,22 @@ impl SiteKey {
                 out.extend_from_slice(&ml_dsa_sign(pq, message, pq_entropy.as_deref()));
                 out
             }
+            #[cfg(feature = "rsa-keygen")]
+            Secret::Rsa(key) => crate::rsa_suite::sign(key, self.expose_seed(), message, entropy),
+            #[cfg(feature = "rsa-keygen")]
+            Secret::RsaMlDsa44(rsa, pq) => {
+                let rsa_entropy = entropy.map(|e| split_entropy(e, 1));
+                let pq_entropy = entropy.map(|e| split_entropy(e, 2));
+                let mut out = Vec::with_capacity(self.suite().proof_len());
+                out.extend_from_slice(&crate::rsa_suite::sign(
+                    rsa,
+                    self.expose_seed(),
+                    message,
+                    rsa_entropy.as_deref(),
+                ));
+                out.extend_from_slice(&ml_dsa_sign(pq, message, pq_entropy.as_deref()));
+                out
+            }
         }
     }
 }
