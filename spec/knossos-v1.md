@@ -213,8 +213,10 @@ lock       = D (compressed, 49 bytes) || ek (1184 bytes) || handle_key
 ```
 
 The code therefore restores the root on a new device. The everyday client
-keeps `root` and `lock`, never `u`. To enrol at a site it draws 32 fresh
-bytes `e_r` and computes
+keeps `root` and `lock` but not `u`, which it handles only at set-up, restore
+and recovery. `handle_key` is confidential: whoever holds it can compute the
+person's recovery handle at any site and so find and link their accounts. To
+enrol at a site it draws 32 fresh bytes `e_r` and computes
 
 ```
 e        = P-384 scalar from e_r, tag "knossos/v1/identity-lock-p384"; E = [e]G
