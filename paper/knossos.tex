@@ -846,8 +846,8 @@ to make a per-site unlock key without holding the unlock secret, with a
 hybrid KEM in place of the elliptic-curve exchange. The literature knows
 the idea as asynchronous remote key generation (ARKG)~\cite{arkg}, proposed
 for WebAuthn account recovery, with KEM-based post-quantum
-versions~\cite{pqarkg}; we have not proved ARKG's notions, unlinkable
-derived public keys and secure derived private keys, for this construction.
+versions~\cite{pqarkg}; we have not proved ARKG's security properties, among them that derived
+public keys are unlinkable, for this construction.
 The combiner hashes both
 shared secrets with both ciphertexts and both public keys; modelling the
 hash as a random oracle, such a combiner is secure against chosen-ciphertext
@@ -961,7 +961,8 @@ from single-key security with a loss linear in the number of
 keys~\cite{gms}. Because $X$ is part of $M$, the protocol also resists key
 substitution~\cite{menezessmart,porninstern}: nobody can present a second key under which a
 signature they have seen verifies, since the signed message names the key;
-ML-DSA has this property by itself~\cite{buff}. The request context also
+ML-DSA is designed to have this property by itself, since it signs a hash of
+the public key with the message~\cite{fips204,buff}. The request context also
 relies on the collision resistance of SHA-256. For the hybrid
 suite the concatenation of two signatures on one message is EUF-CMA if
 either component is~\cite{bindel}. Plain concatenation is separable: one
@@ -1064,9 +1065,13 @@ the prototype, whose client is the page, cannot ensure.
 
 \paragraph{Unlinkability.} At the protocol layer: with a root-secret client,
 site seeds are HKDF outputs under $k$; treating HKDF as a
-PRF keyed by its input keying material, which for HMAC is the dual-PRF
-assumption~\cite{dualprf} rather than HKDF's extraction
-result~\cite{krawczyk}, keys for distinct $(\mathit{rp}, e, \suite, a)$ are
+PRF keyed by its input keying material, which asks HMAC to be a PRF when
+keyed through its message input (swap-PRF security~\cite{dualprf}) and is
+not what HKDF's extraction result~\cite{krawczyk}, which needs a random
+salt, provides. That security is proven for salts of one fixed
+length~\cite{dualprf}; \knossos's labels have several lengths, none a
+zero-padding of another, which avoids the known attacks but is not covered
+by the theorem as stated. On this assumption, keys for distinct $(\mathit{rp}, e, \suite, a)$ are
 independent to anyone without $k$, so neither different sites nor one site
 holding two of a person's accounts can link them; only a persona tag, sent
 when a site asks, links accounts within that site. In the prototype the keys
