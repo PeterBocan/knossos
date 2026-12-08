@@ -950,10 +950,11 @@ link them.
 an unknown $\mathit{kid}$ costs a dummy verification after the same
 pre-checks (Section~\ref{sec:fresh}). In our benchmark, which compares the
 two paths directly, rejecting a bad proof under a registered key and a proof
-for an unregistered key took the same time to within 1\% for every suite,
-with pure-Rust verification. We did not test the AWS-LC path, or whether a
-difference that small can be seen over a network; exploiting one would
-require already knowing $X$, from which $\mathit{kid}$ is computed.
+for an unregistered key differed by at most 3\% in median for every suite,
+in either direction, and a proof that fails an encoding check is rejected
+in microseconds on both. We did not test whether differences that small can
+be seen over a network; exploiting one would require already knowing $X$,
+from which $\mathit{kid}$ is computed.
 
 \paragraph{Elliptic curves falling.} A quantum computer running Shor's
 algorithm~\cite{shor}, or a classical advance, which the 2026 advisory may or
