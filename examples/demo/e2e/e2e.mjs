@@ -291,9 +291,9 @@ async function registered(ctx, query, name) {
   // The used code is spent; the new one works.
   await b.click("#logout");
   await b.waitForSelector("#signed-out:not([hidden])");
-  const probe = await b.evaluate(async (c) => (await fetch(`/api/recovery?handle=${window.knossos.recoveryHandle(c)}`)).status, code);
+  const probe = await b.evaluate(async (c) => (await fetch("/api/recovery", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ handle: window.knossos.recoveryHandle(c) }) })).status, code);
   assert.equal(probe, 404, "the old rescue code is used up");
-  const probeNew = await b.evaluate(async (c) => (await fetch(`/api/recovery?handle=${window.knossos.recoveryHandle(c)}`)).status, newCode);
+  const probeNew = await b.evaluate(async (c) => (await fetch("/api/recovery", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ handle: window.knossos.recoveryHandle(c) }) })).status, newCode);
   assert.equal(probeNew, 200);
   // A mistyped code is caught before anything is sent.
   const typo = code.slice(0, -1) + (code.endsWith("0") ? "1" : "0");
@@ -310,6 +310,40 @@ async function registered(ctx, query, name) {
   results.push({ label: "recovery", status: `injected rotation undone in another browser; register ${regSize} B, recover ${recoverSize} B` });
   await ctxA.close();
   await ctxB.close();
+}
+
+// A registration whose answer is lost: the site enrolled the rescue code,
+// the page never heard. Retrying must keep the same code, and signing in
+// must confirm that it is the account's.
+{
+  const ctx = await browser.newContext({ viewport: { width: 1280, height: 1600 } });
+  const p = await page(ctx, "?suite=p384");
+  await p.click("#create-key");
+  await p.waitForSelector("#key-facts:not([hidden])");
+  await p.fill("#name", "Lost");
+  let drop = true;
+  await p.route("**/api/register", async (route) => {
+    await route.fetch(); // the site handles it
+    if (drop) {
+      drop = false;
+      await route.abort(); // the answer never arrives
+    } else {
+      await route.continue();
+    }
+  });
+  await p.click("#register");
+  await p.waitForFunction(() => document.querySelector("#rescue-banner").dataset.state === "unknown-register");
+  const code = await text(p, "#rescue-code");
+  await p.unroute("**/api/register");
+  await p.click("#register");
+  await p.waitForFunction(() => /already has an account/.test(document.querySelector("#account-status").textContent));
+  assert.equal(await text(p, "#rescue-code"), code, "the retry keeps the code");
+  await p.click("#login");
+  await p.waitForSelector("#signed-in:not([hidden])");
+  await p.waitForFunction(() => document.querySelector("#rescue-banner").dataset.state === "final");
+  assert.equal(await text(p, "#rescue-code"), code);
+  results.push({ label: "lost registration answer", status: "code kept through the retry and confirmed at sign-in" });
+  await ctx.close();
 }
 
 // A labelled account is recovered from a browser that does not know the

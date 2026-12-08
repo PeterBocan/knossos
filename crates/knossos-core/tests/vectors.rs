@@ -766,6 +766,7 @@ fn generate() -> Value {
         let _ = verify_rotation(
             &parsed,
             current.0.public_key(),
+            None,
             1,
             &VerifyInput::new(&rp_id, ProofType::Rotate, TS),
         )

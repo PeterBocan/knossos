@@ -327,18 +327,20 @@ pub struct VerifiedRotation {
 /// Checks the current key's proof over
 /// `rotate_context(X_next, next_epoch)`, the next key's proof over
 /// `rotate_accept_context(current key_id, current nonce)`, that the next
-/// key differs from the current one, and that an Ed25519 next key has
-/// prime order. `input.kind` must be [`ProofType::Rotate`] and
+/// key differs from the current one and from the record's recovery key,
+/// and that an Ed25519 next key has prime order. `input.kind` must be [`ProofType::Rotate`] and
 /// `input.context` is ignored. The verifier must also apply its suite
 /// policy to the next key's suite.
 ///
 /// # Errors
 ///
 /// As for [`verify`], for either proof, plus [`Error::WeakPublicKey`], and
-/// [`Error::InvalidContext`] if the next key is the current key.
+/// [`Error::InvalidContext`] if the next key is the current key, and
+/// [`Error::InvalidRecovery`] if it is the record's recovery key.
 pub fn verify_rotation(
     request: &RotationRequest,
     current_key: &PublicKey,
+    recovery_key: Option<&PublicKey>,
     next_epoch: u32,
     input: &VerifyInput<'_>,
 ) -> Result<VerifiedRotation, Error> {
@@ -356,6 +358,9 @@ pub fn verify_rotation(
     )?;
     if request.next_public_key == *current_key {
         return Err(Error::InvalidContext);
+    }
+    if recovery_key.is_some_and(|r| request.next_public_key == *r) {
+        return Err(Error::InvalidRecovery);
     }
     let accept = transcript::rotate_accept_context(request.current.key_id, &request.current.nonce);
     let next = verify(

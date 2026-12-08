@@ -534,6 +534,14 @@ async fn stored_suite_must_match_envelope() {
     );
 }
 
+fn rec(pk: &PublicKey, epoch: u32) -> knossos_server::RotationRecord {
+    knossos_server::RotationRecord {
+        key: pk.clone(),
+        epoch,
+        recovery_key: None,
+    }
+}
+
 fn rotation(current: &SiteKey, next: &SiteKey, next_epoch: u32, md: &Metadata) -> Vec<u8> {
     let rp_id = rp();
     let md = &with_origin(md);
@@ -566,7 +574,7 @@ async fn rotation_to_the_hybrid_suite() {
     let wire = rotation(&current, &next, 1, &md);
     let pk = current.public_key().clone();
     let record = |id| {
-        let found = (id == pk.key_id()).then(|| (pk.clone(), 0));
+        let found = (id == pk.key_id()).then(|| rec(&pk, 0));
         async move { found }
     };
     let rotated = v
@@ -596,7 +604,7 @@ async fn rotation_checks_epoch_key_and_policy() {
     let v = verifier();
     let err = v
         .rotate(&wire, NOW, Freshness::Timestamp, |_| {
-            let r = Some((pk.clone(), 3));
+            let r = Some(rec(&pk, 3));
             async move { r }
         })
         .await
@@ -617,7 +625,7 @@ async fn rotation_checks_epoch_key_and_policy() {
     let strict = verifier().with_suites(&[Suite::Ed25519, Suite::P384MlDsa44]);
     let err = strict
         .rotate(&wire, NOW, Freshness::Timestamp, |_| {
-            let r = Some((pk.clone(), 0));
+            let r = Some(rec(&pk, 0));
             async move { r }
         })
         .await
@@ -630,7 +638,7 @@ async fn rotation_checks_epoch_key_and_policy() {
     // Challenge mode refuses a rotation without challenges.
     let err = verifier()
         .rotate(&wire, NOW, Freshness::Challenge, |_| {
-            let r = Some((pk.clone(), 0));
+            let r = Some(rec(&pk, 0));
             async move { r }
         })
         .await
@@ -882,5 +890,31 @@ async fn recover_proofs_only_through_recover() {
         .await
         .unwrap_err(),
         Rejection::InvalidProof(Reason::WrongType)
+    );
+}
+
+#[tokio::test]
+async fn rotation_cannot_move_to_the_recovery_key() {
+    use knossos_core::recovery::RescueCode;
+    let v = verifier();
+    let current = site_key_for(Suite::Ed25519);
+    let r = RescueCode::from_bytes([1; 16]).recovery_key(Suite::P384MlDsa44, &rp());
+    let wire = rotation(&current, &r, 1, &Metadata::default());
+    let pk = current.public_key().clone();
+    let rpk = r.public_key().clone();
+    let err = v
+        .rotate(&wire, NOW, Freshness::Timestamp, |_| {
+            let rec = Some(knossos_server::RotationRecord {
+                key: pk.clone(),
+                epoch: 0,
+                recovery_key: Some(rpk.clone()),
+            });
+            async move { rec }
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err,
+        Rejection::InvalidProof(Reason::Proof(knossos_core::Error::InvalidRecovery))
     );
 }
