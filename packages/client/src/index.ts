@@ -1145,7 +1145,9 @@ export class KnossosClient {
    * current key, bound to that endpoint. Works whether or not this browser
    * started the rotation: a rotation started by injected script shows up
    * in the site's account data, and the current key can stop it until it
-   * takes effect. On success any pending key here is forgotten.
+   * takes effect. On success any pending key here is forgotten. Sites
+   * should require a challenge, so that a cancellation cannot be signed
+   * ahead of time; pass it in `options.challenge`.
    */
   async cancelRotation(url: string, options: ProofOptions = {}): Promise<Response> {
     const res = await this.fetch(url, { method: "POST" }, options);

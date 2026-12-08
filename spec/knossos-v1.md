@@ -540,7 +540,7 @@ A verifier MUST:
 1. Decode the request (section 5) and check both suites against its policy
    (section 1.1), including the next key's.
 2. Apply the freshness checks (section 6.3 step 3, or section 6.4) to both
-   envelopes. Rotation SHOULD use challenge mode.
+   envelopes. Rotation MUST use challenge mode (see below).
 3. Look up the record by `current.key_id`; on a miss, proceed as for
    section 6.3. `epoch_next` is the record's stored epoch plus one, computed
    by the verifier, never taken from the client.
@@ -569,8 +569,23 @@ therefore apply a rotation only after a cooling-off period, during which:
 - the site shows the pending rotation to the user (and SHOULD notify them
   out of band where it can);
 - the current key can cancel the rotation with a request proof (type
-  request) bound to the site's cancellation endpoint; and
+  request) bound to the site's cancellation endpoint, which MUST be in
+  challenge mode; and
 - no further rotation of the record is accepted.
+
+Timestamp mode gives no recentness against someone who once had the use of a
+key without holding it, such as injected script using a non-extractable key:
+the client chooses the timestamp, so that party can sign proofs for any
+future time and use them later. Rotation and cancellation therefore MUST
+require a challenge. Otherwise pre-signed cancellations would let that party
+block every rotation the owner starts, and pre-signed rotations would let it
+take the account later. Pre-signed login proofs (and request proofs of
+timestamp-mode endpoints) remain usable until the record's key changes, by
+rotation or recovery; a site that needs recentness for logins MUST use
+challenge mode for them too. Rotation does not evict a party that holds the
+current key itself, which can cancel as well as the owner can: only recovery
+(section 6.6) does. Recovery may stay in timestamp mode, since the recovery
+key is offline and nobody can have signed with it ahead of time.
 
 A client SHOULD keep the next key until it learns the outcome: if the
 response is lost, only the server knows which key the record now has. Over

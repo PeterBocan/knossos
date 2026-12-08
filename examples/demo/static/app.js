@@ -164,7 +164,9 @@ function showRotation(account) {
 
 async function cancelRotation() {
   const el = $("account-status");
-  const res = await client.cancelRotation("/api/rotate/cancel");
+  // Cancelling needs a fresh challenge, so a cancellation cannot be signed
+  // ahead of time by script that once had the use of the key.
+  const res = await client.cancelRotation("/api/rotate/cancel", { challenge: await getChallenge() });
   status(el, res.ok ? "Rotation cancelled; the account keeps its current key." : `Cancel failed: ${res.status}.`, res.ok ? "ok" : "bad");
   const me = await fetch("/api/me");
   if (me.ok) showAccount((await me.json()).account);

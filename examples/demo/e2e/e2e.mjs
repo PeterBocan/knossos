@@ -241,6 +241,10 @@ async function registered(ctx, query, name) {
   await p.waitForFunction(() => document.body.dataset.ready === "true");
   await p.waitForSelector("#rotation-banner:not([hidden])");
   assert.match(await text(p, "#rotation-text"), /did not start/);
+  // A cancellation without a challenge is refused: it could have been
+  // signed ahead of time.
+  const stale = await p.evaluate(async () => (await window.knossos.cancelRotation("/api/rotate/cancel")).status);
+  assert.equal(stale, 401, "a cancellation in timestamp mode is refused");
   await p.click("#cancel-rotation");
   await p.waitForFunction(() => /Rotation cancelled/.test(document.querySelector("#account-status").textContent));
   await p.waitForTimeout(COOLING_OFF_MS + 1_000);

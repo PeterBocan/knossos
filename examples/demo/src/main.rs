@@ -749,10 +749,13 @@ async fn rotate(
 
 /// Cancels a pending rotation. Authorised by a request proof from the
 /// current key, bound to this endpoint, so neither a login proof nor the
-/// next key can be used for it.
+/// next key can be used for it. The proof must carry a server challenge:
+/// in timestamp mode, script that once borrowed the key could have signed
+/// cancellations for every future minute, and so blocked every rotation
+/// the owner starts.
 async fn cancel_rotation(
     State(app): State<Arc<App>>,
-    signed: Result<SignedRequest, Rejection>,
+    signed: Result<SignedRequest<true>, Rejection>,
 ) -> Response {
     let accepted = match signed {
         Ok(s) => s.proof,

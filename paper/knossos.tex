@@ -140,7 +140,7 @@ Passkeys & public key & nothing & none, or a sync provider & no & verified by th
 \addlinespace
 \knossos{} design & public key & nothing & none in login; a sync provider if the root is synchronised & no\textsuperscript{b} & up to the client & the identity code restores the root and recovers accounts \\
 \addlinespace
-\knossos{} prototype & public key & nothing & none & no\textsuperscript{a,b} & none & a rescue code per account moves it to another browser \\
+\knossos{} prototype & public key & nothing & none & proofs no\textsuperscript{a}; codes yes\textsuperscript{b} & none & a rescue code per account moves it to another browser \\
 \bottomrule
 \end{tabularx}
 \par\smallskip
@@ -418,15 +418,17 @@ another suite, for example from Ed25519 to the post-quantum hybrid
   identifier and the length of a cooling-off period.
   \item During the period the current key keeps working and the next one
   does not. The site shows the pending rotation to the user, and the current
-  key can cancel it with a signed request to the site's cancellation
-  endpoint.
+  key can cancel it with a signed request, carrying a fresh challenge, to
+  the site's cancellation endpoint.
   \item When the period ends the site switches the record to $X'$ and $e+1$,
   and the old key's sessions end. The client switches once the announced
   period has passed.
 \end{enumerate}
 The cooling-off period exists because a rotation needs only the current key's
 signature, so script injected into the site could otherwise hand the account
-to a key of its own. If the site's answer is lost, the client keeps the next
+to a key of its own. It protects against a party that can use the key for
+a while, not against one that holds it: that party can cancel as well as the
+owner can, and only recovery removes it. If the site's answer is lost, the client keeps the next
 key as pending, since only the site knows whether the rotation was
 scheduled.
 
@@ -737,6 +739,20 @@ proofs may carry it until it expires; challenge mode removes the need for a
 client clock and limits pre-computation to a challenge's lifetime, while
 single use still rests on the nonce.
 
+Timestamp mode gives no recentness against a party that once had the use of
+a key. The client chooses $t$, so script that can ask a non-extractable key
+for signatures can collect proofs for every future minute and spend them
+after it is gone: half a million signatures cover a year, two minutes of
+signing for Ed25519 in Chrome and half an hour for the hybrid
+(Table~\ref{tab:eval}). Such pre-signed proofs work until the record's key
+changes. Rotation and cancellation therefore require challenge mode;
+otherwise pre-signed cancellations would block every rotation the owner
+starts. Login in timestamp mode keeps the exposure, which is the price of
+its single round trip. A site can remove it with challenge mode, or keep
+one round trip by handing out the next challenge in each response, as DPoP
+does with its server nonce~\cite{rfc9449}; the prototype does not do the
+latter.
+
 After verification the site inserts $(\mathit{kid}, \nu)$ into a replay
 cache, atomically, and rejects a duplicate. An entry lives until the
 challenge's expiry, or until $t + 30$\,s, and never longer because of a
@@ -762,8 +778,8 @@ to both envelopes, and inserts both nonces into the replay cache.
 The site applies a verified rotation after the cooling-off period, which
 should last hours to days (10\,s in the demonstration), and confirms it with
 the headers \texttt{Knossos-Key-Id} and \texttt{Knossos-Rotation-Delay-Ms}.
-Cancellation must be a request proof by the current key bound to the
-cancellation endpoint, so neither a login proof nor the next key can cancel,
+Cancellation must be a request proof by the current key, in challenge mode,
+bound to the cancellation endpoint, so neither a login proof nor the next key can cancel,
 and a record with a pending rotation accepts no other. A rotation leaves the
 recovery key unchanged.
 
@@ -823,13 +839,24 @@ then uses $\mathit{ikm} = \sigma$, $\mathit{ikm}_h = \eta$ and
 $\mathit{data} = W \cat C$ (1137 bytes), and erases $w$, $\kappa$, $\sigma$ and
 the recovery key's private half. Only the identity code can compute $\sigma$
 again from the data, by $\mathrm{xcoord}([y]W)$ and $\mathrm{ML\text{-}KEM.Decaps}(\mathit{dk},
-C)$. This is SQRL's identity lock, in which the client uses Diffie--Hellman
+C)$. The reference implementation derives $w$ and the encapsulation's
+randomness from one 32-byte random draw, by HMAC under two labels and the
+deterministic internal functions of FIPS~203. This is SQRL's identity lock, in which the client uses Diffie--Hellman
 to make a per-site unlock key without holding the unlock secret, with a
-hybrid KEM in place of the elliptic-curve exchange. The combiner hashes both
+hybrid KEM in place of the elliptic-curve exchange. The literature knows
+the idea as asynchronous remote key generation (ARKG)~\cite{arkg}, proposed
+for WebAuthn account recovery, with KEM-based post-quantum
+versions~\cite{pqarkg}; we have not proved ARKG's notions, unlinkable
+derived public keys and secure derived private keys, for this construction.
+The combiner hashes both
 shared secrets with both ciphertexts and both public keys; modelling the
-hash as a random oracle, such a combiner is secure if either component
-is~\cite{ghp,xwing}, so the recovery key stays secret if either P-384 or
-ML-KEM-768 does. SQRL's rescue code is about 80 bits behind a memory-hard
+hash as a random oracle, such a combiner is secure against chosen-ciphertext
+attack if either component is~\cite{ghp} (X-Wing~\cite{xwing} is a related,
+leaner combiner), taking the P-384 half as a KEM under the gap
+Diffie--Hellman assumption and HMAC as a PRF. Chosen-ciphertext security is
+needed because at recovery the client decapsulates data that the site, which
+may be malicious, returns. On these assumptions the recovery key stays
+secret if either P-384 or ML-KEM-768 does. SQRL's rescue code is about 80 bits behind a memory-hard
 key-derivation function; \knossos's codes are 128 or 256 bits and are not
 stretched.
 
@@ -887,13 +914,36 @@ machine-checked proof.
 \paragraph{Threat model.} The adversary controls the network outside TLS,
 which we assume secure, may read the site's account records, may run phishing sites and colluding sites,
 may replay and modify any request, and may inject script into a page of the
-site for a limited time. The client platform's random number generator and
+site for a limited time, during which it can obtain signatures on
+transcripts of its choice, including ones with future timestamps. The client platform's random number generator and
 the client code are trusted, and codes are kept offline and typed only into
 the client, which therefore sees a code when it is created, when it restores
 a root on a new device and at recovery. In the
 prototype the client code is the JavaScript the site delivers, so injection
 is in scope, but the prototype defends against it only with the cooling-off
 period and the rescue code; the limitations below say what that leaves.
+
+\paragraph{Goals.} We state what acceptance should mean without proving it.
+Timestamp-mode login is the one-pass unilateral authentication of
+ISO/IEC 9798-3~\cite{iso9798}. In Lowe's terms~\cite{lowe} the site should
+reach injective agreement with the key holder on the transcript: (a)~it
+accepts only transcripts the key holder signed, and (b)~each at most once.
+Challenge mode adds (c)~recentness: the signature was made within the
+challenge's lifetime. A request proof gives (a) and (b) for one HTTP
+request. Rotation and recovery are authenticated key updates: (d)~a
+record's key changes only by the current key, after the cooling-off period,
+or by the recovery key, at once. Finally, (e)~keys, proofs, handles and
+recovery data of different sites or accounts cannot be told to belong to one
+person. A proper treatment would be a game with many users and sites and an
+adversary that reads records, runs malicious sites, obtains signatures on
+chosen transcripts (which models injected script) and reveals roots, locks
+and codes, as in the analyses of FIDO2~\cite{barbosafido,hanzlik}. The
+arguments below support (a) and (b), and (e) under stated assumptions.
+Timestamp mode does not give (c) against an adversary that had signing
+access earlier (Section~\ref{sec:fresh}), and (d) does not mean that a
+rotation evicts whoever holds the current key. With TLS assumed secure, a
+network adversary sees no proof at all; replay protection is for proofs that
+leak anyway, from logs, a TLS-terminating proxy or injected script.
 
 \paragraph{Unforgeability.} Every field of an accepted envelope, and the
 site's own $\mathit{rp}$, origin policy and context, enter the transcript $M$
@@ -906,20 +956,41 @@ idealised models~\cite{brown,fersch}; ML-DSA reduces to the Module-LWE and
 SelfTargetMSIS problems in the quantum random-oracle
 model~\cite{kls,dilithium}; and RSA-PSS, in the experimental suites, is
 unforgeable under the RSA assumption in the random-oracle
-model~\cite{bellarerogaway}. Because $X$ is part of $M$, a signature under one
-key is not valid under another except with negligible probability, and we
-expect the single-key arguments to extend to many users. For the hybrid
+model~\cite{bellarerogaway,jonsson}. Security with many keys follows
+from single-key security with a loss linear in the number of
+keys~\cite{gms}. Because $X$ is part of $M$, the protocol also resists key
+substitution~\cite{menezessmart,porninstern}: nobody can present a second key under which a
+signature they have seen verifies, since the signed message names the key;
+ML-DSA has this property by itself~\cite{buff}. The request context also
+relies on the collision resistance of SHA-256. For the hybrid
 suite the concatenation of two signatures on one message is EUF-CMA if
-either component is~\cite{bindel}.
+either component is~\cite{bindel}. Plain concatenation is separable: one
+half could be passed off as a signature of the single scheme. Here it
+cannot, because the suite byte and the whole composite $X$ are in $M$: the
+ECDSA half of a hybrid proof signs a transcript naming suite \texttt{0x03},
+so it is no proof of suite \texttt{0x02}, and a hybrid key with one half
+replaced is a different $X$. Key identifiers are hashes truncated to 128
+bits: an owner could find two keys of their own with one identifier in
+about $2^{64}$ work, which the site's uniqueness check makes harmless, while
+matching someone else's identifier is a second-preimage search.
+
+\paragraph{Signing randomness.} The core's signing is hedged: its nonces
+depend on the key, the message and fresh randomness. Hedged Ed25519 is not
+exactly the scheme of~\cite{brendel}; hedged Fiat--Shamir signatures are
+analysed in~\cite{aranha}. In the prototype the ECDSA nonces are the
+browser's, inside WebCrypto, and a biased generator there would expose the
+key.
 
 \paragraph{Strong unforgeability.} Signing is randomised, so one message can
 have many valid signatures; what matters is that an adversary cannot make a
 new valid one even for a message it has seen signed. Strict Ed25519 has this
 property~\cite{brendel}, ML-DSA is designed for it, and low-$s$ ECDSA is
-believed to have it, as is RSA-PSS with signatures below the modulus; the
-concatenation keeps it while both components do.
-Replay protection does not depend on it, since the cache keys on
-$(\mathit{kid}, \nu)$.
+believed to have it, as is RSA-PSS with signatures below the modulus,
+though we know of no proof; the concatenation keeps it
+while both components do, so once curves fall the hybrid is unforgeable but
+malleable. Nothing in the protocol depends on it: the replay cache keys on
+$(\mathit{kid}, \nu)$, and a next key's proof binds those two values, not
+the bytes of a signature.
 
 \paragraph{What a proof reveals.} \knossos{} relies only on unforgeability
 and makes no zero-knowledge claim. The Schnorr identification protocol behind
@@ -962,12 +1033,19 @@ handling it only at set-up, restore and recovery, and holds each recovery
 key only during its enrolment. Recovery keys, handles and
 data are unlinkable across sites and accounts: $R$ and $h$ come from
 independent HKDF outputs, and an identity-lock ciphertext is a fresh P-384
-point and an ML-KEM ciphertext; Kyber, from which ML-KEM derives, has been
-proven not to reveal the key a ciphertext was made for~\cite{maram}. A
+point and an ML-KEM ciphertext, which must not reveal the key it was made
+for. That anonymity is proven for Kyber as submitted~\cite{maram}; FIPS~203
+changed the key derivation, so the proof does not carry over word for word,
+and we rely on Module-LWE ciphertexts being pseudorandom. Within one site a
+handle and a persona tag are stable: a person who registers again with the
+same code or root is recognised. A
 handle lookup tells only someone who holds the code, or with an identity lock
 the lock, that the account exists; it is unauthenticated, so sites should
-rate-limit it. A rescue code's 128 bits resist classical search, and give
-about 64 bits against Grover's algorithm for one account; the identity code,
+rate-limit it. A rescue code's 128 bits resist classical search, though
+handles carry no per-account salt, so one guess can be tested against all
+$N$ handles leaked from a site: $2^{128}/N$ work. Grover's algorithm would
+need about $2^{64}/\sqrt{N}$ sequential iterations, and a design meant to
+outlast large quantum computers should lengthen the rescue code; the identity code,
 on which every key of a person rests, has 256, as many as the root.
 
 \paragraph{Phishing resistance.} A look-alike site cannot obtain a proof the
@@ -986,7 +1064,9 @@ the prototype, whose client is the page, cannot ensure.
 
 \paragraph{Unlinkability.} At the protocol layer: with a root-secret client,
 site seeds are HKDF outputs under $k$; treating HKDF as a
-PRF~\cite{krawczyk}, keys for distinct $(\mathit{rp}, e, \suite, a)$ are
+PRF keyed by its input keying material, which for HMAC is the dual-PRF
+assumption~\cite{dualprf} rather than HKDF's extraction
+result~\cite{krawczyk}, keys for distinct $(\mathit{rp}, e, \suite, a)$ are
 independent to anyone without $k$, so neither different sites nor one site
 holding two of a person's accounts can link them; only a persona tag, sent
 when a site asks, links accounts within that site. In the prototype the keys
@@ -1066,9 +1146,37 @@ TLS.
   \item \emph{Purpose binding.} A login proof carries no context, so it is
   valid at every login-type endpoint of the site until used. Sensitive
   actions should use request proofs, which bind the endpoint.
-  \item \emph{Pre-computation.} In timestamp mode, brief use of the key lets
-  an attacker pre-compute proofs for future timestamps; challenge mode limits
-  this to a challenge's lifetime.
+  \item \emph{Pre-signed proofs.} In timestamp mode, whoever can use a key
+  for a while without holding it can sign login proofs for future times and
+  spend them until the record's key changes (Section~\ref{sec:fresh});
+  a non-extractable key does not prevent this. Because rotation and
+  cancellation need a challenge, that party can neither take the account
+  later nor block a rotation, so the owner ends the exposure by rotating. A
+  site that cannot accept the exposure uses challenge mode for login.
+  \item \emph{Rotation does not evict a key holder.} Whoever holds the
+  current key itself, from a stolen root or a broken curve, can cancel every
+  rotation the owner starts. Rotation is for changing suites and for
+  shedding pre-signed proofs; only recovery removes a key holder.
+  \item \emph{Recovery with an identity code is a sketch.} If the identity
+  code, and so the root, stays the same, recovering an account gains nothing
+  against a thief of the root, who derives the next key too. The person
+  must move to a new code and root and recover every account, which needs a
+  list of them that the code does not restore. The design does not specify
+  this procedure; ``the old code is used up'' holds for rescue codes.
+  \item \emph{Enrolment without proof of possession.} A recovery key is
+  enrolled on the account key's word, so its safety rests on the site's
+  uniqueness check. The demonstration releases a recovery key and handle
+  when its account recovers; someone who read the old record could then
+  enrol them for an account of their own, and a user who later typed the old
+  code would recover, and perhaps use, the attacker's account. A site
+  should never release retired recovery keys and handles; a signature by
+  $r$ at enrolment would remove the dependence, at about 2.5\,kB per
+  registration.
+  \item \emph{Mixed security levels.} P-384 offers 192 bits classically,
+  ML-DSA-44 is NIST category~2 and ML-KEM-768 category~3, and rescue codes
+  and key identifiers are 128 bits, so the design as a whole offers about
+  128 bits classically (RSA-2048, in the experimental suites, about 112). ML-DSA-44 was chosen for size; the NSA's CNSA~2.0
+  suite specifies ML-DSA-87 and ML-KEM-1024.
   \item \emph{Recovery only from registration.} A recovery key can be
   enrolled only at registration, or replaced by a recovery; an existing
   account cannot add one, since its own key, which may be stolen, would have
@@ -1325,13 +1433,71 @@ public review and an audit first.
 
 \paragraph{Replacing passwords.} Bonneau et al.~\cite{bonneau} compare
 decades of proposals to replace passwords and find none that dominates them
-on every axis; \knossos{} gives up deployability benefits that passwords
-have, such as working with no client software. Federated login (OAuth~2.0~\cite{rfc6749}
+on every axis, and \knossos{} is no exception: Table~\ref{tab:uds} rates
+both of its forms in their framework. Both give up being server-compatible
+and mature, and the benefits a dedicated device brings: resilience to
+internal observation and, in the prototype, to theft, with explicit
+consent. The root-secret design also gives up running in today's browsers.
+The closest scheme they rate is Pico~\cite{pico}, which also keeps a key
+pair per site and no shared secret, but in a dedicated device. Federated login (OAuth~2.0~\cite{rfc6749}
 and OpenID Connect~\cite{oidc}) removes per-site passwords by trusting an
 identity provider, with the costs of Section~\ref{sec:motivation}. Password managers have their
 own attack surface, notably autofill and vault design~\cite{silver,li}.
 Augmented PAKEs such as OPAQUE~\cite{opaque} keep the password but never
 reveal it to the server.
+
+\begin{table}[!tb]
+\centering
+\footnotesize
+\begin{tabular}{@{}lcccccc@{}}
+\toprule
+ & Passwords & Firefox & OpenID & Pico & \knossos{} & \knossos{} \\
+Benefit & & manager & & & prototype & design \\
+\midrule
+Memorywise-Effortless &  & $\circ$ & $\circ$ & $\bullet$ & $\bullet$ & $\bullet$ \\
+Scalable-for-Users &  & $\bullet$ & $\bullet$ & $\bullet$ & $\circ$ & $\bullet$ \\
+Nothing-to-Carry & $\bullet$ & $\circ$ & $\bullet$ &  &  & $\circ$ \\
+Physically-Effortless &  & $\circ$ & $\circ$ & $\bullet$ & $\bullet$ & $\bullet$ \\
+Easy-to-Learn & $\bullet$ & $\bullet$ & $\circ$ &  & $\circ$ & $\circ$ \\
+Efficient-to-Use & $\bullet$ & $\bullet$ & $\bullet$ & $\circ$ & $\bullet$ & $\bullet$ \\
+Infrequent-Errors & $\circ$ & $\bullet$ & $\bullet$ & $\circ$ & $\circ$ & $\circ$ \\
+Easy-Recovery-from-Loss & $\bullet$ &  & $\bullet$ &  & $\circ$ & $\circ$ \\
+\addlinespace
+Accessible & $\bullet$ & $\bullet$ & $\bullet$ &  & $\bullet$ & $\bullet$ \\
+Negligible-Cost-per-User & $\bullet$ & $\bullet$ & $\bullet$ &  & $\bullet$ & $\bullet$ \\
+Server-Compatible & $\bullet$ & $\bullet$ &  &  &  &  \\
+Browser-Compatible & $\bullet$ &  & $\bullet$ &  & $\bullet$ &  \\
+Mature & $\bullet$ & $\bullet$ & $\bullet$ &  &  &  \\
+Non-Proprietary & $\bullet$ & $\bullet$ & $\bullet$ & $\bullet$ & $\circ$ & $\circ$ \\
+\addlinespace
+Resilient-to-Physical-Observation &  & $\circ$ & $\circ$ & $\bullet$ & $\circ$ & $\circ$ \\
+Resilient-to-Targeted-Impersonation & $\circ$ & $\circ$ & $\circ$ & $\bullet$ & $\bullet$ & $\bullet$ \\
+Resilient-to-Throttled-Guessing &  &  & $\circ$ & $\bullet$ & $\bullet$ & $\bullet$ \\
+Resilient-to-Unthrottled-Guessing &  &  & $\circ$ & $\bullet$ & $\bullet$ & $\bullet$ \\
+Resilient-to-Internal-Observation &  &  &  & $\bullet$ &  &  \\
+Resilient-to-Leaks-from-Other-Verifiers &  &  & $\bullet$ & $\bullet$ & $\bullet$ & $\bullet$ \\
+Resilient-to-Phishing &  & $\bullet$ &  & $\bullet$ & $\circ$ & $\bullet$ \\
+Resilient-to-Theft & $\bullet$ & $\bullet$ & $\bullet$ & $\circ$ &  & $\circ$ \\
+No-Trusted-Third-Party & $\bullet$ & $\bullet$ &  & $\bullet$ & $\bullet$ & $\bullet$ \\
+Requiring-Explicit-Consent & $\bullet$ & $\bullet$ & $\bullet$ & $\bullet$ &  & $\bullet$ \\
+Unlinkable & $\bullet$ & $\bullet$ &  & $\bullet$ & $\bullet$ & $\bullet$ \\
+\bottomrule
+\end{tabular}
+\caption{The 25 benefits of Bonneau et al.~\cite{bonneau}: $\bullet$ offers,
+$\circ$ almost offers, blank does not offer. The first four columns are
+their ratings; the \knossos{} columns are ours, and the design's rate a
+client that is not built. The prototype's key stays in one browser profile
+(nothing to carry: no), page script signs without asking (explicit consent:
+no), and whoever has the browser or the paper code has the account (theft:
+no). Neither form resists malware on the device (internal observation),
+which can use the keys or pre-sign proofs. Phishing: proofs are bound to the
+origin, but the prototype's rescue code is typed into a web page. Recovery
+from loss needs the code, and the design's code does not restore the list of
+accounts. The design almost offers nothing-to-carry only if the root is
+synchronised, which adds a trusted third party. The specification is open,
+but the repository has no licence yet.}
+\label{tab:uds}
+\end{table}
 
 \paragraph{Per-site keys from one root.} The closest prior design is
 SQRL~\cite{sqrl}, compared in Section~\ref{sec:motivation}: the client derives a per-site
@@ -1345,7 +1511,9 @@ secrets is older still: PwdHash~\cite{pwdhash} derives
 per-site passwords from a master password and the domain, BIP-32~\cite{bip32}
 derives trees of keys from one seed, and U2F authenticators can derive
 per-site keys from a device secret and the application
-identifier~\cite{u2f}. Mozilla's BrowserID~\cite{browserid} also put login into the browser,
+identifier~\cite{u2f}. \knossos's keys are independent HKDF outputs, unlike
+BIP-32's additive public derivation, where a child's private key and the
+parent's public key reveal the parent's private key. Mozilla's BrowserID~\cite{browserid} also put login into the browser,
 but around e-mail addresses vouched for by a provider.
 
 \paragraph{Signing requests.} TLS client certificates and Token
@@ -1386,7 +1554,8 @@ recovery. A rescue code, borrowed from SQRL, lets the owner take an account
 back from whoever holds its key, at once and for good. A root-secret client
 built into the browser would address the rest, at the costs
 Section~\ref{sec:browser} sets out. Open work includes that client and its
-path to standardisation, synchronisation between devices, a symbolic model of
+path to standardisation, synchronisation between devices, recentness for
+one-round-trip logins, a security model with proofs and a symbolic model of
 the protocol, an external audit, and measurements on phones.
 
 \begingroup\sloppy
@@ -1427,6 +1596,32 @@ the protocol, an external audit, and measurements on phones.
 \bibitem{maram} V. Maram and K. Xagawa. Post-quantum anonymity of Kyber. \emph{PKC}, 2023.
 \bibitem{shor} P. W. Shor. Polynomial-time algorithms for prime factorization and discrete logarithms on a quantum computer. \emph{SIAM Journal on Computing} 26(5), 1997.
 \bibitem{webauthn} W3C. \emph{Web Authentication: An API for accessing Public Key Credentials, Level 3}. 2025. \url{https://www.w3.org/TR/webauthn-3/}
+\bibitem{pico} F. Stajano. Pico: no more passwords! \emph{Security Protocols Workshop}, 2011.
+
+\bibitem{iso9798} ISO/IEC 9798-3:2019. \emph{Entity authentication, Part 3: Mechanisms using digital signature techniques}.
+
+\bibitem{lowe} G. Lowe. A hierarchy of authentication specifications. \emph{Computer Security Foundations Workshop}, 1997.
+
+\bibitem{barbosafido} M. Barbosa, A. Boldyreva, S. Chen and B. Warinschi. Provable security analysis of FIDO2. \emph{CRYPTO}, 2021.
+
+\bibitem{hanzlik} L. Hanzlik, J. Loss and B. Wagner. Token meets wallet: formalizing privacy and revocation for FIDO2. \emph{IEEE Symposium on Security and Privacy}, 2023.
+
+\bibitem{gms} S. Galbraith, J. Malone-Lee and N. P. Smart. Public key signatures in the multi-user setting. \emph{Information Processing Letters} 83(5), 2002.
+
+\bibitem{menezessmart} A. Menezes and N. Smart. Security of signature schemes in a multi-user setting. \emph{Designs, Codes and Cryptography} 33, 2004.
+
+\bibitem{porninstern} T. Pornin and J. P. Stern. Digital signatures do not guarantee exclusive ownership. \emph{ACNS}, 2005.
+
+\bibitem{buff} C. Cremers, S. D\"uzl\"u, R. Fiedler, M. Fischlin and C. Janson. BUFFing signature schemes beyond unforgeability and the case of post-quantum signatures. \emph{IEEE Symposium on Security and Privacy}, 2021.
+
+\bibitem{aranha} D. F. Aranha, C. Orlandi, A. Takahashi and G. Zaverucha. Security of hedged Fiat--Shamir signatures under fault attacks. \emph{EUROCRYPT}, 2020.
+
+\bibitem{arkg} N. Frymann, D. Gardham, F. Kiefer, E. Lundberg, M. Manulis and D. Nilsson. Asynchronous remote key generation: an analysis of Yubico's proposal for W3C WebAuthn. \emph{ACM CCS}, 2020.
+
+\bibitem{pqarkg} J. Brendel, S. Clermont and M. Fischlin. Post-quantum asynchronous remote key generation for FIDO2 account recovery. \emph{IACR ePrint} 2023/1275.
+
+\bibitem{dualprf} M. Backendal, M. Bellare, F. G\"unther and M. Scarlata. When messages are keys: is HMAC a dual-PRF? \emph{CRYPTO}, 2023.
+
 \bibitem{bonneau} J. Bonneau, C. Herley, P. C. van Oorschot and F. Stajano. The quest to replace passwords: a framework for comparative evaluation of web authentication schemes. \emph{IEEE Symposium on Security and Privacy}, 2012.
 \bibitem{rfc6749} D. Hardt (ed.). \emph{The OAuth 2.0 Authorization Framework}. RFC 6749, 2012.
 \bibitem{oidc} N. Sakimura, J. Bradley, M. Jones, B. de Medeiros and C. Mortimore. \emph{OpenID Connect Core 1.0}. OpenID Foundation, 2014.
@@ -1436,6 +1631,8 @@ the protocol, an external audit, and measurements on phones.
 \bibitem{pwdhash} B. Ross, C. Jackson, N. Miyake, D. Boneh and J. C. Mitchell. Stronger password authentication using browser extensions. \emph{USENIX Security}, 2005.
 \bibitem{bip32} P. Wuille. \emph{Hierarchical Deterministic Wallets}. Bitcoin Improvement Proposal 32, 2012.
 \bibitem{browserid} Mozilla. \emph{BrowserID specification}. \url{https://github.com/mozilla/id-specs/blob/prod/browserid/index.md}, accessed December 2026.
+
+\bibitem{jonsson} J. Jonsson. Security proofs for the RSA-PSS signature scheme and its variants. \emph{IACR ePrint} 2001/053.
 
 \bibitem{rustsecmarvin} RustSec. \emph{RUSTSEC-2023-0071: Marvin Attack: potential key recovery through timing sidechannels}. \url{https://rustsec.org/advisories/RUSTSEC-2023-0071.html}, accessed December 2026.
 
