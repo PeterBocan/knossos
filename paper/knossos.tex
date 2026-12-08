@@ -41,12 +41,11 @@ trust. \knossos{} removes the shared secret: the site stores only a public
 key, and the client logs in with one HTTP request carrying a signature over
 the site's name and origin, the time and client metadata. A leaked database
 contains nothing to crack, and no third party takes part in a login.
-\knossos{} builds on SQRL, deriving in its design every site key from one
-root secret, and
-letting an offline rescue code take an account back from whoever holds its
-key; it adds request signing, a post-quantum hybrid of P-384 and ML-DSA-44,
+\knossos{} builds on SQRL: in the full design every site key derives from
+one root secret, and an offline rescue code can take an account back from
+whoever holds its key. \knossos{} adds request signing, a post-quantum hybrid of P-384 and ML-DSA-44,
 and key rotation. A hybrid login costs 2.6\,kB, about 4\,ms of signing in
-desktop browsers and 0.22\,ms of verification on one laptop core. We argue
+desktop browsers and 0.23\,ms of verification on one laptop core. We argue
 that the client belongs in the web browser, as WebAuthn's does.
 \end{abstract}
 
@@ -115,9 +114,10 @@ key. What \knossos{} adds is a proof that needs one request and no server
 challenge, bound to the site's origin, the time and client metadata, which
 also signs individual HTTP requests; replaceable signature suites, with a
 hybrid of P-384 and ML-DSA-44 as the default; key rotation with a cooling-off
-period; SQRL's identity lock rebuilt on a hybrid post-quantum KEM; several
-unlinkable accounts per site, with an optional one-account-per-person tag;
-and a browser prototype that needs no installed client, with a
+period; SQRL's identity lock rebuilt on a hybrid post-quantum KEM; an
+optional one-account-per-person tag for sites that want it, alongside the
+several unlinkable accounts per site that SQRL's alternate identities
+already allow; and a browser prototype that needs no installed client, with a
 specification, test vectors and an implementation. SQRL needed its own
 client application and support from each site, and saw little adoption;
 Section~\ref{sec:browser} argues that a protocol of this kind belongs in
@@ -138,7 +138,7 @@ Identity provider & account link & little; an IdP breach reaches every site & ev
 \addlinespace
 Passkeys & public key & nothing & none, or a sync provider & no & verified by the authenticator & sync provider, or one per device \\
 \addlinespace
-\knossos{} design & public key & nothing & none in login; a sync provider if the root is synchronised & no\textsuperscript{b} & up to the client & the rescue code restores the root and recovers accounts \\
+\knossos{} design & public key & nothing & none in login; a sync provider if the root is synchronised & no\textsuperscript{b} & up to the client & the identity code restores the root and recovers accounts \\
 \addlinespace
 \knossos{} prototype & public key & nothing & none & no\textsuperscript{a,b} & none & a rescue code per account moves it to another browser \\
 \bottomrule
@@ -251,8 +251,12 @@ every site key from $k$ (Section~\ref{sec:derive}). It must be trusted software 
 native application, a browser extension, the operating system, or the
 browser itself (Section~\ref{sec:browser}). The identity code, kept on
 paper, restores $k$ on a new device and recovers every account, while the
-client itself keeps only $k$ and a public \emph{identity lock} with which it
-enrols recovery keys (Section~\ref{sec:recovery}, Figure~\ref{fig:codes}). This client is not built: the
+client itself keeps only $k$ and an \emph{identity lock}, which holds no
+signing secret, with which it enrols recovery keys (Section~\ref{sec:recovery}, Figure~\ref{fig:codes}).
+Restoring $k$ alone does not restore the keys: their derivation also takes
+each account's suite, epoch and label, which a new device must get from a
+backup of its own or, for the epoch, from the site's recovery-handle lookup;
+the design leaves this open. This client is not built: the
 core library implements and tests the derivation and the identity lock, but
 no client holds a root.
 
@@ -275,7 +279,7 @@ Phishing resistance from & $\mathit{rp}$ computed by the client, in derivation a
 Unlinkability across sites from & HKDF under $k$ & independent random keys \\
 Script injected into the site & no access to $k$ & can use the keys while it runs (Section~\ref{sec:security}) \\
 New device, recovery & the identity code restores $k$ and recovers every account & a rescue code per account \\
-Code seen by & never the everyday client, which keeps the identity lock & page script, at registration and at recovery \\
+Code seen by & the client at set-up, restore and recovery only; it keeps the identity lock instead & page script, at registration and at recovery \\
 Persona tag & HKDF under $k$ & random, kept per site \\
 \bottomrule
 \end{tabularx}
@@ -323,11 +327,10 @@ Every registration brings a new key, so nothing but a rate limit bounds them.
   \draw[gray] (8.4,-0.3) -- (8.4,-9.3);
   % Registration.
   \node[anchor=west, font=\small\bfseries] at (-3.0,-0.35) {Registration};
-  \node[align=right, anchor=east] at (-0.2,-1.65) {create $(x, X)$\\optional: rescue\\code; $R$, $h$ from it\\$\pi \gets \mathrm{Sign}_x(M)$};
-  \draw[->, thick] (0,-2.5) -- node[above]{register proof, $X$ [, recovery block]} (8.4,-2.5);
-  \node[align=left, anchor=west] at (8.6,-3.2) {1. pre-checks pass\\2. $\pi$ verifies under the\\\phantom{2. }$X$ that came with it\\3. $X$ well-formed; nonce,\\\phantom{3. }$X$, $R$, $h$ and persona\\\phantom{3. }tag not in use\\4. store $X$, suite, $\mathit{kid}$,\\\phantom{4. }$e = 0$ [, block]};
+  \node[align=right, anchor=east] at (-0.2,-1.8) {create $(x, X)$\\optional: show a\\rescue code;\\$R$, $h$ from it\\$\pi \gets \mathrm{Sign}_x(M)$};
+  \draw[->, thick] (0,-2.8) -- node[above]{register proof, $X$ [, recovery block]} (8.4,-2.8);
+  \node[align=left, anchor=west] at (8.6,-3.4) {1. pre-checks pass\\2. $\pi$ verifies under the\\\phantom{2. }$X$ that came with it\\3. $X$ well-formed; nonce,\\\phantom{3. }$X$, $R$, $h$ and persona\\\phantom{3. }tag not in use\\4. store $X$, suite, $\mathit{kid}$,\\\phantom{4. }$e = 0$ [, block]};
   \draw[<-, thick] (0,-4.2) -- node[above]{session, \texttt{401} or \texttt{409}} (8.4,-4.2);
-  \node[align=right, anchor=east] at (-0.2,-4.2) {code shown\\before sending};
   % Separator.
   \draw[gray, dashed] (-3.0,-5.3) -- (11.4,-5.3);
   \node[fill=white, font=\footnotesize] at (4.2,-5.3) {later, on any visit};
@@ -501,13 +504,14 @@ the old key stops working wherever it is.}
 \paragraph{Notation.} $\cat$ is concatenation; $\mathrm{u8}$, $\mathrm{u16}$,
 $\mathrm{u32}$ and $\mathrm{u64}$ encode an unsigned integer in 1, 2, 4 or 8
 bytes, big-endian; $\mathtt{0x00}$ is a zero byte; quoted strings are ASCII
-without a terminator; $a[0{:}j]$ is the first $j$ bytes of $a$. $\suite$ is
+without a terminator; $s[0{:}j]$ is the first $j$ bytes of a string $s$. $\suite$ is
 the suite byte (Table~\ref{tab:suites}), $\type$ the proof type,
 $\mathit{rp}$ the site's host name, $e$ the epoch, $a$ an account label, $t$
 the client's time in milliseconds, $\nu$ a 16-byte nonce, $\mathit{md}$ the
 encoded metadata and $c$ a type-specific context. A key pair is $(x, X)$,
 where the suite fixes the encoding of $X$; $\pi$ is a signature. P-384 has
-group order $n$ and field prime $p$; Ed25519 has base point $B$ and group
+base point $G$, group order $n$ and field prime $p$, and $\mathrm{xcoord}(P)$
+is the $x$-coordinate of a point $P$; Ed25519 has base point $B$ and group
 order $\ell$.
 
 \subsection{Key derivation}
@@ -571,8 +575,8 @@ site. Figure~\ref{fig:derive} shows the tree.
 identity code, which stays on paper. Every site, account, epoch and suite
 gets an independent seed, so the public keys sites store cannot be linked to
 each other or to $k$; Ed25519 omits the suite byte, and the hybrid suite
-derives its two halves under separate labels. A rotation's next key is
-derived from the seed with $e+1$. Recovery keys are not derived from $k$
+derives its two halves under separate labels. A rotation's next key comes
+from a new seed, derived from $k$ with $e+1$. Recovery keys are not derived from $k$
 (Figure~\ref{fig:codes}).}
 \label{fig:derive}
 \end{figure}
@@ -588,8 +592,8 @@ where $\mathit{md}$ is deterministic CBOR~\cite{rfc8949} with one valid
 encoding and at most 1\,kB, holding the origin, platform, device identifier,
 client version, challenge, channel binding, site token, persona tag and
 application pairs, each optional except the origin. The context $c$ is one
-the site computes itself: empty for registration and login, and for a
-request proof
+the site computes itself: empty for login and for registration without a
+recovery key, and for a request proof
 \begin{align*}
 c = \mathrm{SHA\text{-}256}\bigl(&\str{knossos/v1/request} \cat \mathtt{0x00}
 \cat \mathrm{u32}(|\mathit{method}|) \cat \mathit{method}\\
@@ -667,7 +671,8 @@ and a prime-order check on $X$ at registration.
 \paragraph{ECDSA P-384.} A curve the advisory does not ask operators to
 inventory, and one that every major browser's WebCrypto can hold as a
 non-extractable key. A signature is $r \cat s$ over SHA-384 of
-$M$~\cite{fips1865}; since $(r, s)$ and $(r, n-s)$ both verify, only
+$M$~\cite{fips1865}, where $(r, s)$ are ECDSA's two components, not a
+recovery key; since $(r, s)$ and $(r, n-s)$ both verify, only
 $s \le n/2$ is accepted, and keys are accepted only in compressed SEC~1
 form~\cite{sec1} with an $x$-coordinate below $p$, so each key has one
 encoding.
@@ -767,20 +772,24 @@ browser recovering on a new device may not know, and the data is empty.
 Figure~\ref{fig:codes} shows both ways.
 
 \paragraph{Identity lock.} A root-secret client uses the person's identity
-code $u$, which derives the root $k$, a key pair of P-384 ($l$, $L = [l]G$) and of
+code $u$, which derives the root $k$, a key pair of P-384 ($y$, $Y = [y]G$) and of
 ML-KEM-768~\cite{fips203} ($\mathit{dk}$, $\mathit{ek}$), and a handle key
-$\eta$. The everyday client keeps $k$ and the \emph{lock} $(L,
-\mathit{ek}, \eta)$, never $u$. To enrol at a site it encapsulates to the
+$\eta$. The everyday client keeps $k$ and the \emph{lock} $(Y,
+\mathit{ek}, \eta)$ but not $u$, which it sees only when the person sets up,
+restores or recovers. $Y$ and $\mathit{ek}$ are public keys, but $\eta$ is
+not: whoever holds it can compute the person's recovery handle at any site
+and so find and link their accounts, so the lock must be kept as
+confidential as the rest of the client's state. To enrol at a site it encapsulates to the
 lock with fresh randomness: $W = [w]G$, $(C, \kappa) =
 \mathrm{ML\text{-}KEM.Encaps}(\mathit{ek})$, and
 \begin{align*}
-\sigma = \mathrm{SHA\text{-}512}(&\str{knossos/v1/identity-lock} \cat \mathtt{0x00} \cat \kappa \cat x([w]L)\\
-&\cat W \cat L \cat C \cat \mathit{ek})[0{:}32],
+\sigma = \mathrm{SHA\text{-}512}(&\str{knossos/v1/identity-lock} \cat \mathtt{0x00} \cat \kappa \cat \mathrm{xcoord}([w]Y)\\
+&\cat W \cat Y \cat C \cat \mathit{ek})[0{:}32],
 \end{align*}
 then uses $\mathit{ikm} = \sigma$, $\mathit{ikm}_h = \eta$ and
 $\mathit{data} = W \cat C$ (1137 bytes), and erases $w$, $\kappa$, $\sigma$ and
 the recovery key's private half. Only the identity code can compute $\sigma$
-again from the data, by $x([l]W)$ and $\mathrm{ML\text{-}KEM.Decaps}(\mathit{dk},
+again from the data, by $\mathrm{xcoord}([y]W)$ and $\mathrm{ML\text{-}KEM.Decaps}(\mathit{dk},
 C)$. This is SQRL's identity lock, in which the client uses Diffie--Hellman
 to make a per-site unlock key without holding the unlock secret, with a
 hybrid KEM in place of the elliptic-curve exchange. The combiner hashes both
@@ -805,7 +814,7 @@ stretched.
   % Identity lock.
   \node[box] (u) at (-5.4,-1.2) {identity code $u$,\\one per person:\\32 bytes, 56 characters};
   \node[box] (k) at (0,-0.1) {root $k$: site keys};
-  \node[box] (lock) at (0,-1.3) {identity lock\\$L$, $\mathit{ek}$, handle key $\eta$};
+  \node[box] (lock) at (0,-1.3) {identity lock\\$Y$, $\mathit{ek}$, handle key $\eta$};
   \node[box] (enr) at (0,-2.85) {enrolment: fresh $w$,\\Encaps $\to \sigma \to (r, R)$,\\then erased};
   \node[box] (blk) at (5.4,-1.3) {block: $\suite_R$, $R$, $h$,\\$\mathit{data} = W \cat C$\\(1137 B; 2517 B in all)};
   \draw[->] (u.north east) -- node[lbl, fill=white, inner sep=1pt]{HKDF} (k.west);
@@ -823,7 +832,7 @@ stretched.
   \draw[->, dashed] (u2.south) to[out=-45, in=-135] node[lbl, fill=white, inner sep=1pt]{recovery: $u$ gives $r$ again} (pg.south);
 \end{tikzpicture}
 \caption{What a code derives and where each value lives. With an identity
-lock the everyday client holds the root and the lock but never the code,
+lock the everyday client holds the root and the lock but does not keep the code,
 and holds a recovery key only while enrolling it. In the prototype, page
 script derives the recovery key from the rescue code. Either way the site
 stores only the block, and only the code can produce $r$ again.}
@@ -843,11 +852,12 @@ The arguments in this section are informal; no part of the protocol has a
 machine-checked proof.
 
 \paragraph{Threat model.} The adversary controls the network outside TLS,
-may read the site's database, may run phishing sites and colluding sites,
+which we assume secure, may read the site's account records, may run phishing sites and colluding sites,
 may replay and modify any request, and may inject script into a page of the
 site for a limited time. The client platform's random number generator and
 the client code are trusted, and codes are kept offline and typed only into
-the client. In the
+the client, which therefore sees a code when it is created, when it restores
+a root on a new device and at recovery. In the
 prototype the client code is the JavaScript the site delivers, so injection
 is in scope, but the prototype defends against it only with the cooling-off
 period and the rescue code; the limitations below say what that leaves.
@@ -886,7 +896,9 @@ Unlike a password hash, $X$ is not derived from a low-entropy secret, so a
 stolen database offers nothing to guess offline: recovering $x$ from $X$ is
 the discrete-logarithm problem, and for the hybrid suite also the
 Module-LWE problem. The records are useless at other sites, whose keys are
-independent. An attacker who can \emph{write} the database can replace a key
+independent. This concerns the account records only: a database that also
+holds live session tokens, or the challenge key $K$, gives those up, as it
+would with any login method. An attacker who can \emph{write} the database can replace a key
 and take over that account, as with any credential store.
 
 \paragraph{Replay and freshness.} A transcript the key holder did sign can
@@ -909,8 +921,9 @@ can take the account at once, so it must stay offline. The recovery key's
 private half exists only while it is enrolled and while it is used. In the
 prototype the page's script derives it from the code at registration and at
 recovery, and shows the new code, so script injected at those moments can
-capture it; with an identity lock the everyday client never holds $u$, and
-holds each recovery key only during its enrolment. Recovery keys, handles and
+capture it; with an identity lock the everyday client does not keep $u$,
+handling it only at set-up, restore and recovery, and holds each recovery
+key only during its enrolment. Recovery keys, handles and
 data are unlinkable across sites and accounts: $R$ and $h$ come from
 independent HKDF outputs, and an identity-lock ciphertext is a fresh P-384
 point and an ML-KEM ciphertext; Kyber, from which ML-KEM derives, has been
@@ -942,19 +955,23 @@ independent to anyone without $k$, so neither different sites nor one site
 holding two of a person's accounts can link them; only a persona tag, sent
 when a site asks, links accounts within that site. In the prototype the keys
 are independent random values. Metadata could link a person's accounts, so
-the client draws a fresh device identifier for each key. IP addresses,
+the client draws a fresh device identifier for each account and keeps it
+across the account's rotations. IP addresses,
 timing and the accounts' own contents lie outside the protocol and can still
 link them.
 
 \paragraph{Enumeration.} Every failed proof check gets the same answer, and
 an unknown $\mathit{kid}$ costs a dummy verification after the same
-pre-checks (Section~\ref{sec:fresh}). In our benchmark, which compares the
-two paths directly, rejecting a bad proof under a registered key and a proof
+pre-checks (Section~\ref{sec:fresh}). Our benchmark compares the core's two
+verification paths directly, without the site's record lookup, on a valid
+proof with its last byte flipped: rejecting it under a registered key and
 for an unregistered key differed by at most 3\% in median for every suite,
-in either direction, and a proof that fails an encoding check is rejected
-in microseconds on both. We did not test whether differences that small can
-be seen over a network; exploiting one would require already knowing $X$,
-from which $\mathit{kid}$ is computed.
+in either direction. In the hybrid suite that flip makes the ML-DSA half
+fail to decode, so neither path ran a full ML-DSA verification. A proof that
+fails an encoding check is rejected in microseconds on both paths. We did
+not test whether differences that small can be seen over a network;
+exploiting one needs a candidate $\mathit{kid}$, which travels only inside
+TLS but is no secret.
 
 \paragraph{Elliptic curves falling.} A quantum computer running Shor's
 algorithm~\cite{shor}, or a classical advance, which the 2026 advisory may or
@@ -969,7 +986,13 @@ can still be taken back with its code, at once and for good; one
 without needs a channel outside the protocol. Past proofs gain an attacker nothing. Once elliptic curves fall, a
 hybrid record rests on ML-DSA-44 alone, and so on a young implementation
 (Section~\ref{sec:impl}); conversely, an ML-DSA flaw alone does not break the
-hybrid.
+hybrid. All of this concerns the login signature only. The same attacker
+can break TLS connections whose key exchange or server certificate rests on
+elliptic curves, as most do today: it could decrypt recorded registrations
+to learn $X$, or impersonate the site to take session cookies or serve its
+own script, whatever the suite. The hybrid suite protects logins only
+together with post-quantum key exchange and server authentication in
+TLS.
 
 \paragraph{Limitations.}
 \begin{itemize}
@@ -1071,9 +1094,9 @@ Registration request (bytes) & 217 & 266 & 3998 \\
 \quad with a hybrid recovery key & 1597 & 1646 & 5378 \\
 Stored per account (bytes) & 77 & 94 & 1406 \\
 \quad with a hybrid recovery key & 1473 & 1490 & 2802 \\
-Sign, native (ms) & 0.014 & 0.16 & 0.50 \\
-Verify, native, AWS-LC for P-384 (ms) & 0.035 & 0.17 & 0.22 \\
-Verifications per second per core & 28\,000 & 5\,800 & 4\,400 \\
+Sign, native (ms) & 0.015 & 0.17 & 0.49 \\
+Verify, native, AWS-LC for P-384 (ms) & 0.035 & 0.16 & 0.23 \\
+Verifications per second per core & 28\,000 & 5\,900 & 4\,200 \\
 \addlinespace
 \multicolumn{4}{@{}l}{\emph{Sign and self-check in the browser, median / p99 (ms)}} \\
 Chrome 158 & 0.2 / 0.4 & 2.8 / 3.2 & 3.5 / 4.4 \\
@@ -1081,7 +1104,9 @@ Firefox 159 & $<$1 / 1 & 3 / 4 & 4 / 9 \\
 WebKit 27.2 (Playwright) & $<$1 / 1 & 3 / 4 & 4 / 8 \\
 \bottomrule
 \end{tabular}
-\caption{Sizes and timings. Pure-Rust P-384 verification takes 0.68\,ms.
+\caption{Sizes and timings, the native ones from one benchmark run.
+Pure-Rust P-384 verification takes 0.68\,ms. Stored sizes include the
+demonstration's 16-byte user identifier and 8-byte creation time.
 Browser timers resolve to 0.1\,ms (Chrome) and 1\,ms (Firefox, WebKit); in
 Firefox and WebKit the hybrid's ML-DSA half is signed in WebAssembly. A
 rotation request from Ed25519 to the hybrid is 4.2\,kB. A recovery request
@@ -1092,16 +1117,18 @@ and 10.7\,kB as base64url; with an identity lock the recovery block is
 \end{table}
 
 Cryptography costs at most a few milliseconds per login, a small part of the
-100\,ms budget; we did not measure end-to-end latency. Compared with
+100\,ms budget; we did not measure end-to-end latency. Logins and stored
+records stay within the goal of a few kilobytes, but a hybrid registration
+with a recovery key (5.4\,kB) and a recovery request (8.0\,kB) exceed it. Compared with
 Ed25519, a hybrid login is 15 times larger (2.6\,kB raw, about 3.5\,kB as
 base64url), and every signed request carries the same 3.5\,kB in its
 \texttt{Authorization} header. It takes about 17 times longer to sign and
 check in Chrome (3.5 against 0.2\,ms) and cuts verification throughput from
-28\,000 to 4\,400 per second per core. Most of the extra time in
+28\,000 to 4\,200 per second per core. Most of the extra time in
 verification and in browsers is P-384; in native signing, ML-DSA takes two
 thirds. Neither suite with P-384 meets the goal of 10\,000 verifications per
 second per core, and neither P-384 implementation we measured does
-(AWS-LC about 5\,800, the pure-Rust \texttt{p384} about 1\,400; both with
+(AWS-LC about 5\,900, the pure-Rust \texttt{p384} about 1\,400; both with
 the repository's benchmark).
 
 \section{Building it into the browser}
@@ -1188,9 +1215,7 @@ passkeys for portability, and the trade has a price.
   service becomes a party to trust for custody, as for passkeys and for a
   password manager's vault, and a single valuable target. It should hold the
   root end-to-end encrypted, and synchronisation should be the user's choice,
-  with the identity code as the written-down alternative. A browser could
-  also show the identity code in its own interface, out of page script's reach,
-  which the prototype cannot.
+  with the identity code as the written-down alternative.
   \item A login API gives every site a stable identifier, the key
   identifier, that survives clearing cookies. Clearing a site's data should
   therefore make the browser ask the user before the next proof to that
@@ -1231,7 +1256,7 @@ secrets is older still: PwdHash~\cite{pwdhash} derives
 per-site passwords from a master password and the domain, BIP-32~\cite{bip32}
 derives trees of keys from one seed, and U2F authenticators can derive
 per-site keys from a device secret and the application
-identifier~\cite{u2f}. Mozilla's BrowserID also put login into the browser,
+identifier~\cite{u2f}. Mozilla's BrowserID~\cite{browserid} also put login into the browser,
 but around e-mail addresses vouched for by a provider.
 
 \paragraph{Signing requests.} TLS client certificates and Token
@@ -1262,8 +1287,10 @@ simplest combiner, concatenation over one message with both required.
 The prototype shows that login can be a single signed request carrying its
 own context, that it runs unchanged in three browser engines, and that a
 post-quantum hybrid costs 2.6\,kB (3.5\,kB on the wire, in every signed
-request too) and a few milliseconds of signing: within the size and latency
-targets, though short of the verification-throughput target. It also shows
+request too) and a few milliseconds of signing. That cryptographic cost fits
+the latency goal, although we did not measure end-to-end latency; logins
+fit the size goal, but registration with a recovery key and recovery
+exceed it; and verification falls short of the throughput goal. It also shows
 where a page-level client falls short: without user presence, injected
 script can use the keys, and keys cannot leave the browser except by
 recovery. A rescue code, borrowed from SQRL, lets the owner take an account
@@ -1316,6 +1343,8 @@ the protocol, an external audit, and measurements on phones.
 \bibitem{opaque} D. Bourdrez, H. Krawczyk, K. Lewi and C. A. Wood. \emph{The OPAQUE Augmented Password-Authenticated Key Exchange (aPAKE) Protocol}. RFC 9807, 2025.
 \bibitem{pwdhash} B. Ross, C. Jackson, N. Miyake, D. Boneh and J. C. Mitchell. Stronger password authentication using browser extensions. \emph{USENIX Security}, 2005.
 \bibitem{bip32} P. Wuille. \emph{Hierarchical Deterministic Wallets}. Bitcoin Improvement Proposal 32, 2012.
+\bibitem{browserid} Mozilla. \emph{BrowserID specification}. \url{https://github.com/mozilla/id-specs/blob/prod/browserid/index.md}, accessed December 2026.
+
 \bibitem{u2f} Yubico. \emph{U2F key generation}. \url{https://developers.yubico.com/U2F/Protocol_details/Key_generation.html}, accessed December 2026.
 \bibitem{rfc8471} A. Popov, M. Nystroem, D. Balfanz and J. Hodges. \emph{The Token Binding Protocol Version 1.0}. RFC 8471, 2018.
 \bibitem{rfc9449} D. Fett, B. Campbell, J. Bradley, T. Lodderstedt, M. Jones and D. Waite. \emph{OAuth 2.0 Demonstrating Proof of Possession (DPoP)}. RFC 9449, 2023.

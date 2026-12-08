@@ -98,7 +98,7 @@ whitepaper.
 | | `ed25519` | `p384` | `p384-mldsa44` |
 | --- | --- | --- | --- |
 | Login request with SDK metadata | 174 B | 206 B | 2626 B |
-| Verify on the server (AWS-LC for P-384) | 0.035 ms | 0.17 ms | 0.22 ms |
+| Verify on the server (AWS-LC for P-384) | 0.035 ms | 0.16 ms | 0.23 ms |
 | Sign in Chrome 158 | 0.2 / 0.4 ms | 2.8 / 3.2 ms | 3.5 / 4.4 ms |
 | Sign in Firefox 159 | under 1 / 1 ms | 3 / 4 ms | 4 / 9 ms |
 | Sign in WebKit 27.2 | under 1 / 1 ms | 3 / 4 ms | 4 / 8 ms |
