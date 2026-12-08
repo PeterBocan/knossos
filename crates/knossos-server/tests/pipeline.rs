@@ -722,8 +722,8 @@ fn recovery_block(
     suite: Suite,
 ) -> knossos_core::envelope::RecoveryBlock {
     knossos_core::envelope::RecoveryBlock::new(
-        code.recovery_key(suite, &rp(), None).public_key().clone(),
-        code.recovery_handle(&rp(), None),
+        code.recovery_key(suite, &rp()).public_key().clone(),
+        code.recovery_handle(&rp()),
         Vec::new(),
     )
     .unwrap()
@@ -805,7 +805,7 @@ async fn recovery_replaces_key_and_recovery_key_at_once() {
     let v = verifier();
     let old = RescueCode::from_bytes([1; 16]);
     let new = RescueCode::from_bytes([2; 16]);
-    let r = old.recovery_key(Suite::P384MlDsa44, &rp(), None);
+    let r = old.recovery_key(Suite::P384MlDsa44, &rp());
     let next = RootSecret::from_bytes([0x77; 32]).derive_site_key(Suite::P384MlDsa44, &rp(), 0);
     let wire = recovery_request(
         &r,
@@ -863,7 +863,7 @@ async fn recovery_replaces_key_and_recovery_key_at_once() {
 async fn recover_proofs_only_through_recover() {
     use knossos_core::recovery::RescueCode;
     let v = verifier();
-    let r = RescueCode::from_bytes([1; 16]).recovery_key(Suite::Ed25519, &rp(), None);
+    let r = RescueCode::from_bytes([1; 16]).recovery_key(Suite::Ed25519, &rp());
     let ctx = knossos_core::transcript::recover_accept_context(
         knossos_core::identity::KeyId([0; 16]),
         &[0; 16],

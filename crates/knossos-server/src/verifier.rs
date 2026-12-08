@@ -105,7 +105,9 @@ pub struct Accepted {
     pub challenged: bool,
     /// For a registration, the recovery block the client enrolled, which the
     /// register proof covered. Store it with the record; see
-    /// [`Verifier::recover`].
+    /// [`Verifier::recover`]. Enrolment proves nothing about the recovery
+    /// key's private half, so the caller MUST refuse a block whose recovery
+    /// key, or handle, another account already has.
     pub recovery: Option<RecoveryBlock>,
 }
 
@@ -270,6 +272,11 @@ impl<C: ReplayCache> Verifier<C> {
     /// block]`). The caller stores the record, with the recovery block if
     /// there is one, if it accepts the account; the recovery key's suite
     /// must be one this verifier accepts.
+    ///
+    /// The caller must still refuse a key that any record holds or awaits
+    /// (as its key, a pending rotation's next key, or its recovery key), and
+    /// a recovery key or handle that another record already has: the
+    /// register proof shows possession of `X` only, not of the recovery key.
     ///
     /// # Errors
     ///

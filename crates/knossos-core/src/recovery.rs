@@ -7,36 +7,38 @@
 //! SQRL's identity lock: whoever steals the everyday key cannot lock the
 //! owner out for good.
 //!
-//! The secret behind recovery keys is a [`RescueCode`]: 16 random bytes the
-//! user writes down, shown as 28 characters of Crockford base32 with a
-//! one-byte check value. It is held in one of two ways:
+//! The secret behind recovery keys is a code the user writes down, in
+//! Crockford base32 with a check value. It is held in one of two ways:
 //!
-//! - **One code per account** (the browser prototype). The client derives
-//!   the account's recovery key straight from the code with
-//!   [`RescueCode::recovery_key`], enrols it, shows the code once and
-//!   forgets it. The block's data is empty.
+//! - **One code per account** (the browser prototype): a [`RescueCode`] of
+//!   16 bytes, 28 characters. The client derives the account's recovery key
+//!   straight from the code with [`RescueCode::recovery_key`], enrols it,
+//!   shows the code and forgets it. The block's data is empty. The account
+//!   label does not enter the derivation: the code is already per account,
+//!   and a client recovering on a new device need not know the label.
 //! - **One code per person** (a root-secret client; feature
-//!   `identity-lock`). The code derives the root secret
-//!   ([`RescueCode::root`]) and an [`IdentityLock`], whose public half the
-//!   everyday client keeps instead of the code. To enrol at a site the client
-//!   encapsulates to the lock (hybrid P-384 ECDH and ML-KEM-768) and derives
-//!   the recovery key from the shared secret; the block's data is the
-//!   ciphertext. Only the code can decapsulate it again, so the everyday
-//!   client never holds a recovery key after enrolment. This generalises
-//!   SQRL's Diffie-Hellman construction to a post-quantum KEM.
+//!   `identity-lock`): an `IdentityCode` of 32 bytes, 56 characters, since
+//!   every key of the person rests on it. The code derives the root secret
+//!   and an `IdentityLock`, whose public half the everyday client keeps
+//!   instead of the code. To enrol at a site the client encapsulates to the
+//!   lock (hybrid P-384 ECDH and ML-KEM-768) and derives the recovery key
+//!   from the shared secret; the block's data is the ciphertext. Only the
+//!   code can decapsulate it again, so the everyday client never holds a
+//!   recovery key after enrolment. This generalises SQRL's Diffie-Hellman
+//!   construction to a post-quantum KEM.
 //!
 //! ```text
 //! recovery seed = HKDF-SHA-512(ikm, salt = "knossos/v1/recovery-key",
 //!                     info = u16(len(rp_id)) || rp_id || suite
 //!                            [|| u8(len(account)) || account], L = 32)
-//! handle        = HKDF-SHA-512(ikm, salt = "knossos/v1/recovery-handle",
+//! handle        = HKDF-SHA-512(ikm_h, salt = "knossos/v1/recovery-handle",
 //!                     info = u16(len(rp_id)) || rp_id
 //!                            [|| u8(len(account)) || account], L = 16)
 //! ```
 //!
-//! where `ikm` is the code itself (one code per account), or for an
-//! identity lock the encapsulated secret (recovery seed) and the lock's
-//! handle key (handle).
+//! For a rescue code `ikm = ikm_h =` the code and there is no account part;
+//! for an identity lock `ikm` is the encapsulated secret, `ikm_h` the lock's
+//! handle key, and the account part is present for a labelled account.
 
 use alloc::string::String;
 
@@ -59,11 +61,12 @@ use crate::{
 pub const RECOVERY_KEY_SALT: &[u8] = b"knossos/v1/recovery-key";
 /// Salt for deriving a recovery handle.
 pub const RECOVERY_HANDLE_SALT: &[u8] = b"knossos/v1/recovery-handle";
-/// Tag of a rescue code's check value.
+/// Tag of a code's check value.
 pub const RESCUE_CODE_TAG: &[u8] = b"knossos/v1/rescue-code";
-/// Length of a rescue code's secret.
+/// Length of a per-account rescue code's secret.
 pub const RESCUE_CODE_LEN: usize = 16;
-/// Characters in a formatted rescue code, without separators.
+/// Characters in a formatted rescue code, without separators: 16 bytes and
+/// a one-byte check value.
 pub const RESCUE_CODE_CHARS: usize = 28;
 
 const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
@@ -88,7 +91,7 @@ fn hkdf<const L: usize>(salt: &[u8], ikm: &[u8], info: &[&[u8]]) -> Zeroizing<[u
     out
 }
 
-/// `u16(len(rp_id)) || rp_id`, then `[u8(len(account)) || account]`.
+/// `u16(len(rp_id))`, and `u8(len(account))` when there is an account.
 fn site_info(rp_id: &RpId, account: Option<&AccountLabel>) -> ([u8; 2], [u8; 1]) {
     let id = rp_id.as_str().as_bytes();
     // RpId and AccountLabel guarantee the lengths fit.
@@ -141,8 +144,102 @@ pub fn recovery_handle_from(
     )
 }
 
-/// The secret behind recovery: 16 bytes the user writes down. Erased when
-/// dropped.
+/// The check value of a code: `SHA-256(RESCUE_CODE_TAG || 0x00 || secret)`,
+/// truncated.
+fn check_value(secret: &[u8], out: &mut [u8]) {
+    let mut h = Sha256::new();
+    h.update(RESCUE_CODE_TAG);
+    h.update([0u8]);
+    h.update(secret);
+    let digest = h.finalize();
+    out.copy_from_slice(&digest[..out.len()]);
+}
+
+/// Writes `raw` in Crockford base32, most significant bit first, in groups
+/// of four joined by `-`, zero-padding the last character.
+fn encode_base32(raw: &[u8]) -> Zeroizing<String> {
+    let chars = (raw.len() * 8).div_ceil(5);
+    let mut out = Zeroizing::new(String::with_capacity(chars + chars / 4));
+    for i in 0..chars {
+        if i > 0 && i % 4 == 0 {
+            out.push('-');
+        }
+        let bit = 5 * i;
+        let byte = bit / 8;
+        let hi = u16::from(raw[byte]) << 8;
+        let lo = u16::from(raw.get(byte + 1).copied().unwrap_or(0));
+        let v = ((hi | lo) >> (11 - (bit % 8))) & 0x1f;
+        out.push(char::from(ALPHABET[usize::from(v)]));
+    }
+    out
+}
+
+/// Reads a code written by hand into `raw`, which must be filled exactly:
+/// case is ignored, `-` and white space are skipped, and `O`, `I` and `L`
+/// read as `0`, `1` and `1`. Padding bits must be zero.
+fn parse_base32(code: &str, raw: &mut [u8]) -> Result<(), Error> {
+    let chars = (raw.len() * 8).div_ceil(5);
+    let mut n = 0usize;
+    for c in code.chars() {
+        if c == '-' || c.is_whitespace() {
+            continue;
+        }
+        let c = match c.to_ascii_uppercase() {
+            'O' => '0',
+            'I' | 'L' => '1',
+            other => other,
+        };
+        let v = ALPHABET
+            .iter()
+            .position(|&a| char::from(a) == c)
+            .ok_or(Error::InvalidRecovery)?;
+        if n >= chars {
+            return Err(Error::InvalidRecovery);
+        }
+        let bit = 5 * n;
+        // v < 32, so it fits in 5 bits.
+        let v = u16::try_from(v).unwrap_or(0) << (11 - (bit % 8));
+        let [hi, lo] = v.to_be_bytes();
+        raw[bit / 8] |= hi;
+        if lo != 0 {
+            match raw.get_mut(bit / 8 + 1) {
+                Some(b) => *b |= lo,
+                None => return Err(Error::InvalidRecovery),
+            }
+        }
+        n += 1;
+    }
+    if n == chars {
+        Ok(())
+    } else {
+        Err(Error::InvalidRecovery)
+    }
+}
+
+/// `secret || check` with a `C`-byte check value, as written down.
+fn encode_code<const N: usize, const C: usize>(secret: &[u8; N]) -> Zeroizing<String> {
+    let mut raw = Zeroizing::new([[0u8; N].as_slice(), [0u8; C].as_slice()].concat());
+    raw[..N].copy_from_slice(secret);
+    let (body, check) = raw.split_at_mut(N);
+    check_value(body, check);
+    encode_base32(&raw)
+}
+
+fn parse_code<const N: usize, const C: usize>(code: &str) -> Result<Zeroizing<[u8; N]>, Error> {
+    let mut raw = Zeroizing::new([[0u8; N].as_slice(), [0u8; C].as_slice()].concat());
+    parse_base32(code, &mut raw)?;
+    let mut want = [0u8; C];
+    check_value(&raw[..N], &mut want);
+    if want != raw[N..] {
+        return Err(Error::InvalidRecovery);
+    }
+    let mut secret = Zeroizing::new([0u8; N]);
+    secret.copy_from_slice(&raw[..N]);
+    Ok(secret)
+}
+
+/// One account's rescue code: 16 bytes the user writes down, as 28
+/// characters with a one-byte check value. Erased when dropped.
 pub struct RescueCode([u8; RESCUE_CODE_LEN]);
 
 impl RescueCode {
@@ -171,143 +268,132 @@ impl RescueCode {
         &self.0
     }
 
-    fn check_byte(bytes: &[u8; RESCUE_CODE_LEN]) -> u8 {
-        let mut h = Sha256::new();
-        h.update(RESCUE_CODE_TAG);
-        h.update([0u8]);
-        h.update(bytes);
-        h.finalize()[0]
-    }
-
     /// The code as the user writes it: the 16 bytes and one check byte in
-    /// Crockford base32, 28 characters in seven groups of four, for example
-    /// `7G2K-…-M0`… The last character carries four zero bits.
+    /// Crockford base32, 28 characters in seven groups of four. The last
+    /// character carries four zero bits.
     #[must_use]
     pub fn encode(&self) -> Zeroizing<String> {
-        let mut raw = Zeroizing::new([0u8; RESCUE_CODE_LEN + 1]);
-        raw[..RESCUE_CODE_LEN].copy_from_slice(&self.0);
-        raw[RESCUE_CODE_LEN] = Self::check_byte(&self.0);
-        let mut out = Zeroizing::new(String::with_capacity(RESCUE_CODE_CHARS + 6));
-        for i in 0..RESCUE_CODE_CHARS {
-            if i > 0 && i % 4 == 0 {
-                out.push('-');
-            }
-            // 5 bits starting at bit 5i, most significant first.
-            let bit = 5 * i;
-            let byte = bit / 8;
-            let hi = u16::from(raw[byte]) << 8;
-            let lo = u16::from(raw.get(byte + 1).copied().unwrap_or(0));
-            let v = ((hi | lo) >> (11 - (bit % 8))) & 0x1f;
-            out.push(char::from(ALPHABET[usize::from(v)]));
-        }
-        out
+        encode_code::<RESCUE_CODE_LEN, 1>(&self.0)
     }
 
     /// Parses a code written by hand: case is ignored, `-` and white space
-    /// are skipped, and `O`, `I` and `L` read as `0`, `1` and `1`.
+    /// are skipped, and `O`, `I` and `L` read as `0`, `1` and `1`. The check
+    /// byte catches all but one in 256 typing errors.
     ///
     /// # Errors
     ///
     /// [`Error::InvalidRecovery`] for a wrong length, an unknown character,
     /// non-zero padding bits or a wrong check value.
     pub fn parse(code: &str) -> Result<Self, Error> {
-        let mut raw = Zeroizing::new([0u8; RESCUE_CODE_LEN + 1]);
-        let mut n = 0usize;
-        for c in code.chars() {
-            if c == '-' || c.is_whitespace() {
-                continue;
-            }
-            let c = match c.to_ascii_uppercase() {
-                'O' => '0',
-                'I' | 'L' => '1',
-                other => other,
-            };
-            let v = ALPHABET
-                .iter()
-                .position(|&a| char::from(a) == c)
-                .ok_or(Error::InvalidRecovery)?;
-            if n >= RESCUE_CODE_CHARS {
-                return Err(Error::InvalidRecovery);
-            }
-            let bit = 5 * n;
-            // v < 32, so it fits in 5 bits.
-            let v = u16::try_from(v).unwrap_or(0) << (11 - (bit % 8));
-            let [hi, lo] = v.to_be_bytes();
-            raw[bit / 8] |= hi;
-            if lo != 0 {
-                match raw.get_mut(bit / 8 + 1) {
-                    Some(b) => *b |= lo,
-                    None => return Err(Error::InvalidRecovery),
-                }
-            }
-            n += 1;
-        }
-        if n != RESCUE_CODE_CHARS {
-            return Err(Error::InvalidRecovery);
-        }
-        let mut bytes = [0u8; RESCUE_CODE_LEN];
-        bytes.copy_from_slice(&raw[..RESCUE_CODE_LEN]);
-        let code = Self(bytes);
-        bytes.zeroize();
-        if Self::check_byte(&code.0) != raw[RESCUE_CODE_LEN] {
-            return Err(Error::InvalidRecovery);
-        }
-        Ok(code)
+        let secret = parse_code::<RESCUE_CODE_LEN, 1>(code)?;
+        Ok(Self(*secret))
     }
 
-    /// One code per account: the account's recovery key, derived from the
-    /// code itself.
+    /// The account's recovery key, derived from the code itself.
     #[must_use]
-    pub fn recovery_key(
-        &self,
-        suite: Suite,
-        rp_id: &RpId,
-        account: Option<&AccountLabel>,
-    ) -> SiteKey {
-        recovery_key_from(&self.0, suite, rp_id, account)
+    pub fn recovery_key(&self, suite: Suite, rp_id: &RpId) -> SiteKey {
+        recovery_key_from(&self.0, suite, rp_id, None)
     }
 
-    /// One code per account: the account's recovery handle.
+    /// The account's recovery handle.
     #[must_use]
-    pub fn recovery_handle(
-        &self,
-        rp_id: &RpId,
-        account: Option<&AccountLabel>,
-    ) -> [u8; RECOVERY_HANDLE_LEN] {
-        recovery_handle_from(&self.0, rp_id, account)
+    pub fn recovery_handle(&self, rp_id: &RpId) -> [u8; RECOVERY_HANDLE_LEN] {
+        recovery_handle_from(&self.0, rp_id, None)
+    }
+}
+
+impl core::fmt::Debug for RescueCode {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("RescueCode(..)")
+    }
+}
+
+impl Drop for RescueCode {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+/// Length of a person's identity code.
+#[cfg(feature = "identity-lock")]
+pub const IDENTITY_CODE_LEN: usize = 32;
+/// Characters in a formatted identity code, without separators: 32 bytes
+/// and a three-byte check value.
+#[cfg(feature = "identity-lock")]
+pub const IDENTITY_CODE_CHARS: usize = 56;
+
+/// A person's code for a root-secret client: 32 bytes the user writes down,
+/// as 56 characters with a three-byte check value. It derives the root
+/// secret and the identity lock, so every key of the person rests on it,
+/// which is why it is twice the length of a [`RescueCode`]. Erased when
+/// dropped.
+#[cfg(feature = "identity-lock")]
+#[cfg_attr(docsrs, doc(cfg(feature = "identity-lock")))]
+pub struct IdentityCode([u8; IDENTITY_CODE_LEN]);
+
+#[cfg(feature = "identity-lock")]
+impl IdentityCode {
+    /// Wraps existing bytes.
+    #[must_use]
+    pub fn from_bytes(bytes: [u8; IDENTITY_CODE_LEN]) -> Self {
+        Self(bytes)
     }
 
-    /// One code per person: the root secret, so the code also restores
-    /// every account on a new device.
+    /// A new code from the operating system's random number generator.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Randomness`] if the generator fails.
+    #[cfg(feature = "getrandom")]
+    pub fn generate() -> Result<Self, Error> {
+        let mut bytes = [0u8; IDENTITY_CODE_LEN];
+        crate::os_random(&mut bytes)?;
+        Ok(Self(bytes))
+    }
+
+    /// The code as the user writes it: 56 characters in fourteen groups of
+    /// four.
+    #[must_use]
+    pub fn encode(&self) -> Zeroizing<String> {
+        encode_code::<IDENTITY_CODE_LEN, 3>(&self.0)
+    }
+
+    /// Parses a code written by hand, as [`RescueCode::parse`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidRecovery`] if it is mistyped.
+    pub fn parse(code: &str) -> Result<Self, Error> {
+        let secret = parse_code::<IDENTITY_CODE_LEN, 3>(code)?;
+        Ok(Self(*secret))
+    }
+
+    /// The root secret, so the code also restores every account on a new
+    /// device.
     ///
     /// ```text
     /// root = HKDF-SHA-512(ikm = code, salt = "knossos/v1/root", info = "", L = 32)
     /// ```
-    #[cfg(feature = "identity-lock")]
-    #[cfg_attr(docsrs, doc(cfg(feature = "identity-lock")))]
     #[must_use]
     pub fn root(&self) -> RootSecret {
-        RootSecret::from_bytes(*hkdf::<32>(ROOT_SALT, &self.0, &[]))
+        let seed = hkdf::<32>(ROOT_SALT, &self.0, &[]);
+        RootSecret::from_bytes(*seed)
     }
 
-    /// One code per person: the identity lock the everyday client keeps.
-    #[cfg(feature = "identity-lock")]
-    #[cfg_attr(docsrs, doc(cfg(feature = "identity-lock")))]
+    /// The identity lock the everyday client keeps.
     #[must_use]
     pub fn identity_lock(&self) -> IdentityLock {
         let (lock, _) = self.lock_keys();
         lock
     }
 
-    /// One code per person: the recovery key enrolled at `rp_id` (and
-    /// `account`), from the recovery data the site returned with the handle.
+    /// The recovery key enrolled at `rp_id` (and `account`), from the
+    /// recovery data the site returned with the handle.
     ///
     /// # Errors
     ///
     /// [`Error::InvalidRecovery`] if `data` is not an identity-lock
     /// ciphertext.
-    #[cfg(feature = "identity-lock")]
-    #[cfg_attr(docsrs, doc(cfg(feature = "identity-lock")))]
     pub fn unlock(
         &self,
         suite: Suite,
@@ -320,21 +406,22 @@ impl RescueCode {
         Ok(recovery_key_from(&*shared, suite, rp_id, account))
     }
 
-    #[cfg(feature = "identity-lock")]
     fn lock_keys(&self) -> (IdentityLock, lock::LockSecret) {
         let seed = hkdf::<32>(IDENTITY_LOCK_SALT, &self.0, &[]);
-        let handle_key = *hkdf::<32>(RECOVERY_HANDLE_KEY_SALT, &self.0, &[]);
+        let handle_key = hkdf::<32>(RECOVERY_HANDLE_KEY_SALT, &self.0, &[]);
         lock::keys(&seed, handle_key)
     }
 }
 
-impl core::fmt::Debug for RescueCode {
+#[cfg(feature = "identity-lock")]
+impl core::fmt::Debug for IdentityCode {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str("RescueCode(..)")
+        f.write_str("IdentityCode(..)")
     }
 }
 
-impl Drop for RescueCode {
+#[cfg(feature = "identity-lock")]
+impl Drop for IdentityCode {
     fn drop(&mut self) {
         self.0.zeroize();
     }
@@ -376,7 +463,12 @@ mod lock {
     //! (c, k)    = ML-KEM-768.Encaps_internal(ek, m)
     //! E         = [e]G (compressed);  z = x([e]D), D = [d]G
     //! ct        = E || c
-    //! shared    = SHA-512("knossos/v1/identity-lock" || 0x00 || k || z || E || D)[0..32]
+    //! shared    = SHA-512("knossos/v1/identity-lock" || 0x00 || k || z
+    //!                     || E || D || c || ek)[0..32]
+    //!
+    //! The combiner hashes both shared secrets with both ciphertexts and both
+    //! public keys, so the result is as strong as the stronger KEM without
+    //! relying on properties particular to either.
     //! ```
 
     use alloc::{boxed::Box, vec::Vec};
@@ -413,7 +505,7 @@ mod lock {
     type DecapsulationKey = ml_kem::DecapsulationKey<MlKem768>;
     type EncapsulationKey = ml_kem::EncapsulationKey<MlKem768>;
 
-    /// The public half of a person's rescue code, which the everyday
+    /// The public half of a person's identity code, which the everyday
     /// root-secret client keeps: it enrols recovery keys at sites, and
     /// computes recovery handles, but cannot recover anything.
     #[derive(Clone)]
@@ -428,7 +520,10 @@ mod lock {
         ml_kem: Box<DecapsulationKey>,
     }
 
-    pub(super) fn keys(seed: &[u8; 32], handle_key: [u8; 32]) -> (IdentityLock, LockSecret) {
+    pub(super) fn keys(
+        seed: &[u8; 32],
+        handle_key: Zeroizing<[u8; 32]>,
+    ) -> (IdentityLock, LockSecret) {
         let p384 = p384_scalar(seed, P384_TAG);
         let mut d_z: [u8; 64] = hmac_sha512(seed)
             .chain_update(ML_KEM_TAG)
@@ -441,7 +536,7 @@ mod lock {
         let lock = IdentityLock {
             p384: *p384.verifying_key(),
             ml_kem: Box::new(ml_kem.encapsulation_key().clone()),
-            handle_key: Zeroizing::new(handle_key),
+            handle_key,
         };
         (lock, LockSecret { p384, ml_kem })
     }
@@ -461,14 +556,23 @@ mod lock {
         x
     }
 
-    fn combine(k: &[u8], z: &[u8], e: &[u8], d: &[u8]) -> Zeroizing<[u8; 32]> {
+    fn combine(
+        k: &mut [u8],
+        z: &[u8],
+        e: &[u8],
+        lock: &IdentityLock,
+        c: &[u8],
+    ) -> Zeroizing<[u8; 32]> {
         let mut h = Sha512::new();
         h.update(IDENTITY_LOCK_SALT);
         h.update([0u8]);
-        h.update(k);
+        h.update(&*k);
+        k.zeroize();
         h.update(z);
         h.update(e);
-        h.update(d);
+        h.update(compressed(&lock.p384));
+        h.update(c);
+        h.update(lock.ml_kem.to_bytes());
         let mut digest: [u8; 64] = h.finalize().into();
         let mut out = Zeroizing::new([0u8; 32]);
         out.copy_from_slice(&digest[..32]);
@@ -490,9 +594,9 @@ mod lock {
             return Err(Error::InvalidRecovery);
         }
         let z = x_of(&secret.p384, &point);
-        let c = Ciphertext::<MlKem768>::try_from(c).map_err(|_| Error::InvalidRecovery)?;
-        let k = secret.ml_kem.decapsulate(&c);
-        Ok(combine(&k, &*z, e, &compressed(&lock.p384)))
+        let ct = Ciphertext::<MlKem768>::try_from(c).map_err(|_| Error::InvalidRecovery)?;
+        let mut k = secret.ml_kem.decapsulate(&ct);
+        Ok(combine(k.as_mut_slice(), &*z, e, lock, c))
     }
 
     impl IdentityLock {
@@ -567,11 +671,11 @@ mod lock {
             let mut m32 = ml_kem::B32::default();
             m32.copy_from_slice(&m[..32]);
             m.zeroize();
-            let (c, k) = self.ml_kem.encapsulate_deterministic(&m32);
+            let (c, mut k) = self.ml_kem.encapsulate_deterministic(&m32);
             m32.zeroize();
             let big_e = compressed(e.verifying_key());
             let z = x_of(&e, &self.p384);
-            let shared = combine(&k, &*z, &big_e, &compressed(&self.p384));
+            let shared = combine(k.as_mut_slice(), &*z, &big_e, self, &c);
             let key = recovery_key_from(&*shared, suite, rp_id, account);
             let mut data = Vec::with_capacity(super::IDENTITY_LOCK_CIPHERTEXT_LEN);
             data.extend_from_slice(&big_e);

@@ -124,13 +124,21 @@ it. This is SQRL's identity lock, generalised to a post-quantum KEM. `R`
 SHOULD be of suite `0x03`, since it must still be trustworthy after the
 elliptic-curve suites fall.
 
-A **rescue code** is 16 bytes `u` from a CSPRNG. It is shown to the user as
-`u || c`, where `c = SHA-256("knossos/v1/rescue-code" || 0x00 || u)[0]`,
-in Crockford base32 (`0123456789ABCDEFGHJKMNPQRSTVWXYZ`), most significant
-bit first: 28 characters, the last carrying four zero bits, in seven groups
-of four joined by `-`. A parser MUST ignore case, `-` and white space, MUST
-read `O` as `0` and `I` and `L` as `1`, and MUST reject any other character,
-a wrong length, non-zero padding bits or a wrong `c`.
+A code `u` is written down as `u || c`, where
+`c = SHA-256("knossos/v1/rescue-code" || 0x00 || u)[0..n]`, in Crockford
+base32 (`0123456789ABCDEFGHJKMNPQRSTVWXYZ`), most significant bit first, in
+groups of four characters joined by `-`. There are two kinds:
+
+- a **rescue code**, for one account: `u` is 16 bytes from a CSPRNG and
+  `n = 1`, 28 characters, the last carrying four zero bits;
+- an **identity code**, for a person's root-secret client: `u` is 32 bytes
+  from a CSPRNG and `n = 3`, 56 characters. Every key of the person rests on
+  it, so it has the strength of the rest of the design.
+
+A parser MUST ignore case, `-` and white space, MUST read `O` as `0` and
+`I` and `L` as `1`, and MUST reject any other character, a wrong length,
+non-zero padding bits or a wrong `c`. A one-byte `c` lets one mistyping in
+256 through; the result then finds no account.
 
 From input keying material `ikm`, the recovery key and its handle are
 
@@ -144,15 +152,18 @@ handle = HKDF-SHA-512(salt = "knossos/v1/recovery-handle", ikm_h,
                              [|| u8(len(account)) || account], L = 16)
 ```
 
-The account part is present only for a labelled account (section 3.1). The
-handle lets a client find its account's recovery data and epoch at the site
-without its key.
+The handle lets a client find its account's recovery data and epoch at the
+site without its key.
 
-**One code per account.** `ikm = ikm_h = u`. The client generates a code at
-registration, enrols `R`, shows the code once and forgets it. The recovery
-data is empty. The browser prototype works this way.
+**One code per account.** `ikm = ikm_h = u`, a rescue code, and the account
+part is absent: the code already belongs to one account, and a client
+recovering on a new device need not know the account's label. The client
+generates a code at registration, enrols `R`, shows the code and forgets it.
+The recovery data is empty. The browser prototype works this way.
 
-**One code per person (identity lock).** For a root-secret client:
+**One code per person (identity lock).** `u` is an identity code, and the
+account part is present for a labelled account (section 3.1). For a
+root-secret client:
 
 ```
 root       = HKDF-SHA-512(salt = "knossos/v1/root", ikm = u, info = "", L = 32)
@@ -174,15 +185,23 @@ e        = P-384 scalar from e_r, tag "knossos/v1/identity-lock-p384"; E = [e]G
 m        = HMAC-SHA-512(e_r, "knossos/v1/identity-lock-ml-kem-768" || 0x01)[0..32]
 (c, k)   = ML-KEM-768.Encaps_internal(ek, m)         (FIPS 203, algorithm 17)
 z        = x-coordinate of [e]D, 48 bytes
-shared   = SHA-512("knossos/v1/identity-lock" || 0x00 || k || z || E || D)[0..32]
+shared   = SHA-512("knossos/v1/identity-lock" || 0x00 || k || z
+                   || E || D || c || ek)[0..32]
 data     = E (compressed) || c                         (1137 bytes)
 ```
 
 with `ikm = shared` and `ikm_h = handle_key`, then erases `e`, `m`, `k`,
 `shared` and `r`. Only the code can compute `shared` again, from `data`:
-`z = x([d]E)` and `k = ML-KEM-768.Decaps(dk, c)`. The combiner includes
-both KEM outputs, so `R` stays secret if either P-384 ECDH or ML-KEM-768
-does.
+`z = x([d]E)` and `k = ML-KEM-768.Decaps(dk, c)`. The combiner hashes both
+shared secrets with both ciphertexts and both public keys, so `R` stays
+secret if either P-384 ECDH or ML-KEM-768 does, without relying on
+properties particular to either.
+
+A client MUST make the new code available to the user before it sends the
+registration or recovery request that enrols it, and MUST keep it available
+until the site confirms (`Knossos-Key-Id` for recovery) or definitively
+refuses (`401` or `409`) the request: if the answer is lost, the site may
+have enrolled it, and then only that code can recover the account.
 
 ## 4. Metadata
 
@@ -409,7 +428,12 @@ is one, and after steps 1 to 6 MUST also reject an Ed25519 `X` that is not in
 the prime-order subgroup (P-384 has prime order). With a recovery block it
 MUST also apply its suite policy to `suite_R`, reject `R = X` and an Ed25519
 `R` outside the prime-order subgroup, and refuse an `R` or handle that
-another account already has. Keys that reach the verifier by any other route
+another account already has. Enrolment proves possession of `X` only, not of
+`R`, so this uniqueness check is what stops one account from claiming
+another's recovery key. Key identifiers and recovery-key identifiers share
+one space: a verifier MUST refuse to register, or rotate or recover to, a
+key that any record holds or awaits as its key, a pending rotation's next
+key, or its recovery key. Keys that reach the verifier by any other route
 (an import, a migration) MUST pass the same check before they are stored, since
 verification of stored keys checks only for small order.
 
@@ -464,7 +488,8 @@ A verifier MUST:
    by the verifier, never taken from the client.
 4. Verify `current` under the stored key with the first context, and `next`
    under `X_next` with the second (section 6.3 steps 4 to 6 for each).
-5. Reject if `X_next` equals the stored key, and reject an Ed25519 `X_next`
+5. Reject if `X_next` equals the stored key or the record's recovery key
+   `R`, and reject an Ed25519 `X_next`
    outside the prime-order subgroup.
 6. Insert both `(key_id, nonce)` pairs into the replay cache (section 6.3
    step 7).
@@ -510,7 +535,11 @@ A recovery moves an account to a new key with the account's recovery key
 
 To learn `epoch_next` and, for an identity lock, the recovery data, a client
 first asks the site for the record by its recovery handle. A site MAY answer
-that lookup; the handle is unguessable without the rescue code.
+that lookup, and SHOULD rate-limit it, since it is unauthenticated; the
+handle is unguessable without the code or, for an identity lock, the lock.
+If the record's epoch changes between the lookup and the request, for
+example because a pending rotation takes effect, the request fails; a client
+SHOULD read the epoch again and retry once.
 
 A verifier MUST:
 
@@ -535,8 +564,8 @@ There is no cooling-off period: `R` is held offline, and the account's own
 key may be the one that was stolen. A rotation (section 6.5) MUST leave the
 recovery block unchanged, and nothing but a recovery may change it. A
 verifier MUST NOT accept a recover proof through any other path, and MUST
-rate-limit recovery as it does rotation. A client SHOULD show the new rescue
-code only after the site confirms the recovery with `Knossos-Key-Id`.
+rate-limit recovery as it does rotation. A client MUST keep the new code
+available as section 3.3 requires.
 
 ## 7. Domain-separation tags
 

@@ -7,7 +7,7 @@ use common::{NOW, input, rp};
 use knossos_core::{
     Error, Signer,
     envelope::{ProofType, RecoveryBlock, RecoveryRequest, Registration, Suite},
-    identity::{AccountLabel, PublicKey, RootSecret, RpId, SiteKey},
+    identity::{PublicKey, RootSecret, RpId, SiteKey},
     metadata::Metadata,
     prove::{prove, recover, register, register_with_recovery},
     recovery::{RESCUE_CODE_CHARS, RescueCode},
@@ -26,8 +26,8 @@ fn account_key(suite: Suite) -> SiteKey {
 fn block(code: &RescueCode, suite: Suite) -> RecoveryBlock {
     let rp_id = rp();
     RecoveryBlock::new(
-        code.recovery_key(suite, &rp_id, None).public_key().clone(),
-        code.recovery_handle(&rp_id, None),
+        code.recovery_key(suite, &rp_id).public_key().clone(),
+        code.recovery_handle(&rp_id),
         Vec::new(),
     )
     .unwrap()
@@ -103,7 +103,7 @@ fn recovery_replaces_the_key_and_the_recovery_key() {
     let md = Metadata::default();
     let old = code(7);
     let new = code(9);
-    let recovery_key = old.recovery_key(Suite::P384MlDsa44, &rp_id, None);
+    let recovery_key = old.recovery_key(Suite::P384MlDsa44, &rp_id);
     let next = RootSecret::from_bytes([0x55; 32]).derive_site_key(Suite::P384MlDsa44, &rp_id, 0);
     let next_block = block(&new, Suite::P384MlDsa44);
     let req = recover(
@@ -138,7 +138,7 @@ fn recovery_replaces_the_key_and_the_recovery_key() {
         Err(Error::InvalidProof)
     );
     // Another account's recovery key does not authorise it.
-    let other = code(8).recovery_key(Suite::P384MlDsa44, &rp_id, None);
+    let other = code(8).recovery_key(Suite::P384MlDsa44, &rp_id);
     assert_eq!(
         verify_recovery(&parsed, other.public_key(), 4, &vi(ProofType::Recover)),
         Err(Error::KeyIdMismatch)
@@ -172,7 +172,7 @@ fn recovery_must_install_a_different_recovery_key() {
     let rp_id = rp();
     let md = Metadata::default();
     let old = code(7);
-    let recovery_key = old.recovery_key(Suite::P384MlDsa44, &rp_id, None);
+    let recovery_key = old.recovery_key(Suite::P384MlDsa44, &rp_id);
     let next = account_key(Suite::P384MlDsa44);
     let req = recover(
         &recovery_key,
@@ -192,7 +192,7 @@ fn recovery_must_install_a_different_recovery_key() {
 fn a_captured_next_key_proof_cannot_be_reused() {
     let rp_id = rp();
     let md = Metadata::default();
-    let a = code(7).recovery_key(Suite::P384MlDsa44, &rp_id, None);
+    let a = code(7).recovery_key(Suite::P384MlDsa44, &rp_id);
     let next = account_key(Suite::P384MlDsa44);
     let req = recover(
         &a,
@@ -265,22 +265,15 @@ fn rescue_codes_round_trip_and_catch_typos() {
 fn per_account_recovery_keys_are_independent() {
     let rp_id = rp();
     let other = RpId::new("example.org").unwrap();
-    let work = AccountLabel::new("work").unwrap();
     let c = code(7);
-    let a = c.recovery_key(Suite::P384MlDsa44, &rp_id, None);
-    let b = c.recovery_key(Suite::P384MlDsa44, &other, None);
-    let w = c.recovery_key(Suite::P384MlDsa44, &rp_id, Some(&work));
-    let e = c.recovery_key(Suite::Ed25519, &rp_id, None);
+    let a = c.recovery_key(Suite::P384MlDsa44, &rp_id);
+    let b = c.recovery_key(Suite::P384MlDsa44, &other);
+    let e = c.recovery_key(Suite::Ed25519, &rp_id);
+    let d = code(8).recovery_key(Suite::P384MlDsa44, &rp_id);
     assert_ne!(a.public_key(), b.public_key());
-    assert_ne!(a.public_key(), w.public_key());
-    assert_ne!(
-        c.recovery_handle(&rp_id, None),
-        c.recovery_handle(&other, None)
-    );
-    assert_ne!(
-        c.recovery_handle(&rp_id, None),
-        c.recovery_handle(&rp_id, Some(&work))
-    );
+    assert_ne!(a.public_key(), d.public_key());
+    assert_ne!(c.recovery_handle(&rp_id), c.recovery_handle(&other));
+    assert_ne!(c.recovery_handle(&rp_id), code(8).recovery_handle(&rp_id));
     assert_eq!(e.suite(), Suite::Ed25519);
 }
 
@@ -304,12 +297,18 @@ fn enrol_context_is_checked() {
 #[cfg(feature = "identity-lock")]
 mod identity_lock {
     use super::*;
-    use knossos_core::recovery::{IDENTITY_LOCK_CIPHERTEXT_LEN, IdentityLock};
+    use knossos_core::recovery::{
+        IDENTITY_CODE_CHARS, IDENTITY_LOCK_CIPHERTEXT_LEN, IdentityCode, IdentityLock,
+    };
+
+    fn identity(b: u8) -> IdentityCode {
+        IdentityCode::from_bytes([b; 32])
+    }
 
     #[test]
     fn the_lock_enrols_keys_only_the_code_can_recover() {
         let rp_id = rp();
-        let person = code(3);
+        let person = identity(3);
         let lock = person.identity_lock();
         // The everyday client stores the lock, not the code.
         let stored = IdentityLock::from_bytes(&lock.to_bytes()).unwrap();
@@ -327,7 +326,7 @@ mod identity_lock {
         assert_ne!(again.key(), blk.key());
         assert_ne!(again.data(), blk.data());
         // Another code cannot recover it.
-        let stranger = code(4)
+        let stranger = identity(4)
             .unlock(Suite::P384MlDsa44, &rp_id, None, blk.data())
             .unwrap();
         assert_ne!(stranger.public_key(), blk.key());
@@ -341,11 +340,25 @@ mod identity_lock {
     }
 
     #[test]
+    fn identity_codes_are_56_characters_with_a_strong_check() {
+        let c = identity(9);
+        let text = c.encode();
+        assert_eq!(text.len(), IDENTITY_CODE_CHARS + 13);
+        assert!(IdentityCode::parse(&text).is_ok());
+        // A rescue code is not an identity code, nor the reverse.
+        assert!(RescueCode::parse(&text).is_err());
+        assert!(IdentityCode::parse(&code(1).encode()).is_err());
+        let mut chars: Vec<char> = text.chars().collect();
+        chars[3] = if chars[3] == 'A' { 'B' } else { 'A' };
+        assert!(IdentityCode::parse(&chars.into_iter().collect::<String>()).is_err());
+    }
+
+    #[test]
     fn the_code_restores_the_root() {
-        let person = code(3);
+        let person = identity(3);
         let rp_id = rp();
         let a = person.root().derive_site_key(Suite::Ed25519, &rp_id, 0);
-        let b = RescueCode::parse(&person.encode())
+        let b = IdentityCode::parse(&person.encode())
             .unwrap()
             .root()
             .derive_site_key(Suite::Ed25519, &rp_id, 0);
@@ -356,7 +369,7 @@ mod identity_lock {
     fn root_secret_client_recovers_end_to_end() {
         let rp_id = rp();
         let md = Metadata::default();
-        let person = code(3);
+        let person = identity(3);
         let lock = person.identity_lock();
         // Registration by the everyday client.
         let root = person.root();
@@ -372,7 +385,7 @@ mod identity_lock {
 
         // The root is stolen. The owner makes a new code and recovers with
         // the old one, using the data the site returns for the handle.
-        let new_person = code(5);
+        let new_person = identity(5);
         let r = person
             .unlock(Suite::P384MlDsa44, &rp_id, None, blk.data())
             .unwrap();
@@ -400,7 +413,7 @@ fn signer_trait_covers_recovery_keys() {
     // Recovery keys sign through the same interface as site keys.
     let rp_id = rp();
     let md = Metadata::default();
-    let r = code(7).recovery_key(Suite::EcdsaP384, &rp_id, None);
+    let r = code(7).recovery_key(Suite::EcdsaP384, &rp_id);
     let env = prove(&r, &input(&rp_id, ProofType::Authenticate, &md, &[])).unwrap();
     let pk: &PublicKey = Signer::public_key(&r);
     let _ = verify(&env, pk, &vi(ProofType::Authenticate)).unwrap();

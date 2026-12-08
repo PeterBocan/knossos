@@ -57,6 +57,8 @@ const MAX_ACCOUNTS: usize = 10_000;
 /// Registrations accepted per second, across all clients. Each one takes a
 /// replay-cache entry under a new key, which per-key quotas cannot limit.
 const REGISTRATIONS_PER_SECOND: u32 = 20;
+/// Recovery-handle lookups answered per second, across all clients.
+const LOOKUPS_PER_SECOND: u32 = 20;
 /// Rotations and recoveries accepted per second, across all accounts.
 const ROTATIONS_PER_SECOND: u32 = 20;
 
@@ -144,6 +146,8 @@ struct App {
     registration_window: Mutex<(u64, u32)>,
     /// (second, rotations in it), for the rotation rate limit.
     rotation_window: Mutex<(u64, u32)>,
+    /// (second, recovery lookups in it), for the lookup rate limit.
+    lookup_window: Mutex<(u64, u32)>,
     /// Cooling-off period before a rotation takes effect; 0 applies it at once.
     rotation_delay_ms: u64,
     /// Refuse a second account with the same persona tag.
@@ -257,6 +261,17 @@ impl App {
         w.1 <= ROTATIONS_PER_SECOND
     }
 
+    /// Recovery lookups are unauthenticated, so they are rate-limited too.
+    fn allow_lookup(&self) -> bool {
+        let second = now_ms() / 1000;
+        let mut w = lock(&self.lookup_window);
+        if w.0 != second {
+            *w = (second, 0);
+        }
+        w.1 += 1;
+        w.1 <= LOOKUPS_PER_SECOND
+    }
+
     fn session(&self, headers: &HeaderMap) -> Option<Account> {
         let token = cookie(headers, SESSION_COOKIE)?;
         let (key_id, expiry) = *lock(&self.sessions).get(&token)?;
@@ -328,6 +343,17 @@ impl App {
         })
     }
 
+    /// Whether any account holds or awaits `id`: as its key, as the next key
+    /// of a pending rotation, or as its recovery key. Key identifiers and
+    /// recovery-key identifiers share one space, so no key can be both.
+    fn key_in_use(accounts: &HashMap<KeyId, Account>, id: KeyId) -> bool {
+        accounts.contains_key(&id)
+            || accounts.values().any(|a| {
+                a.pending.as_ref().is_some_and(|p| p.key_id == id)
+                    || a.recovery.as_ref().is_some_and(|r| r.key().key_id() == id)
+            })
+    }
+
     /// Whether a key, recovery key or recovery handle is already in use by
     /// an account other than `except`.
     fn recovery_taken(
@@ -337,6 +363,9 @@ impl App {
     ) -> bool {
         let id = block.key().key_id();
         accounts.contains_key(&id)
+            || accounts
+                .values()
+                .any(|a| a.pending.as_ref().is_some_and(|p| p.key_id == id))
             || accounts.values().any(|a| {
                 Some(a.key_id) != except
                     && a.recovery
@@ -490,7 +519,7 @@ async fn register<const CHALLENGE: bool>(
         .filter(|n| !n.is_empty());
     let account = {
         let mut accounts = app.accounts();
-        if accounts.contains_key(&key_id) {
+        if App::key_in_use(&accounts, key_id) {
             drop(accounts);
             app.log(
                 "register",
@@ -646,11 +675,8 @@ async fn rotate(
     let delay = app.rotation_delay_ms;
     let (account, effective_at_ms) = {
         let mut accounts = app.accounts();
-        let taken = accounts.contains_key(&new_id)
-            || accounts
-                .values()
-                .any(|a| a.pending.as_ref().is_some_and(|p| p.key_id == new_id));
-        if taken {
+        // This also refuses the record's own recovery key as its next key.
+        if App::key_in_use(&accounts, new_id) {
             drop(accounts);
             return conflict("the new key already belongs to an account");
         }
@@ -773,11 +799,20 @@ struct RecoveryLookup {
 /// What a client recovering an account needs from the site: the record's
 /// epoch, and the recovery data stored with it (empty for a key derived
 /// straight from a rescue code). Found by the recovery handle, which only
-/// the rescue code's holder can compute.
+/// the holder of the rescue code (or of an identity lock) can compute.
+/// Unauthenticated, so rate-limited.
 async fn recovery_info(
     State(app): State<Arc<App>>,
     axum::extract::Query(q): axum::extract::Query<RecoveryLookup>,
 ) -> Response {
+    if !app.allow_lookup() {
+        app.log("recover", "429", "recovery lookup rate limit reached");
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({ "error": "slow_down" })),
+        )
+            .into_response();
+    }
     let found = {
         let accounts = app.accounts();
         accounts.values().find_map(|a| {
@@ -832,10 +867,7 @@ async fn recover(
             drop(accounts);
             return conflict("the account changed while the recovery was checked");
         };
-        let next_taken = accounts.contains_key(&new_id)
-            || accounts
-                .values()
-                .any(|a| a.pending.as_ref().is_some_and(|p| p.key_id == new_id));
+        let next_taken = App::key_in_use(&accounts, new_id);
         if next_taken || App::recovery_taken(&accounts, &recovered.next_recovery, Some(old_id)) {
             drop(accounts);
             return conflict("the new key or recovery key already belongs to an account");
@@ -1142,6 +1174,7 @@ async fn main() {
         accounts_created: AtomicU64::new(0),
         registration_window: Mutex::default(),
         rotation_window: Mutex::default(),
+        lookup_window: Mutex::default(),
         rotation_delay_ms: args.rotation_delay_secs * 1000,
         one_account_per_person: args.one_account_per_person,
     });

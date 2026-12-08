@@ -40,8 +40,8 @@ pub const ROTATION_DELAY_HEADER: &str = "Knossos-Rotation-Delay-Ms";
 /// The `Authorization` scheme that carries an envelope.
 pub const AUTH_SCHEME: &str = "Knossos";
 
-/// Upper bound on an encoded envelope, registration or rotation, in
-/// characters: the largest rotation request of any suites in base64url.
+/// Upper bound on an encoded request, in characters: the largest registration, rotation or recovery request of
+/// any suites in base64url.
 const MAX_ENCODED: usize = (max(
     knossos_core::envelope::MAX_RECOVERY_LEN,
     max(

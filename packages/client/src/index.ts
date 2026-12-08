@@ -106,8 +106,12 @@ export interface ProofOptions {
   persona?: boolean;
   /**
    * At registration: enrol the recovery key of this rescue code (from
-   * {@link KnossosClient.newRescueCode}). Show the code to the user once the
-   * site accepts the registration; nothing keeps it.
+   * {@link KnossosClient.newRescueCode}). Nothing in the SDK keeps the code.
+   * Show it to the user before sending, and keep it shown until the site
+   * definitively refuses the registration (401 or 409): if the answer is
+   * lost, the site may have enrolled it, and only that code can then
+   * recover the account. Strings cannot be erased from memory, so a code
+   * passed here lingers in the page's heap until it is collected.
    */
   recoveryCode?: string;
 }
@@ -828,14 +832,16 @@ export class KnossosClient {
   }
 
   /**
-   * The recovery handle of this site's account for a rescue code, as
-   * lowercase hex: what the site finds the account's recovery data and
-   * epoch by. Throws if the code is mistyped.
+   * The recovery handle for a rescue code at this site, as lowercase hex:
+   * what the site finds the account's recovery data and epoch by. A rescue
+   * code belongs to one account, so the account label does not enter it,
+   * and a browser that does not know the label can still recover. Throws
+   * if the code is mistyped.
    */
   recoveryHandle(rescueCode: string): string {
     const code = rescue_code_parse(rescueCode);
     try {
-      return toHex(recovery_handle(code, this.rpId, this.account));
+      return toHex(recovery_handle(code, this.rpId));
     } finally {
       code.fill(0);
     }
@@ -845,9 +851,9 @@ export class KnossosClient {
   private recoveryBlock(rescueCode: string): Uint8Array {
     const code = rescue_code_parse(rescueCode);
     try {
-      const key = WasmKey.recovery(code.slice(), RECOVERY_SUITE, this.rpId, this.account);
+      const key = WasmKey.recovery(code.slice(), RECOVERY_SUITE, this.rpId);
       try {
-        const handle = recovery_handle(code.slice(), this.rpId, this.account);
+        const handle = recovery_handle(code.slice(), this.rpId);
         return recovery_block(RECOVERY_SUITE, key.publicKey(), handle, new Uint8Array(0));
       } finally {
         key.free();
@@ -866,8 +872,20 @@ export class KnossosClient {
    *
    * `currentEpoch` is the account's epoch as the site reports it for the
    * recovery handle ({@link recoveryHandle}). Posts the recovery request to
-   * `url` in the `knossos` form field. Show `newRescueCode` to the user once
-   * the site confirms with the `Knossos-Key-Id` header.
+   * `url` in the `knossos` form field.
+   *
+   * Show `newRescueCode` to the user before calling this, and keep it shown
+   * until the outcome is definite: on success (the `Knossos-Key-Id` header)
+   * it is the account's code and the old one is used up; on 401 or 409 the
+   * old code still works; after any other failure the site may have applied
+   * the recovery, so the user must keep both. A 401 can also mean the
+   * account's epoch changed since it was read, for example because a
+   * pending rotation took effect: read it again and retry once.
+   *
+   * This browser's slot for the account must be empty, unless
+   * `replaceExistingKey` is set: recovering replaces the key held there,
+   * and any pending rotation key, which only makes sense when that key is
+   * the account's own key and is lost or compromised.
    *
    * The new key is saved before the request is sent. On a definitive
    * rejection (401 or 409) it is discarded; after any other failure it is
@@ -877,7 +895,12 @@ export class KnossosClient {
   async recover(
     url: string,
     rescueCode: string,
-    options: ProofOptions & { newRescueCode: string; currentEpoch: number; suite?: Suite },
+    options: ProofOptions & {
+      newRescueCode: string;
+      currentEpoch: number;
+      suite?: Suite;
+      replaceExistingKey?: boolean;
+    },
   ): Promise<Response> {
     return this.exclusive(() => this.recoverOnce(url, rescueCode, options));
   }
@@ -885,7 +908,12 @@ export class KnossosClient {
   private async recoverOnce(
     url: string,
     rescueCode: string,
-    options: ProofOptions & { newRescueCode: string; currentEpoch: number; suite?: Suite },
+    options: ProofOptions & {
+      newRescueCode: string;
+      currentEpoch: number;
+      suite?: Suite;
+      replaceExistingKey?: boolean;
+    },
   ): Promise<Response> {
     const suite = options.suite ?? this.suite;
     if (!Object.hasOwn(SUITE_PARTS, suite)) throw new Error(`unknown suite ${suite}`);
@@ -893,10 +921,16 @@ export class KnossosClient {
       throw new Error("currentEpoch must be the epoch the site reports");
     }
     const resolved = sameOrigin(url);
+    const existing = await tx(this.db, "readonly", (s) => s.get(this.recordId) as IDBRequest<StoredKey | undefined>);
+    if (existing && !options.replaceExistingKey) {
+      throw new Error(
+        "this browser already holds a key for this account slot; open another account, or pass replaceExistingKey",
+      );
+    }
     const code = rescue_code_parse(rescueCode);
     let recoveryKey: WasmKey;
     try {
-      recoveryKey = WasmKey.recovery(code.slice(), RECOVERY_SUITE, this.rpId, this.account);
+      recoveryKey = WasmKey.recovery(code.slice(), RECOVERY_SUITE, this.rpId);
     } finally {
       code.fill(0);
     }

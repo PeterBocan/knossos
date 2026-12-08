@@ -799,8 +799,8 @@ fn generate() -> Value {
         let suite = Suite::P384MlDsa44;
         let block_of = |c: &RescueCode| {
             RecoveryBlock::new(
-                c.recovery_key(suite, &rp_id, None).public_key().clone(),
-                c.recovery_handle(&rp_id, None),
+                c.recovery_key(suite, &rp_id).public_key().clone(),
+                c.recovery_handle(&rp_id),
                 Vec::new(),
             )
             .unwrap()
@@ -831,7 +831,7 @@ fn generate() -> Value {
             &VerifyInput::new(&rp_id, ProofType::Register, TS),
         )
         .unwrap();
-        let recovery_key = Deterministic(old.recovery_key(suite, &rp_id, None));
+        let recovery_key = Deterministic(old.recovery_key(suite, &rp_id));
         let next =
             Deterministic(RootSecret::from_bytes(root(0x50)).derive_site_key(suite, &rp_id, 1));
         let req = recover(
@@ -855,8 +855,8 @@ fn generate() -> Value {
             codes.push(json!({
                 "bytes": hex::encode(c.expose_secret()),
                 "code": &*c.encode(),
-                "recovery_handle": hex::encode(c.recovery_handle(&rp_id, None)),
-                "recovery_public_key": hex::encode(c.recovery_key(suite, &rp_id, None).public_key().as_bytes()),
+                "recovery_handle": hex::encode(c.recovery_handle(&rp_id)),
+                "recovery_public_key": hex::encode(c.recovery_key(suite, &rp_id).public_key().as_bytes()),
             }));
         }
         #[cfg_attr(not(feature = "identity-lock"), allow(unused_mut))]
@@ -872,7 +872,7 @@ fn generate() -> Value {
         });
         #[cfg(feature = "identity-lock")]
         {
-            let person = RescueCode::from_bytes([0x33; 16]);
+            let person = knossos_core::recovery::IdentityCode::from_bytes([0x33; 32]);
             let lock = person.identity_lock();
             let block = lock.enrol(suite, &rp_id, None, &[0x34; 32]);
             assert_eq!(

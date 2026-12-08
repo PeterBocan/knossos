@@ -16,7 +16,7 @@
 
 use knossos_core::{
     envelope::{ProofType, RecoveryBlock, Suite},
-    identity::{AccountLabel, KeyId, PublicKey, RpId, SiteKey},
+    identity::{KeyId, PublicKey, RpId, SiteKey},
     metadata::{Metadata, Platform},
     prove::{self, Prepared, ProofInput},
     recovery::RescueCode,
@@ -312,13 +312,6 @@ pub fn rotate_accept_context(
     ))
 }
 
-fn account(label: Option<String>) -> Result<Option<AccountLabel>, JsError> {
-    label
-        .map(|l| AccountLabel::new(&l))
-        .transpose()
-        .map_err(js_err)
-}
-
 fn rescue_code(bytes: &[u8]) -> Result<RescueCode, JsError> {
     Ok(RescueCode::from_bytes(array(bytes, "rescue code")?))
 }
@@ -348,22 +341,17 @@ pub fn rescue_code_parse(code: &str) -> Result<Vec<u8>, JsError> {
         .to_vec())
 }
 
-/// The recovery handle for this site's account, from its rescue code.
+/// The recovery handle for an account at this site, from its rescue code.
+/// The account label does not enter it: the code is already per account.
 ///
 /// # Errors
 ///
-/// If the code is not 16 bytes, or the host name or label is invalid.
+/// If the code is not 16 bytes, or the host name is invalid.
 #[wasm_bindgen]
-pub fn recovery_handle(
-    code: Vec<u8>,
-    rp_id: &str,
-    account_label: Option<String>,
-) -> Result<Vec<u8>, JsError> {
+pub fn recovery_handle(code: Vec<u8>, rp_id: &str) -> Result<Vec<u8>, JsError> {
     let raw = Zeroizing::new(code);
     let rp_id = RpId::new(rp_id).map_err(js_err)?;
-    Ok(rescue_code(&raw)?
-        .recovery_handle(&rp_id, account(account_label)?.as_ref())
-        .to_vec())
+    Ok(rescue_code(&raw)?.recovery_handle(&rp_id).to_vec())
 }
 
 /// Encodes a recovery block: `suite || R || handle || u16(len(data)) ||
@@ -510,27 +498,17 @@ impl WasmKey {
         Ok(Self { inner })
     }
 
-    /// The recovery key of this site's account, of `suite`, derived from
-    /// its rescue code (16 bytes). Use it to sign one recovery request, then
-    /// call `free()`.
+    /// The recovery key of an account at this site, of `suite`, derived
+    /// from its rescue code (16 bytes). Use it to sign one recovery request,
+    /// then call `free()`.
     ///
     /// # Errors
     ///
-    /// If the code is not 16 bytes, or the suite, host name or label is
-    /// invalid.
-    pub fn recovery(
-        code: Vec<u8>,
-        suite_name: &str,
-        rp_id: &str,
-        account_label: Option<String>,
-    ) -> Result<WasmKey, JsError> {
+    /// If the code is not 16 bytes, or the suite or host name is invalid.
+    pub fn recovery(code: Vec<u8>, suite_name: &str, rp_id: &str) -> Result<WasmKey, JsError> {
         let raw = Zeroizing::new(code);
         let rp_id = RpId::new(rp_id).map_err(js_err)?;
-        let key = rescue_code(&raw)?.recovery_key(
-            suite(suite_name)?,
-            &rp_id,
-            account(account_label)?.as_ref(),
-        );
+        let key = rescue_code(&raw)?.recovery_key(suite(suite_name)?, &rp_id);
         Ok(Self {
             inner: Key::Site(Box::new(key)),
         })

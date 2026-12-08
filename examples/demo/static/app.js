@@ -203,7 +203,12 @@ async function authenticate(kind) {
     if (kind === "register" && siteConfig.one_account_per_person) options.persona = true;
     // A rescue code, shown once the site accepts the registration.
     const rescue = kind === "register" && $("with-recovery").checked ? client.newRescueCode() : null;
-    if (rescue) options.recoveryCode = rescue;
+    if (rescue) {
+      options.recoveryCode = rescue;
+      // Shown before sending: if the answer is lost, the site may have
+      // enrolled it, and only this code could then recover the account.
+      showRescueCode(rescue, "pending");
+    }
     const res = await client.submit(
       // Each route has a fixed freshness policy; the client cannot pick it.
       endpoint + (challengeMode ? "/challenge" : ""),
@@ -217,7 +222,10 @@ async function authenticate(kind) {
       showProof(body.proof, total);
       const verb = kind === "register" ? "Registered" : "Signed in";
       status(el, `${verb} in ${challengeMode ? "two round trips" : "one round trip"}.`, "ok");
-      if (rescue) showRescueCode(rescue);
+      if (rescue) showRescueCode(rescue, "final");
+    } else if (rescue && res.status !== 401 && res.status !== 409) {
+      showRescueCode(rescue, "unknown");
+      status(el, `Server answered ${res.status}; the outcome is unknown, so keep the rescue code shown.`, "warn");
     } else if (res.status === 409 && body.error === "one_account_per_person") {
       status(el, "This site allows one account per person, and you already have one here. Switch to that account and sign in.", "warn");
     } else if (res.status === 409) {
@@ -227,7 +235,12 @@ async function authenticate(kind) {
     }
   } catch (e) {
     status(el, `Failed: ${e.message ?? e}`, "bad");
+    if ($("rescue-banner").dataset.state === "pending") {
+      $("rescue-banner").dataset.state = "unknown";
+      $("rescue-text").textContent = RESCUE_TEXT.unknown;
+    }
   } finally {
+    if ($("rescue-banner").dataset.state === "pending") hideRescueCode();
     renderKey();
     refreshLog();
   }
@@ -270,44 +283,87 @@ async function rotateKey() {
   }
 }
 
-function showRescueCode(code) {
+const RESCUE_TEXT = {
+  pending:
+    "Write down this new rescue code now, before the site answers. If the answer is lost, the site may already have enrolled it, and only this code could then recover the account.",
+  final:
+    "Write down this rescue code and keep it offline. It is the account's only rescue code; the site cannot show it again, and this browser does not keep it.",
+  unknown:
+    "The outcome is unknown: the site may have enrolled this new code. Keep it, and keep the old one, until signing in tells you which applies.",
+};
+
+function showRescueCode(code, state) {
   $("rescue-code").textContent = code;
+  $("rescue-text").textContent = RESCUE_TEXT[state];
+  $("rescue-banner").dataset.state = state;
   $("rescue-banner").hidden = false;
+}
+
+function hideRescueCode() {
+  $("rescue-code").textContent = "";
+  $("rescue-banner").dataset.state = "";
+  $("rescue-banner").hidden = true;
+}
+
+async function recoveryEpoch(handle) {
+  const info = await fetch(`/api/recovery?handle=${handle}`);
+  return info.ok ? (await info.json()).epoch : null;
 }
 
 async function recoverAccount() {
   const el = $("account-status");
   const code = $("rescue-input").value.trim();
   $("recover").disabled = true;
+  let newRescueCode = null;
   try {
     // The rescue code finds the account: the site knows it by a handle
     // derived from the code, and reports the epoch the request must name.
     const handle = client.recoveryHandle(code);
-    const info = await fetch(`/api/recovery?handle=${handle}`);
-    if (!info.ok) {
+    let epoch = await recoveryEpoch(handle);
+    if (epoch === null) {
       status(el, "No account here has that rescue code.", "bad");
       return;
     }
-    const { epoch } = await info.json();
-    const newRescueCode = client.newRescueCode();
+    const replaceExistingKey = !!client.key;
+    if (replaceExistingKey && !confirm("This browser already holds a key for this account slot. Recovering replaces it. Continue?")) {
+      return;
+    }
+    newRescueCode = client.newRescueCode();
+    showRescueCode(newRescueCode, "pending");
     const started = performance.now();
-    const res = await client.recover("/api/recover", code, {
-      newRescueCode,
-      currentEpoch: epoch,
-      suite: $("suite").value,
-    });
+    const attempt = () =>
+      client.recover("/api/recover", code, {
+        newRescueCode,
+        currentEpoch: epoch,
+        suite: $("suite").value,
+        replaceExistingKey: replaceExistingKey || !!client.key,
+      });
+    let res = await attempt();
+    if (res.status === 401) {
+      // A pending rotation may have taken effect since the epoch was read.
+      const again = await recoveryEpoch(handle);
+      if (again !== null && again !== epoch) {
+        epoch = again;
+        res = await attempt();
+      }
+    }
     const total = performance.now() - started;
     const body = await res.json().catch(() => ({}));
     if (res.ok) {
       $("rescue-input").value = "";
       showAccount(body.account);
       showProof(body.proof, total);
-      showRescueCode(newRescueCode);
+      showRescueCode(newRescueCode, "final");
       status(el, "Account recovered to a new key in this browser. The old key no longer works; the old rescue code is used up.", "ok");
+    } else if (res.status === 401 || res.status === 409) {
+      hideRescueCode();
+      status(el, `Server answered ${res.status} ${body.error ?? ""}; the old rescue code still works.`, "bad");
     } else {
-      status(el, `Server answered ${res.status} ${body.error ?? ""}.`, "bad");
+      showRescueCode(newRescueCode, "unknown");
+      status(el, `Server answered ${res.status}; the outcome is unknown.`, "warn");
     }
   } catch (e) {
+    if (newRescueCode) showRescueCode(newRescueCode, "unknown");
     status(el, `Recovery failed: ${e.message ?? e}`, "bad");
   } finally {
     $("recover").disabled = false;
@@ -572,10 +628,7 @@ async function start() {
   $("logout").addEventListener("click", logout);
   $("rotate").addEventListener("click", rotateKey);
   $("recover").addEventListener("click", recoverAccount);
-  $("rescue-done").addEventListener("click", () => {
-    $("rescue-code").textContent = "";
-    $("rescue-banner").hidden = true;
-  });
+  $("rescue-done").addEventListener("click", hideRescueCode);
   $("cancel-rotation").addEventListener("click", cancelRotation);
   $("adopt-key").addEventListener("click", async () => {
     await client.adoptPendingKey();

@@ -312,6 +312,37 @@ async function registered(ctx, query, name) {
   await ctxB.close();
 }
 
+// A labelled account is recovered from a browser that does not know the
+// label: the rescue code alone finds it. A browser whose slot already holds
+// a key does not overwrite it without being told to.
+{
+  const ctxA = await browser.newContext({ viewport: { width: 1280, height: 1600 } });
+  const a = await registered(ctxA, "?suite=ed25519&account=work", "Joe");
+  await a.waitForSelector("#rescue-banner:not([hidden])");
+  const code = await text(a, "#rescue-code");
+  const ctxB = await browser.newContext({ viewport: { width: 1280, height: 1600 } });
+  const b = await page(ctxB, "");
+  await b.click("#recover-box summary");
+  await b.fill("#rescue-input", code);
+  await b.click("#recover");
+  await b.waitForFunction(() => /recovered|failed|answered|No account/.test(document.querySelector("#account-status").textContent));
+  assert.match(await text(b, "#account-status"), /Account recovered/);
+  assert.equal(await text(b, "#acct-name"), "Joe");
+  // The slot is now occupied: the SDK refuses to overwrite it by default.
+  const refused = await b.evaluate(async (c) => {
+    try {
+      await window.knossos.recover("/api/recover", c, { newRescueCode: window.knossos.newRescueCode(), currentEpoch: 1 });
+      return false;
+    } catch (e) {
+      return /already holds a key/.test(e.message);
+    }
+  }, await text(b, "#rescue-code"));
+  assert.equal(refused, true);
+  results.push({ label: "labelled recovery", status: "work account recovered without its label; occupied slot protected" });
+  await ctxA.close();
+  await ctxB.close();
+}
+
 // Interrupted rotations: the SDK keeps the new key pending when it cannot
 // tell what the server did, and the page lets the user resolve it.
 {
