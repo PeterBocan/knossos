@@ -123,3 +123,14 @@ start the demo with `--experimental-suites` to try them):
 | Sign in Firefox 162 | 3 / 5 ms | 10 / 13 ms | 11 / 14 ms |
 | Sign in WebKit 27.2 | 2 / 4 ms | 4 / 6 ms | 5 / 9 ms |
 | Create the key in a browser, median of 31 | 58–101 ms | 232–405 ms | as `rsa3072` |
+
+## Licence
+
+The code is licensed under either of [Apache License 2.0](LICENSE-APACHE) or
+[MIT](LICENSE-MIT), at your option. The whitepaper (`paper/`) and the
+specification and test vectors (`spec/`) are licensed under
+[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+
+Unless you state otherwise, any contribution you intentionally submit for
+inclusion in this work, as defined in the Apache-2.0 licence, is dual
+licensed as above, without any additional terms or conditions.

@@ -2,7 +2,8 @@
 
 Status: proof-of-concept draft, not frozen. The rationale is in the
 whitepaper ([`paper/knossos.tex`](../paper/knossos.tex)); this document says
-only what an implementation must do.
+only what an implementation must do. This specification and its test
+vectors are licensed under CC BY 4.0.
 
 The key words MUST, MUST NOT, SHOULD and MAY are used as in RFC 2119.
 The reference implementation is `crates/knossos-core`, and every

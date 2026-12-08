@@ -60,6 +60,9 @@ cryptographic library it uses have not been audited, and its security
 arguments are informal. Do not use it to protect real accounts.}}
 \end{center}
 
+\noindent{\small This paper is licensed under CC BY 4.0; the code it
+describes, under MIT or Apache-2.0.}
+
 \section{Motivation}
 \label{sec:motivation}
 
@@ -1476,7 +1479,7 @@ Negligible-Cost-per-User & $\bullet$ & $\bullet$ & $\bullet$ &  & $\bullet$ & $\
 Server-Compatible & $\bullet$ & $\bullet$ &  &  &  &  \\
 Browser-Compatible & $\bullet$ &  & $\bullet$ &  & $\bullet$ &  \\
 Mature & $\bullet$ & $\bullet$ & $\bullet$ &  &  &  \\
-Non-Proprietary & $\bullet$ & $\bullet$ & $\bullet$ & $\bullet$ & $\circ$ & $\circ$ \\
+Non-Proprietary & $\bullet$ & $\bullet$ & $\bullet$ & $\bullet$ & $\bullet$ & $\bullet$ \\
 \addlinespace
 Resilient-to-Physical-Observation &  & $\circ$ & $\circ$ & $\bullet$ & $\circ$ & $\circ$ \\
 Resilient-to-Targeted-Impersonation & $\circ$ & $\circ$ & $\circ$ & $\bullet$ & $\bullet$ & $\bullet$ \\
@@ -1502,8 +1505,8 @@ which can use the keys or pre-sign proofs. Phishing: proofs are bound to the
 origin, but the prototype's rescue code is typed into a web page. Recovery
 from loss needs the code, and the design's code does not restore the list of
 accounts. The design almost offers nothing-to-carry only if the root is
-synchronised, which adds a trusted third party. The specification is open,
-but the repository has no licence yet.}
+synchronised, which adds a trusted third party. The code is licensed MIT
+or Apache-2.0, and the specification and this paper CC BY 4.0.}
 \label{tab:uds}
 \end{table}
 
