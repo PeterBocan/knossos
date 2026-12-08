@@ -4,10 +4,13 @@ use core::{fmt, future::Future};
 
 use knossos_core::{
     Error,
-    envelope::{Envelope, ProofType, Registration, RotationRequest, Suite},
+    envelope::{
+        Envelope, ProofType, RecoveryBlock, RecoveryRequest, Registration, RotationRequest, Suite,
+    },
     identity::{KeyId, PublicKey, RpId},
     verify::{
-        Verified, VerifyInput, verify, verify_registration, verify_rotation, verify_unknown_key,
+        Verified, VerifyInput, verify, verify_recovery, verify_registration, verify_rotation,
+        verify_unknown_key,
     },
 };
 
@@ -100,6 +103,10 @@ pub struct Accepted {
     pub verified: Verified,
     /// Whether freshness came from a server challenge.
     pub challenged: bool,
+    /// For a registration, the recovery block the client enrolled, which the
+    /// register proof covered. Store it with the record; see
+    /// [`Verifier::recover`].
+    pub recovery: Option<RecoveryBlock>,
 }
 
 /// A rotation that passed every check, including the replay cache. The
@@ -121,17 +128,42 @@ impl Rotated {
     /// the next key's identifier.
     #[must_use]
     pub fn key_id_header(&self) -> String {
-        use core::fmt::Write as _;
-        self.next
-            .verified
-            .key_id
-            .0
-            .iter()
-            .fold(String::with_capacity(32), |mut s, b| {
-                let _ = write!(s, "{b:02x}");
-                s
-            })
+        hex(&self.next.verified.key_id.0)
     }
+}
+
+/// A recovery that passed every check, including the replay cache. The
+/// caller replaces the record found by the used recovery key's identifier,
+/// at once: its key with `next.public_key`, its epoch with `next_epoch`, and
+/// its recovery block with `next_recovery`; it also cancels any pending
+/// rotation and ends the record's sessions. It must first check that no
+/// other record already has the next key, recovery key or handle.
+#[derive(Debug, Clone)]
+pub struct Recovered {
+    /// The recovery key's proof; `recovery.public_key` is the used key.
+    pub recovery: Accepted,
+    /// The next key's proof; `next.public_key` is the key to store.
+    pub next: Accepted,
+    /// The record's new generation: the stored epoch plus one.
+    pub next_epoch: u32,
+    /// The recovery block that replaces the used one.
+    pub next_recovery: RecoveryBlock,
+}
+
+impl Recovered {
+    /// The value for the `Knossos-Key-Id` response header.
+    #[must_use]
+    pub fn key_id_header(&self) -> String {
+        hex(&self.next.verified.key_id.0)
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    use core::fmt::Write as _;
+    bytes.iter().fold(String::with_capacity(32), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    })
 }
 
 /// The verifier for one relying party.
@@ -234,8 +266,10 @@ impl<C: ReplayCache> Verifier<C> {
             .issue(&self.rp_id, now_ms, self.challenge_ttl_ms)
     }
 
-    /// Checks a registration request (`envelope || X`). The caller stores
-    /// the record if it accepts the account.
+    /// Checks a registration request (`envelope || X [|| recovery
+    /// block]`). The caller stores the record, with the recovery block if
+    /// there is one, if it accepts the account; the recovery key's suite
+    /// must be one this verifier accepts.
     ///
     /// # Errors
     ///
@@ -249,6 +283,9 @@ impl<C: ReplayCache> Verifier<C> {
         let reg = Registration::decode(wire).map_err(|e| reject(Reason::Malformed(e)))?;
         let env = reg.envelope();
         self.check_suite(env.suite())?;
+        if let Some(block) = reg.recovery() {
+            self.check_suite(block.key().suite())?;
+        }
         self.check_origin(env)?;
         let (max_skew_ms, challenged, expiry) = self.freshness(env, now_ms, freshness)?;
         let input = VerifyInput {
@@ -262,6 +299,7 @@ impl<C: ReplayCache> Verifier<C> {
             public_key: reg.public_key().clone(),
             verified,
             challenged,
+            recovery: reg.recovery().cloned(),
         })
     }
 
@@ -291,7 +329,7 @@ impl<C: ReplayCache> Verifier<C> {
     {
         // 1. Parse.
         let env = Envelope::decode(wire).map_err(|e| reject(Reason::Malformed(e)))?;
-        if env.kind() != kind || kind == ProofType::Rotate {
+        if env.kind() != kind || matches!(kind, ProofType::Rotate | ProofType::Recover) {
             return Err(reject(Reason::WrongType));
         }
         self.check_suite(env.suite())?;
@@ -320,6 +358,7 @@ impl<C: ReplayCache> Verifier<C> {
             public_key,
             verified,
             challenged,
+            recovery: None,
         })
     }
 
@@ -387,14 +426,97 @@ impl<C: ReplayCache> Verifier<C> {
                 public_key,
                 verified: verified.current,
                 challenged: current_challenged,
+                recovery: None,
             },
             next: Accepted {
                 envelope: next.clone(),
                 public_key: req.next_public_key().clone(),
                 verified: verified.next,
                 challenged: next_challenged,
+                recovery: None,
             },
             next_epoch,
+        })
+    }
+
+    /// Checks a recovery request (`recovery || next || X_next || next
+    /// recovery block`), signed by an account's recovery key.
+    ///
+    /// `lookup` returns the stored recovery key and the record's epoch for
+    /// the recovery key's identifier. The suite policy applies to all three
+    /// keys. A verified recovery takes effect at once and overrides any
+    /// pending rotation: the recovery key is held offline, and the account's
+    /// own key may be the one that was stolen. Like rotation, every recovery
+    /// brings fresh key identifiers, so rate-limit it per account.
+    ///
+    /// # Errors
+    ///
+    /// A [`Rejection`]; see its documentation for what to show the client.
+    pub async fn recover<F, Fut>(
+        &self,
+        wire: &[u8],
+        now_ms: u64,
+        freshness: Freshness,
+        lookup: F,
+    ) -> Result<Recovered, Rejection>
+    where
+        F: FnOnce(KeyId) -> Fut,
+        Fut: Future<Output = Option<(PublicKey, u32)>>,
+    {
+        let req = RecoveryRequest::decode(wire).map_err(|e| reject(Reason::Malformed(e)))?;
+        let (recovery, next) = (req.recovery(), req.next());
+        self.check_suite(recovery.suite())?;
+        self.check_suite(next.suite())?;
+        self.check_suite(req.next_recovery().key().suite())?;
+        self.check_origin(recovery)?;
+        self.check_origin(next)?;
+        let (max_skew_ms, recovery_challenged, recovery_expiry) =
+            self.freshness(recovery, now_ms, freshness)?;
+        let (_, next_challenged, next_expiry) = self.freshness(next, now_ms, freshness)?;
+        let input = VerifyInput {
+            max_skew_ms,
+            ..VerifyInput::new(&self.rp_id, ProofType::Recover, now_ms)
+        };
+        let Some((recovery_key, epoch)) = lookup(recovery.key_id()).await else {
+            let context = knossos_core::transcript::recover_context(
+                req.next_public_key(),
+                1,
+                req.next_recovery(),
+            );
+            let _ = verify_unknown_key(
+                recovery,
+                &VerifyInput {
+                    context: &context,
+                    ..input
+                },
+            );
+            return Err(reject(Reason::UnknownKey));
+        };
+        let next_epoch = epoch
+            .checked_add(1)
+            .ok_or(reject(Reason::Proof(Error::InvalidContext)))?;
+        let verified = verify_recovery(&req, &recovery_key, next_epoch, &input)
+            .map_err(|e| reject(Reason::Proof(e)))?;
+        self.remember(&verified.recovery, recovery_expiry, now_ms)
+            .await?;
+        self.remember(&verified.next, next_expiry, now_ms).await?;
+        Ok(Recovered {
+            recovery: Accepted {
+                envelope: recovery.clone(),
+                public_key: recovery_key,
+                verified: verified.recovery,
+                challenged: recovery_challenged,
+                recovery: None,
+            },
+            next: Accepted {
+                envelope: next.clone(),
+                public_key: req.next_public_key().clone(),
+                verified: verified.next,
+                challenged: next_challenged,
+                recovery: None,
+            },
+            next_epoch,
+            next_recovery: req.next_recovery().clone(),
         })
     }
 

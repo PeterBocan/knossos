@@ -22,7 +22,7 @@ use knossos_core::{
 
 use crate::{
     replay::ReplayCache,
-    verifier::{Accepted, Freshness, Reason, Rejection, Rotated, Verifier},
+    verifier::{Accepted, Freshness, Reason, Recovered, Rejection, Rotated, Verifier},
 };
 
 /// The form field that carries an envelope.
@@ -42,7 +42,18 @@ pub const AUTH_SCHEME: &str = "Knossos";
 
 /// Upper bound on an encoded envelope, registration or rotation, in
 /// characters: the largest rotation request of any suites in base64url.
-const MAX_ENCODED: usize = (knossos_core::envelope::MAX_ROTATION_LEN * 4).div_ceil(3);
+const MAX_ENCODED: usize = (max(
+    knossos_core::envelope::MAX_RECOVERY_LEN,
+    max(
+        knossos_core::envelope::MAX_ROTATION_LEN,
+        knossos_core::envelope::MAX_REGISTRATION_LEN,
+    ),
+) * 4)
+    .div_ceil(3);
+
+const fn max(a: usize, b: usize) -> usize {
+    if a > b { a } else { b }
+}
 
 fn carrier_err(what: &'static str) -> Rejection {
     Rejection::InvalidProof(Reason::Carrier(what))
@@ -371,6 +382,48 @@ impl<S: RotationVerifier, const CHALLENGE: bool> FromRequest<S> for Rotation<CHA
             .verifier()
             .rotate(&wire, knossos_core::now_ms(), freshness(CHALLENGE), |id| {
                 state.record(id)
+            })
+            .await
+            .map(Self)
+    }
+}
+
+/// Lookup of a record by its recovery key, for [`Recovery`].
+pub trait RecoveryVerifier: ProofVerifier {
+    /// The stored recovery key and the record's epoch, for the recovery
+    /// key's identifier.
+    fn recovery_record(
+        &self,
+        recovery_key_id: KeyId,
+    ) -> impl Future<Output = Option<(PublicKey, u32)>> + Send;
+}
+
+impl<T: RecoveryVerifier> RecoveryVerifier for Arc<T> {
+    fn recovery_record(
+        &self,
+        recovery_key_id: KeyId,
+    ) -> impl Future<Output = Option<(PublicKey, u32)>> + Send {
+        (**self).recovery_record(recovery_key_id)
+    }
+}
+
+/// A verified recovery request from the `knossos` form field. Timestamp
+/// mode by default: the recovery key is held offline, so a proof made with
+/// it cannot be pre-computed by script that borrowed the account's key.
+#[derive(Debug, Clone)]
+pub struct Recovery<const CHALLENGE: bool = false>(pub Recovered);
+
+impl<S: RecoveryVerifier, const CHALLENGE: bool> FromRequest<S> for Recovery<CHALLENGE> {
+    type Rejection = Rejection;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Rejection> {
+        let headers = req.headers().clone();
+        let body = body_bytes(req, state).await?;
+        let wire = envelope(&headers, &body)?;
+        state
+            .verifier()
+            .recover(&wire, knossos_core::now_ms(), freshness(CHALLENGE), |id| {
+                state.recovery_record(id)
             })
             .await
             .map(Self)

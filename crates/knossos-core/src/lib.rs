@@ -14,6 +14,7 @@
 //! - [`transcript`]: the byte string every proof is computed over.
 //! - [`signer`]: the [`Signer`] interface and the built-in software signer.
 //! - [`prove`] and [`verify`]: producing and checking proofs.
+//! - [`recovery`]: rescue codes, recovery keys and the identity lock.
 //!
 //! The crate is `no_std` (it needs `alloc`), performs no I/O and keeps no
 //! state. Clocks, randomness, replay caches and record storage belong to the
@@ -74,6 +75,7 @@ mod error;
 pub mod identity;
 pub mod metadata;
 pub mod prove;
+pub mod recovery;
 pub mod signer;
 pub mod transcript;
 pub mod verify;

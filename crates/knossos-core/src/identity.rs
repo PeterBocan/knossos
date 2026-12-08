@@ -20,7 +20,7 @@ use p384::ecdsa as p384_ecdsa;
 use sha2::{Digest, Sha256, Sha512};
 use zeroize::{Zeroize, Zeroizing};
 
-type HmacSha512 = Hmac<Sha512>;
+pub(crate) type HmacSha512 = Hmac<Sha512>;
 
 use crate::{
     Error,
@@ -246,7 +246,7 @@ impl RootSecret {
     }
 }
 
-fn hmac_sha512(key: &[u8]) -> HmacSha512 {
+pub(crate) fn hmac_sha512(key: &[u8]) -> HmacSha512 {
     <HmacSha512 as KeyInit>::new_from_slice(key)
         .unwrap_or_else(|_| unreachable!("HMAC accepts keys of any length"))
 }
@@ -409,9 +409,15 @@ impl SiteKey {
 
 /// The P-384 secret scalar for a site seed, by rejection sampling.
 fn p384_from_seed(seed: &[u8; 32]) -> p384_ecdsa::SigningKey {
+    p384_scalar(seed, P384_KEY_TAG)
+}
+
+/// The first `HMAC-SHA-512(seed, tag || 0x00 || u8(i))[0..48]`,
+/// `i = 0, 1, ...`, that is a valid P-384 secret scalar.
+pub(crate) fn p384_scalar(seed: &[u8; 32], tag: &[u8]) -> p384_ecdsa::SigningKey {
     for i in 0..=u8::MAX {
         let mut candidate = hmac_sha512(seed)
-            .chain_update(P384_KEY_TAG)
+            .chain_update(tag)
             .chain_update([0u8, i])
             .finalize()
             .into_bytes();

@@ -4,7 +4,9 @@ use alloc::vec::Vec;
 
 use crate::{
     Error, Signer,
-    envelope::{Envelope, ProofType, Registration, RotationRequest, Suite},
+    envelope::{
+        Envelope, ProofType, RecoveryBlock, RecoveryRequest, Registration, RotationRequest, Suite,
+    },
     identity::{PublicKey, RpId},
     metadata::Metadata,
     transcript::{self, TranscriptFields},
@@ -166,7 +168,26 @@ impl Prepared {
         Ok(Registration {
             public_key,
             envelope: self.finish(proof)?,
+            recovery: None,
         })
+    }
+
+    /// Like [`Prepared::finish_registration`], attaching the recovery block
+    /// the proof was prepared over: its context must be
+    /// [`transcript::enrol_context`]`(recovery)`, or the proof will not
+    /// verify at the site.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Prepared::finish_registration`].
+    pub fn finish_registration_with_recovery(
+        self,
+        proof: &[u8],
+        recovery: RecoveryBlock,
+    ) -> Result<Registration, Error> {
+        let mut registration = self.finish_registration(proof)?;
+        registration.recovery = Some(recovery);
+        Ok(registration)
     }
 
     fn into_envelope(self, proof: Vec<u8>) -> Envelope {
@@ -202,6 +223,79 @@ pub fn register<S: Signer + ?Sized>(
     Ok(Registration {
         public_key: signer.public_key().clone(),
         envelope,
+        recovery: None,
+    })
+}
+
+/// Like [`register`], enrolling `recovery`: the register proof covers the
+/// block, and the site stores it with the account.
+///
+/// `input.kind` and `input.context` are ignored.
+///
+/// # Errors
+///
+/// As for [`prove`].
+pub fn register_with_recovery<S: Signer + ?Sized>(
+    signer: &S,
+    recovery: RecoveryBlock,
+    input: &ProofInput<'_>,
+) -> Result<Registration, Error> {
+    let context = transcript::enrol_context(&recovery);
+    let envelope = prove(
+        signer,
+        &ProofInput {
+            kind: ProofType::Register,
+            context: &context,
+            ..*input
+        },
+    )?;
+    Ok(Registration {
+        public_key: signer.public_key().clone(),
+        envelope,
+        recovery: Some(recovery),
+    })
+}
+
+/// Produces a recovery request: `recovery_key` (the account's recovery key,
+/// from a rescue code) moves the account to `next`'s key at `next_epoch`
+/// and replaces itself with `next_recovery`.
+///
+/// `input.kind` and `input.context` are ignored. Both proofs use `input`'s
+/// timestamp, nonce and metadata; the nonce is used once with each key.
+///
+/// # Errors
+///
+/// As for [`prove`].
+pub fn recover<R: Signer + ?Sized, N: Signer + ?Sized>(
+    recovery_key: &R,
+    next: &N,
+    next_epoch: u32,
+    next_recovery: RecoveryBlock,
+    input: &ProofInput<'_>,
+) -> Result<RecoveryRequest, Error> {
+    let authorise = transcript::recover_context(next.public_key(), next_epoch, &next_recovery);
+    let recovery_env = prove(
+        recovery_key,
+        &ProofInput {
+            kind: ProofType::Recover,
+            context: &authorise,
+            ..*input
+        },
+    )?;
+    let accept = transcript::recover_accept_context(recovery_env.key_id, &recovery_env.nonce);
+    let next_env = prove(
+        next,
+        &ProofInput {
+            kind: ProofType::Recover,
+            context: &accept,
+            ..*input
+        },
+    )?;
+    Ok(RecoveryRequest {
+        recovery: recovery_env,
+        next: next_env,
+        next_public_key: next.public_key().clone(),
+        next_recovery,
     })
 }
 

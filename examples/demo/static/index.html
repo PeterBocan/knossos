@@ -62,16 +62,31 @@
           <input id="name" maxlength="40" placeholder="Ada" autocomplete="off">
         </label>
         <label class="check"><input type="checkbox" id="challenge-mode"> Challenge mode: fetch a server challenge first (2 round trips, no clock needed)</label>
+        <label class="check"><input type="checkbox" id="with-recovery" checked> Enrol a rescue code at registration (recovers the account if this key is lost or stolen)</label>
         <div class="row">
           <button id="register" class="primary" disabled>Register</button>
           <button id="login" disabled>Sign in</button>
         </div>
+        <details id="recover-box">
+          <summary>Recover an account with its rescue code</summary>
+          <p class="muted">Moves the account to a new key in this browser at once, cancels any pending rotation, and stops the old key working wherever it is. You get a new rescue code.</p>
+          <div class="row">
+            <input id="rescue-input" placeholder="XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX" size="40" autocomplete="off" spellcheck="false">
+            <button id="recover">Recover</button>
+          </div>
+        </details>
+      </div>
+      <div class="row" id="rescue-banner" hidden>
+        <p class="status warn">Write down this rescue code and keep it offline. It is shown once; the site cannot show it again, and this browser does not keep it.</p>
+        <code id="rescue-code" class="rescue"></code>
+        <button id="rescue-done">I have written it down</button>
       </div>
       <div id="signed-in" hidden>
         <p class="welcome">Signed in as <strong id="acct-name"></strong></p>
         <dl class="facts">
           <dt>Balance</dt><dd id="acct-balance"></dd>
           <dt>User ID</dt><dd><code id="acct-user"></code></dd>
+          <dt>Recovery</dt><dd id="acct-recovery"></dd>
         </dl>
         <details>
           <summary>What the server stores for you (<span id="acct-bytes"></span> bytes)</summary>

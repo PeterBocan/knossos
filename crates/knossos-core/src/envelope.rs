@@ -4,7 +4,8 @@
 //! offset  size  field
 //!      0     1  suite          see [`Suite`]
 //!      1     1  type           0x01 register, 0x02 authenticate,
-//!                              0x03 request proof, 0x04 rotate
+//!                              0x03 request proof, 0x04 rotate,
+//!                              0x05 recover
 //!      2    16  key_id
 //!     18     8  timestamp      milliseconds since the Unix epoch, big-endian
 //!     26    16  nonce
@@ -14,11 +15,16 @@
 //! ```
 //!
 //! A registration request is an envelope of type register followed by the
-//! public key being registered, whose length the envelope's suite fixes.
+//! public key being registered, whose length the envelope's suite fixes,
+//! and optionally by a [`RecoveryBlock`].
 //!
 //! A rotation request is two envelopes of type rotate followed by the next
 //! public key: the current key's proof, the next key's proof, then `X_next`,
 //! whose length the second envelope's suite fixes.
+//!
+//! A recovery request is two envelopes of type recover, the next public key
+//! and a new recovery block: the recovery key's proof, the next key's proof,
+//! `X_next`, then the block that replaces the used one.
 
 use alloc::vec::Vec;
 
@@ -38,10 +44,22 @@ pub const MAX_PUBLIC_KEY_LEN: usize = Suite::P384MlDsa44.public_key_len();
 pub const MIN_ENVELOPE_LEN: usize = HEADER_LEN + Suite::Ed25519.proof_len();
 /// Length of the longest possible envelope of any suite.
 pub const MAX_ENVELOPE_LEN: usize = HEADER_LEN + MAX_METADATA_LEN + MAX_PROOF_LEN;
+/// Length of a recovery handle.
+pub const RECOVERY_HANDLE_LEN: usize = 16;
+/// Longest recovery data a site stores for a client (an identity-lock
+/// ciphertext is 1137 bytes).
+pub const MAX_RECOVERY_DATA_LEN: usize = 2048;
+/// Length of the longest possible recovery block.
+pub const MAX_RECOVERY_BLOCK_LEN: usize =
+    1 + MAX_PUBLIC_KEY_LEN + RECOVERY_HANDLE_LEN + 2 + MAX_RECOVERY_DATA_LEN;
 /// Length of the longest possible registration request of any suite.
-pub const MAX_REGISTRATION_LEN: usize = MAX_ENVELOPE_LEN + MAX_PUBLIC_KEY_LEN;
+pub const MAX_REGISTRATION_LEN: usize =
+    MAX_ENVELOPE_LEN + MAX_PUBLIC_KEY_LEN + MAX_RECOVERY_BLOCK_LEN;
 /// Length of the longest possible rotation request of any suites.
 pub const MAX_ROTATION_LEN: usize = 2 * MAX_ENVELOPE_LEN + MAX_PUBLIC_KEY_LEN;
+/// Length of the longest possible recovery request of any suites.
+pub const MAX_RECOVERY_LEN: usize =
+    2 * MAX_ENVELOPE_LEN + MAX_PUBLIC_KEY_LEN + MAX_RECOVERY_BLOCK_LEN;
 
 /// Length of a P-384 public key: a compressed SEC1 point.
 pub const P384_PUBLIC_KEY_LEN: usize = 49;
@@ -148,6 +166,9 @@ pub enum ProofType {
     Request = 0x03,
     /// Authorises replacing this key; the context binds the next key.
     Rotate = 0x04,
+    /// Signed by an account's recovery key: replaces the account's key and
+    /// recovery key at once; the context binds both.
+    Recover = 0x05,
 }
 
 impl ProofType {
@@ -162,6 +183,7 @@ impl ProofType {
             0x02 => Ok(Self::Authenticate),
             0x03 => Ok(Self::Request),
             0x04 => Ok(Self::Rotate),
+            0x05 => Ok(Self::Recover),
             other => Err(Error::UnsupportedType(other)),
         }
     }
@@ -318,11 +340,132 @@ impl Envelope {
     }
 }
 
-/// A registration request: the new public key and a register proof under it.
+/// What a site stores so that an account can be recovered: the recovery
+/// public key, a handle the client can find it by, and opaque data the
+/// site returns on request.
+///
+/// ```text
+/// suite || R || handle (16) || u16(len(data)) || data
+/// ```
+///
+/// The recovery key is held offline (a rescue code) and can replace the
+/// account's key at any time; the account's own key can never change it.
+/// `data` is empty for a key derived straight from a rescue code, and an
+/// identity-lock ciphertext for a root-secret client (see
+/// [`recovery`](crate::recovery)).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveryBlock {
+    pub(crate) key: PublicKey,
+    pub(crate) handle: [u8; RECOVERY_HANDLE_LEN],
+    pub(crate) data: Vec<u8>,
+}
+
+impl RecoveryBlock {
+    /// A block for the recovery public key `key`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidRecovery`] if `data` exceeds
+    /// [`MAX_RECOVERY_DATA_LEN`].
+    pub fn new(
+        key: PublicKey,
+        handle: [u8; RECOVERY_HANDLE_LEN],
+        data: Vec<u8>,
+    ) -> Result<Self, Error> {
+        if data.len() > MAX_RECOVERY_DATA_LEN {
+            return Err(Error::InvalidRecovery);
+        }
+        Ok(Self { key, handle, data })
+    }
+
+    /// The recovery public key.
+    #[must_use]
+    pub fn key(&self) -> &PublicKey {
+        &self.key
+    }
+
+    /// The handle the client looks the account up by when recovering.
+    #[must_use]
+    pub fn handle(&self) -> &[u8; RECOVERY_HANDLE_LEN] {
+        &self.handle
+    }
+
+    /// The opaque data the site returns with the handle.
+    #[must_use]
+    pub fn data(&self) -> &[u8] {
+        &self.data
+    }
+
+    /// The encoded length in bytes.
+    #[must_use]
+    pub fn encoded_len(&self) -> usize {
+        1 + self.key.as_bytes().len() + RECOVERY_HANDLE_LEN + 2 + self.data.len()
+    }
+
+    /// Serialises the block.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.encoded_len());
+        self.encode_into(&mut out);
+        out
+    }
+
+    pub(crate) fn encode_into(&self, out: &mut Vec<u8>) {
+        out.push(self.key.suite().to_byte());
+        out.extend_from_slice(self.key.as_bytes());
+        out.extend_from_slice(&self.handle);
+        // Bounded by MAX_RECOVERY_DATA_LEN.
+        let len = u16::try_from(self.data.len()).unwrap_or(u16::MAX);
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(&self.data);
+    }
+
+    /// Parses a block. The input must contain exactly one block.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Truncated`], [`Error::TrailingBytes`],
+    /// [`Error::UnsupportedSuite`], [`Error::InvalidRecovery`] for oversized
+    /// data, and [`Error::InvalidPublicKey`] or [`Error::WeakPublicKey`] for
+    /// a bad key.
+    pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
+        let suite = Suite::from_byte(*bytes.first().ok_or(Error::Truncated)?)?;
+        let key_end = 1 + suite.public_key_len();
+        let handle_end = key_end + RECOVERY_HANDLE_LEN;
+        if bytes.len() < handle_end + 2 {
+            return Err(Error::Truncated);
+        }
+        let key = PublicKey::from_bytes(suite, &bytes[1..key_end])?;
+        let handle = array(&bytes[key_end..handle_end]);
+        let len = usize::from(u16::from_be_bytes(array(
+            &bytes[handle_end..handle_end + 2],
+        )));
+        if len > MAX_RECOVERY_DATA_LEN {
+            return Err(Error::InvalidRecovery);
+        }
+        let data = &bytes[handle_end + 2..];
+        if data.len() < len {
+            return Err(Error::Truncated);
+        }
+        if data.len() > len {
+            return Err(Error::TrailingBytes);
+        }
+        Ok(Self {
+            key,
+            handle,
+            data: data.into(),
+        })
+    }
+}
+
+/// A registration request: the new public key and a register proof under
+/// it, and optionally the account's recovery block, which the register proof
+/// then covers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Registration {
     pub(crate) public_key: PublicKey,
     pub(crate) envelope: Envelope,
+    pub(crate) recovery: Option<RecoveryBlock>,
 }
 
 impl Registration {
@@ -338,13 +481,26 @@ impl Registration {
         &self.envelope
     }
 
-    /// Serialises as `envelope || public_key`.
+    /// The account's recovery block, if the client sent one.
+    #[must_use]
+    pub fn recovery(&self) -> Option<&RecoveryBlock> {
+        self.recovery.as_ref()
+    }
+
+    /// Serialises as `envelope || public_key [|| recovery block]`.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         let key = self.public_key.as_bytes();
-        let mut out = Vec::with_capacity(self.envelope.encoded_len() + key.len());
+        let mut out = Vec::with_capacity(
+            self.envelope.encoded_len()
+                + key.len()
+                + self.recovery.as_ref().map_or(0, RecoveryBlock::encoded_len),
+        );
         self.envelope.encode_into(&mut out);
         out.extend_from_slice(key);
+        if let Some(block) = &self.recovery {
+            block.encode_into(&mut out);
+        }
         out
     }
 
@@ -353,27 +509,28 @@ impl Registration {
     /// # Errors
     ///
     /// Any [`Envelope::decode`] error, [`Error::UnexpectedType`] if the
-    /// envelope is not of type register, [`Error::Truncated`] or
-    /// [`Error::TrailingBytes`] if the key is not exactly the suite's key
-    /// length, and [`Error::InvalidPublicKey`] or [`Error::WeakPublicKey`]
-    /// for a bad key.
+    /// envelope is not of type register, [`Error::Truncated`] if the key is
+    /// shorter than the suite's key length, [`Error::InvalidPublicKey`] or
+    /// [`Error::WeakPublicKey`] for a bad key, and any
+    /// [`RecoveryBlock::decode`] error for the bytes after the key.
     pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
         let (envelope, used) = Envelope::decode_prefix(bytes)?;
         if envelope.kind != ProofType::Register {
             return Err(Error::UnexpectedType);
         }
-        let key = &bytes[used..];
         let want = envelope.suite.public_key_len();
-        if key.len() < want {
-            return Err(Error::Truncated);
-        }
-        if key.len() > want {
-            return Err(Error::TrailingBytes);
-        }
+        let key = bytes.get(used..used + want).ok_or(Error::Truncated)?;
         let public_key = PublicKey::from_bytes(envelope.suite, key)?;
+        let rest = &bytes[used + want..];
+        let recovery = if rest.is_empty() {
+            None
+        } else {
+            Some(RecoveryBlock::decode(rest)?)
+        };
         Ok(Self {
             public_key,
             envelope,
+            recovery,
         })
     }
 }
@@ -456,6 +613,98 @@ impl RotationRequest {
             current,
             next,
             next_public_key,
+        })
+    }
+}
+
+/// A recovery request: the account's recovery key authorises the next key
+/// and a new recovery block, and the next key proves possession, bound to
+/// the recovery key's proof.
+///
+/// The recovery key's envelope carries the context
+/// [`recover_context`](crate::transcript::recover_context)`(X_next,
+/// epoch_next, next recovery block)` and the next key's envelope carries
+/// [`recover_accept_context`](crate::transcript::recover_accept_context)`(recovery
+/// key_id, recovery nonce)`. Neither context is transmitted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveryRequest {
+    pub(crate) recovery: Envelope,
+    pub(crate) next: Envelope,
+    pub(crate) next_public_key: PublicKey,
+    pub(crate) next_recovery: RecoveryBlock,
+}
+
+impl RecoveryRequest {
+    /// The recovery key's proof; its key identifier finds the account.
+    #[must_use]
+    pub fn recovery(&self) -> &Envelope {
+        &self.recovery
+    }
+
+    /// The next key's proof.
+    #[must_use]
+    pub fn next(&self) -> &Envelope {
+        &self.next
+    }
+
+    /// The key the account moves to.
+    #[must_use]
+    pub fn next_public_key(&self) -> &PublicKey {
+        &self.next_public_key
+    }
+
+    /// The recovery block that replaces the one just used.
+    #[must_use]
+    pub fn next_recovery(&self) -> &RecoveryBlock {
+        &self.next_recovery
+    }
+
+    /// Serialises as `recovery || next || X_next || next recovery block`.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let key = self.next_public_key.as_bytes();
+        let mut out = Vec::with_capacity(
+            self.recovery.encoded_len()
+                + self.next.encoded_len()
+                + key.len()
+                + self.next_recovery.encoded_len(),
+        );
+        self.recovery.encode_into(&mut out);
+        self.next.encode_into(&mut out);
+        out.extend_from_slice(key);
+        self.next_recovery.encode_into(&mut out);
+        out
+    }
+
+    /// Parses a recovery request.
+    ///
+    /// # Errors
+    ///
+    /// Any [`Envelope::decode`] error, [`Error::UnexpectedType`] unless both
+    /// envelopes are of type recover, [`Error::Truncated`] if the key is
+    /// short, [`Error::InvalidPublicKey`] or [`Error::WeakPublicKey`] for a
+    /// bad key, any [`RecoveryBlock::decode`] error, and
+    /// [`Error::KeyIdMismatch`] if the next envelope's key identifier is not
+    /// the next key's.
+    pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
+        let (recovery, a) = Envelope::decode_prefix(bytes)?;
+        let (next, b) = Envelope::decode_prefix(&bytes[a..])?;
+        if recovery.kind != ProofType::Recover || next.kind != ProofType::Recover {
+            return Err(Error::UnexpectedType);
+        }
+        let at = a + b;
+        let want = next.suite.public_key_len();
+        let key = bytes.get(at..at + want).ok_or(Error::Truncated)?;
+        let next_public_key = PublicKey::from_bytes(next.suite, key)?;
+        if next.key_id != next_public_key.key_id() {
+            return Err(Error::KeyIdMismatch);
+        }
+        let next_recovery = RecoveryBlock::decode(&bytes[at + want..])?;
+        Ok(Self {
+            recovery,
+            next,
+            next_public_key,
+            next_recovery,
         })
     }
 }

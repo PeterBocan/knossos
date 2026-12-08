@@ -115,6 +115,75 @@ Keys created directly on a device, such as non-extractable WebCrypto keys,
 are not derived from a root and need not follow this section; only `X` is
 ever transmitted.
 
+### 3.3 Recovery keys
+
+An account MAY enrol a **recovery key** `R` at registration (section 5). It
+is held offline, behind a rescue code, and can replace the account's key at
+any time (section 6.6); the account's own key can never change or remove
+it. This is SQRL's identity lock, generalised to a post-quantum KEM. `R`
+SHOULD be of suite `0x03`, since it must still be trustworthy after the
+elliptic-curve suites fall.
+
+A **rescue code** is 16 bytes `u` from a CSPRNG. It is shown to the user as
+`u || c`, where `c = SHA-256("knossos/v1/rescue-code" || 0x00 || u)[0]`,
+in Crockford base32 (`0123456789ABCDEFGHJKMNPQRSTVWXYZ`), most significant
+bit first: 28 characters, the last carrying four zero bits, in seven groups
+of four joined by `-`. A parser MUST ignore case, `-` and white space, MUST
+read `O` as `0` and `I` and `L` as `1`, and MUST reject any other character,
+a wrong length, non-zero padding bits or a wrong `c`.
+
+From input keying material `ikm`, the recovery key and its handle are
+
+```
+seed_R = HKDF-SHA-512(salt = "knossos/v1/recovery-key", ikm,
+                      info = u16(len(rp_id)) || rp_id || suite_R
+                             [|| u8(len(account)) || account], L = 32)
+(r, R) = the suite_R key pair from seed_R, as in section 3
+handle = HKDF-SHA-512(salt = "knossos/v1/recovery-handle", ikm_h,
+                      info = u16(len(rp_id)) || rp_id
+                             [|| u8(len(account)) || account], L = 16)
+```
+
+The account part is present only for a labelled account (section 3.1). The
+handle lets a client find its account's recovery data and epoch at the site
+without its key.
+
+**One code per account.** `ikm = ikm_h = u`. The client generates a code at
+registration, enrols `R`, shows the code once and forgets it. The recovery
+data is empty. The browser prototype works this way.
+
+**One code per person (identity lock).** For a root-secret client:
+
+```
+root       = HKDF-SHA-512(salt = "knossos/v1/root", ikm = u, info = "", L = 32)
+lock_seed  = HKDF-SHA-512(salt = "knossos/v1/identity-lock", ikm = u, info = "", L = 32)
+handle_key = HKDF-SHA-512(salt = "knossos/v1/recovery-handle-key", ikm = u, info = "", L = 32)
+d          = P-384 scalar from lock_seed as in section 3, with tag
+             "knossos/v1/identity-lock-p384"; D = [d]G
+(dk, ek)   = ML-KEM-768.KeyGen_internal(d' || z), where d' || z =
+             HMAC-SHA-512(lock_seed, "knossos/v1/identity-lock-ml-kem-768" || 0x00)
+lock       = D (compressed, 49 bytes) || ek (1184 bytes) || handle_key
+```
+
+The code therefore restores the root on a new device. The everyday client
+keeps `root` and `lock`, never `u`. To enrol at a site it draws 32 fresh
+bytes `e_r` and computes
+
+```
+e        = P-384 scalar from e_r, tag "knossos/v1/identity-lock-p384"; E = [e]G
+m        = HMAC-SHA-512(e_r, "knossos/v1/identity-lock-ml-kem-768" || 0x01)[0..32]
+(c, k)   = ML-KEM-768.Encaps_internal(ek, m)         (FIPS 203, algorithm 17)
+z        = x-coordinate of [e]D, 48 bytes
+shared   = SHA-512("knossos/v1/identity-lock" || 0x00 || k || z || E || D)[0..32]
+data     = E (compressed) || c                         (1137 bytes)
+```
+
+with `ikm = shared` and `ikm_h = handle_key`, then erases `e`, `m`, `k`,
+`shared` and `r`. Only the code can compute `shared` again, from `data`:
+`z = x([d]E)` and `k = ML-KEM-768.Decaps(dk, c)`. The combiner includes
+both KEM outputs, so `R` stays secret if either P-384 ECDH or ML-KEM-768
+does.
+
 ## 4. Metadata
 
 Metadata is a CBOR map (RFC 8949) restricted as follows. A decoder MUST reject
@@ -151,7 +220,7 @@ encoding.
 | Offset | Size | Field | Value |
 | --- | --- | --- | --- |
 | 0 | 1 | `suite` | section 1.1 |
-| 1 | 1 | `type` | `0x01` register, `0x02` authenticate, `0x03` request, `0x04` rotate |
+| 1 | 1 | `type` | `0x01` register, `0x02` authenticate, `0x03` request, `0x04` rotate, `0x05` recover |
 | 2 | 16 | `key_id` | section 3 |
 | 18 | 8 | `timestamp` | `u64`, milliseconds since the Unix epoch |
 | 26 | 16 | `nonce` | fresh random bytes |
@@ -162,13 +231,30 @@ encoding.
 An envelope MUST be exactly `44 + metadata_len + p` bytes. Unknown `suite`
 or `type` values MUST be rejected.
 
-A **registration request** is `envelope || X`, where the envelope has type
-register and `X` is exactly the public-key length its suite fixes.
+A **registration request** is `envelope || X [|| recovery block]`, where
+the envelope has type register and `X` is exactly the public-key length its
+suite fixes. Any bytes after `X` MUST be exactly one recovery block.
+
+A **recovery block** is
+
+```
+suite_R || R || handle (16 bytes) || u16(len(data)) || data
+```
+
+where `R` is exactly the public-key length `suite_R` fixes and `data`, the
+recovery data the site stores and returns (section 3.3), is at most 2048
+bytes.
 
 A **rotation request** is `current || next || X_next`: two envelopes of type
 rotate, then the next public key, exactly the length the `next` envelope's
 suite fixes. `next.key_id` MUST equal the key identifier of `X_next`
 (section 6.5).
+
+A **recovery request** is `recovery || next || X_next || recovery block`:
+two envelopes of type recover, the next public key (the length the `next`
+envelope's suite fixes), then the recovery block that replaces the one
+being used. `recovery.key_id` is the key identifier of the stored `R`, and
+`next.key_id` MUST equal the key identifier of `X_next` (section 6.6).
 
 ### 5.1 HTTP carriage
 
@@ -205,10 +291,13 @@ length its suite fixes, so no length prefix is needed.
 
 | Type | `context` |
 | --- | --- |
-| register, authenticate | empty |
+| authenticate | empty |
+| register | empty; or, enrolling a recovery key, `"knossos/v1/recovery" || 0x00 || recovery block` |
 | request | `request_context` below |
 | rotate, current key | `"knossos/v1/rotate" || 0x00 || suite_next || X_next || u32(epoch_next)` |
 | rotate, next key | `"knossos/v1/rotate" || 0x01 || key_id_current || nonce_current` |
+| recover, recovery key | `"knossos/v1/recovery" || 0x01 || suite_next || X_next || u32(epoch_next) || recovery block_next` |
+| recover, next key | `"knossos/v1/recovery" || 0x02 || key_id_R || nonce_R` |
 
 ```
 request_context = SHA-256("knossos/v1/request" || 0x00
@@ -227,7 +316,10 @@ Both prover and verifier MUST reject a `context` that does not have the form
 its type requires: empty, 32 bytes, or for rotate either
 `"knossos/v1/rotate" || 0x00` followed by a known `suite_next`, a key of that
 suite's length and four bytes, or `"knossos/v1/rotate" || 0x01` followed by 32
-bytes. In
+bytes; for register, empty or `"knossos/v1/recovery" || 0x00` followed by a
+valid recovery block; for recover, `"knossos/v1/recovery" || 0x01` followed
+by a known suite, a key of its length, four bytes and a valid recovery block,
+or `"knossos/v1/recovery" || 0x02` followed by 32 bytes. In
 particular a request proof over an empty context MUST NOT be produced or
 accepted. The next key may be of a different suite than the current one;
 that is how a record moves to a stronger suite. A verifier MUST reject a
@@ -312,8 +404,12 @@ fixed dummy key, so that response time does not reveal which keys are
 registered.
 
 For a registration request a verifier MUST use `X` from the request in place
-of step 4's lookup, and after steps 1 to 6 MUST also reject an Ed25519 `X`
-that is not in the prime-order subgroup (P-384 has prime order). Keys that reach the verifier by any other route
+of step 4's lookup, MUST compute `context` from the recovery block if there
+is one, and after steps 1 to 6 MUST also reject an Ed25519 `X` that is not in
+the prime-order subgroup (P-384 has prime order). With a recovery block it
+MUST also apply its suite policy to `suite_R`, reject `R = X` and an Ed25519
+`R` outside the prime-order subgroup, and refuse an `R` or handle that
+another account already has. Keys that reach the verifier by any other route
 (an import, a migration) MUST pass the same check before they are stored, since
 verification of stored keys checks only for small order.
 
@@ -401,6 +497,47 @@ period applies, `Knossos-Rotation-Delay-Ms: <milliseconds>`. A client SHOULD
 switch to the next key only on that confirmation, once the period has
 passed, and discard it only on a definitive rejection (`401` or `409`).
 
+### 6.6 Recovery
+
+A recovery moves an account to a new key with the account's recovery key
+`R` (section 3.3), and replaces `R`:
+
+1. `R` signs an envelope of type recover over the context
+   `"knossos/v1/recovery" || 0x01 || suite_next || X_next || u32(epoch_next)
+   || recovery block_next`.
+2. The next key signs an envelope of type recover over the context
+   `"knossos/v1/recovery" || 0x02 || key_id_R || nonce_R`.
+
+To learn `epoch_next` and, for an identity lock, the recovery data, a client
+first asks the site for the record by its recovery handle. A site MAY answer
+that lookup; the handle is unguessable without the rescue code.
+
+A verifier MUST:
+
+1. Decode the request (section 5) and apply its suite policy to the
+   recovery key, the next key and the next recovery key.
+2. Apply the freshness checks (section 6.3 step 3, or section 6.4) to both
+   envelopes.
+3. Look up the record by `recovery.key_id` among stored recovery keys; on a
+   miss, proceed as for section 6.3. `epoch_next` is the record's epoch plus
+   one, computed by the verifier.
+4. Verify `recovery` under the stored `R` with the first context, and `next`
+   under `X_next` with the second (section 6.3 steps 4 to 6 for each).
+5. Reject if `X_next` or `R_next` equals `R`, if `R_next` equals `X_next`,
+   and an Ed25519 `X_next` or `R_next` outside the prime-order subgroup.
+6. Insert both `(key_id, nonce)` pairs into the replay cache.
+7. Atomically, and at once: replace the record's key, suite, epoch and
+   recovery block; cancel any pending rotation; and end the sessions of the
+   old key. Reject if another record already has `X_next`, `R_next` or the
+   new handle, or if the record changed since step 3.
+
+There is no cooling-off period: `R` is held offline, and the account's own
+key may be the one that was stolen. A rotation (section 6.5) MUST leave the
+recovery block unchanged, and nothing but a recovery may change it. A
+verifier MUST NOT accept a recover proof through any other path, and MUST
+rate-limit recovery as it does rotation. A client SHOULD show the new rescue
+code only after the site confirms the recovery with `Knossos-Key-Id`.
+
 ## 7. Domain-separation tags
 
 | Tag | Use |
@@ -415,7 +552,17 @@ passed, and discard it only on a definitive rejection (`401` or `409`).
 | `knossos/v1/rotate` | rotate contexts, sections 6.1 and 6.5 (`0x00` current key, `0x01` next key) |
 | `knossos/v1/hedge` | Ed25519 nonce hedging, section 6.2 |
 | `knossos/v1/challenge` | challenge MAC, section 6.4 |
+| `knossos/v1/rescue-code` | rescue-code check value, section 3.3 |
+| `knossos/v1/recovery-key` | HKDF salt for a recovery key, section 3.3 |
+| `knossos/v1/recovery-handle` | HKDF salt for a recovery handle, section 3.3 |
+| `knossos/v1/root` | HKDF salt for a root from a rescue code, section 3.3 |
+| `knossos/v1/identity-lock` | HKDF salt for the identity lock, and its KEM combiner, section 3.3 |
+| `knossos/v1/identity-lock-p384` | P-384 scalars of the identity lock, section 3.3 |
+| `knossos/v1/identity-lock-ml-kem-768` | ML-KEM-768 seed (`0x00`) and encapsulation randomness (`0x01`), section 3.3 |
+| `knossos/v1/recovery-handle-key` | HKDF salt for the identity lock's handle key, section 3.3 |
+| `knossos/v1/recovery` | enrolment and recovery contexts, sections 6.1 and 6.6 (`0x00` enrol, `0x01` recovery key, `0x02` next key) |
 
 ## 8. Not yet specified
 
-- Recovery phrase and backup file formats (P3-7).
+- A backup file format for the identity lock (the rescue code is the
+  recovery phrase; section 3.3).

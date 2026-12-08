@@ -16,7 +16,10 @@ use signature::Verifier as _;
 
 use crate::{
     DEFAULT_MAX_SKEW_MS, Error,
-    envelope::{Envelope, P384_SIGNATURE_LEN, ProofType, Registration, RotationRequest, Suite},
+    envelope::{
+        Envelope, P384_SIGNATURE_LEN, ProofType, RecoveryBlock, RecoveryRequest, Registration,
+        RotationRequest, Suite,
+    },
     identity::{Inner, KeyId, PublicKey, RpId},
     transcript::{self, TranscriptFields},
 };
@@ -267,18 +270,44 @@ pub fn verify(
 ///
 /// In addition to [`verify`], checks that the new key lies in the
 /// prime-order subgroup. That costs a scalar multiplication, so it runs
-/// after the cheaper checks. `input.kind` must be [`ProofType::Register`].
+/// after the cheaper checks. `input.kind` must be [`ProofType::Register`];
+/// `input.context` is ignored, and computed from the recovery block when
+/// the request carries one.
 ///
 /// # Errors
 ///
-/// As for [`verify`], plus [`Error::WeakPublicKey`].
+/// As for [`verify`], plus [`Error::WeakPublicKey`], and
+/// [`Error::InvalidRecovery`] if the recovery key is the account's key.
 pub fn verify_registration(
     registration: &Registration,
     input: &VerifyInput<'_>,
 ) -> Result<Verified, Error> {
-    let verified = verify(&registration.envelope, &registration.public_key, input)?;
+    let context = registration
+        .recovery
+        .as_ref()
+        .map(transcript::enrol_context)
+        .unwrap_or_default();
+    let verified = verify(
+        &registration.envelope,
+        &registration.public_key,
+        &VerifyInput {
+            context: &context,
+            ..*input
+        },
+    )?;
     registration.public_key.check_prime_order()?;
+    if let Some(block) = &registration.recovery {
+        check_recovery_block(block, &registration.public_key)?;
+    }
     Ok(verified)
+}
+
+/// A recovery key must be a sound key and not the account's own key.
+fn check_recovery_block(block: &RecoveryBlock, account_key: &PublicKey) -> Result<(), Error> {
+    if block.key == *account_key {
+        return Err(Error::InvalidRecovery);
+    }
+    block.key.check_prime_order()
 }
 
 /// Both halves of a verified rotation. The caller must insert both replay
@@ -339,6 +368,70 @@ pub fn verify_rotation(
     )?;
     request.next_public_key.check_prime_order()?;
     Ok(VerifiedRotation { current, next })
+}
+
+/// Both halves of a verified recovery. The caller must insert both replay
+/// keys, atomically, before replacing the record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use = "insert both replay keys into the replay cache before replacing the record"]
+pub struct VerifiedRecovery {
+    /// The recovery key's proof.
+    pub recovery: Verified,
+    /// The next key's proof.
+    pub next: Verified,
+}
+
+/// Verifies a recovery request against the account's stored
+/// `recovery_key`, for the record's next generation `next_epoch` (the stored
+/// epoch plus one).
+///
+/// Checks the recovery key's proof over `recover_context(X_next,
+/// next_epoch, next recovery block)`, the next key's proof over
+/// `recover_accept_context(recovery key_id, recovery nonce)`, that neither
+/// the next key nor the next recovery key is the used recovery key or each
+/// other, and that Ed25519 keys have prime order. `input.kind` must be
+/// [`ProofType::Recover`] and `input.context` is ignored. The verifier must
+/// also apply its suite policy to both new keys.
+///
+/// # Errors
+///
+/// As for [`verify`], for either proof, plus [`Error::WeakPublicKey`] and
+/// [`Error::InvalidRecovery`].
+pub fn verify_recovery(
+    request: &RecoveryRequest,
+    recovery_key: &PublicKey,
+    next_epoch: u32,
+    input: &VerifyInput<'_>,
+) -> Result<VerifiedRecovery, Error> {
+    if input.kind != ProofType::Recover {
+        return Err(Error::UnexpectedType);
+    }
+    let authorise =
+        transcript::recover_context(&request.next_public_key, next_epoch, &request.next_recovery);
+    let recovery = verify(
+        &request.recovery,
+        recovery_key,
+        &VerifyInput {
+            context: &authorise,
+            ..*input
+        },
+    )?;
+    if request.next_public_key == *recovery_key || request.next_recovery.key == *recovery_key {
+        return Err(Error::InvalidRecovery);
+    }
+    let accept =
+        transcript::recover_accept_context(request.recovery.key_id, &request.recovery.nonce);
+    let next = verify(
+        &request.next,
+        &request.next_public_key,
+        &VerifyInput {
+            context: &accept,
+            ..*input
+        },
+    )?;
+    request.next_public_key.check_prime_order()?;
+    check_recovery_block(&request.next_recovery, &request.next_public_key)?;
+    Ok(VerifiedRecovery { recovery, next })
 }
 
 /// Does the work of [`verify`] for an envelope whose `key_id` has no record,

@@ -1,6 +1,6 @@
 // Drives the demo in a browser: every suite, both signers, challenge mode,
-// replay and tampering, clock-skew recovery, keys stored by SDK 0.1, and
-// proving time. Start the demo first.
+// replay and tampering, clock-skew recovery, rotation, recovery with a
+// rescue code, keys stored by SDK 0.1, and proving time. Start the demo first.
 //
 //   cd examples/demo/e2e && npm install && node e2e.mjs
 //
@@ -244,6 +244,74 @@ async function registered(ctx, query, name) {
   await ctx.close();
 }
 
+// Recovery: injected script hands the account to its own key and nobody
+// cancels in time. The owner recovers it in another browser with the rescue
+// code shown at registration; the attacker's key stops working at once.
+{
+  const ctxA = await browser.newContext({ viewport: { width: 1280, height: 1600 } });
+  const a = await registered(ctxA, "?suite=p384", "Ida");
+  await a.waitForSelector("#rescue-banner:not([hidden])");
+  const code = await text(a, "#rescue-code");
+  assert.match(code, /^([0-9A-Z]{4}-){6}[0-9A-Z]{4}$/);
+  assert.match(await text(a, "#acct-recovery"), /rescue code enrolled/);
+  const regSize = await text(a, "#m-size");
+  // The attacker rotates to its own key and keeps it.
+  await a.evaluate(async () => {
+    const r = await fetch("/api/challenge", { method: "POST" });
+    const c = (await r.json()).challenge;
+    const challenge = Uint8Array.from(atob(c.replace(/-/g, "+").replace(/_/g, "/")), (ch) => ch.charCodeAt(0));
+    const res = await window.knossos.rotateKey("/api/rotate", { suite: "p384", challenge });
+    if (res.status !== 202) throw new Error(`rotation answered ${res.status}`);
+    window.attackerKey = window.knossos.pendingKey.keyId.join();
+    await window.knossos.adoptPendingKey(); // stands in for the attacker's copy
+  });
+  await a.waitForTimeout(COOLING_OFF_MS + 1_000);
+  assert.equal(await signIn(a), true, "the attacker's key now owns the account");
+
+  // The owner, in a fresh browser, with only the rescue code.
+  const ctxB = await browser.newContext({ viewport: { width: 1280, height: 1600 } });
+  const b = await page(ctxB, "");
+  await b.click("#recover-box summary");
+  await b.fill("#rescue-input", code.toLowerCase().replace(/-/g, " "));
+  await b.click("#recover");
+  await b.waitForFunction(() => /recovered|failed|answered|No account/.test(document.querySelector("#account-status").textContent));
+  assert.match(await text(b, "#account-status"), /Account recovered/);
+  await b.waitForSelector("#signed-in:not([hidden])");
+  assert.equal(await text(b, "#acct-name"), "Ida");
+  const newCode = await text(b, "#rescue-code");
+  assert.notEqual(newCode, code);
+  const recoverSize = await text(b, "#m-size");
+  const me = await b.evaluate(async () => (await (await fetch("/api/me")).json()).account);
+  assert.equal(me.epoch, 2);
+  assert.equal(me.suite, "p384-mldsa44");
+  assert.equal(await signIn(b), true, "the recovered key signs in");
+  assert.equal(await signIn(a), false, "the attacker's key no longer works");
+  assert.match(await text(b, "#log"), /the recovery key moved the account/);
+
+  // The used code is spent; the new one works.
+  await b.click("#logout");
+  await b.waitForSelector("#signed-out:not([hidden])");
+  const probe = await b.evaluate(async (c) => (await fetch(`/api/recovery?handle=${window.knossos.recoveryHandle(c)}`)).status, code);
+  assert.equal(probe, 404, "the old rescue code is used up");
+  const probeNew = await b.evaluate(async (c) => (await fetch(`/api/recovery?handle=${window.knossos.recoveryHandle(c)}`)).status, newCode);
+  assert.equal(probeNew, 200);
+  // A mistyped code is caught before anything is sent.
+  const typo = code.slice(0, -1) + (code.endsWith("0") ? "1" : "0");
+  const caught = await b.evaluate((c) => {
+    try {
+      window.knossos.recoveryHandle(c);
+      return false;
+    } catch {
+      return true;
+    }
+  }, typo);
+  assert.equal(caught, true);
+  await b.screenshot({ path: new URL(`./${BROWSER}-recovery.png`, import.meta.url).pathname, fullPage: true });
+  results.push({ label: "recovery", status: `injected rotation undone in another browser; register ${regSize} B, recover ${recoverSize} B` });
+  await ctxA.close();
+  await ctxB.close();
+}
+
 // Interrupted rotations: the SDK keeps the new key pending when it cannot
 // tell what the server did, and the page lets the user resolve it.
 {
@@ -399,7 +467,7 @@ await browser.close();
 console.table(results);
 console.log(JSON.stringify(results.filter((r) => r.median_ms || r.proveMs)));
 const unexpected = errors.filter(
-  (e) => !/401 \(Unauthorized\)|409 \(Conflict\)|502 \(Bad Gateway\)|net::ERR_FAILED|NetworkError|Load failed|network connection was lost/.test(e),
+  (e) => !/401 \(Unauthorized\)|404 \(Not Found\)|409 \(Conflict\)|502 \(Bad Gateway\)|net::ERR_FAILED|NetworkError|Load failed|network connection was lost/.test(e),
 );
 if (unexpected.length) {
   console.error("page errors:", unexpected);

@@ -30,6 +30,8 @@ pub enum Error {
     InvalidRpId,
     /// An account label is empty or longer than 64 bytes.
     InvalidAccountLabel,
+    /// A recovery block, rescue code or identity-lock value is malformed.
+    InvalidRecovery,
     /// The public key is not a canonical encoding of a curve point.
     InvalidPublicKey,
     /// The public key has small order or a torsion component.
@@ -62,6 +64,7 @@ impl fmt::Display for Error {
             Self::InvalidContext => f.write_str("context does not match proof type"),
             Self::InvalidRpId => f.write_str("invalid relying-party identifier"),
             Self::InvalidAccountLabel => f.write_str("invalid account label"),
+            Self::InvalidRecovery => f.write_str("invalid recovery data"),
             Self::InvalidPublicKey => f.write_str("invalid public key encoding"),
             Self::WeakPublicKey => f.write_str("weak public key"),
             Self::KeyIdMismatch => f.write_str("key identifier does not match public key"),

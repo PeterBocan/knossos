@@ -10,7 +10,11 @@ publish.workspace = true
 workspace = true
 
 [features]
-default = ["std", "getrandom", "precomputed-tables"]
+default = ["std", "getrandom", "precomputed-tables", "identity-lock"]
+# Recovery for root-secret clients: a hybrid P-384 + ML-KEM-768 identity
+# lock, so the everyday client can enrol recovery keys without holding the
+# rescue code. Not needed to verify, nor by the browser prototype.
+identity-lock = ["dep:ml-kem"]
 # Faster P-384 signing: a base-point table built on first use. Needs std.
 precomputed-tables = ["std", "p384/precomputed-tables", "p384/std"]
 std = []
@@ -23,6 +27,7 @@ aws-lc = ["std", "dep:aws-lc-rs"]
 [dependencies]
 ecdsa = { version = "0.17.0", default-features = false, features = ["algorithm"] }
 ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc", "zeroize"] }
+ml-kem = { version = "0.3.4", default-features = false, features = ["zeroize"], optional = true }
 p384 = { version = "0.14.0", default-features = false, features = ["ecdsa"] }
 curve25519-dalek = { version = "5.1.0", default-features = false }
 ed25519-dalek = { version = "3.0.0", default-features = false, features = ["zeroize", "hazmat", "fast"] }

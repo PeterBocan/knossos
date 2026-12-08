@@ -1,4 +1,5 @@
-//! Knossos demo site: registration, login, request proofs and challenge mode.
+//! Knossos demo site: registration, login, request proofs, challenge mode,
+//! rotation with a cooling-off period, and recovery with a rescue code.
 //!
 //! ```sh
 //! scripts/build-web.sh
@@ -31,7 +32,7 @@ use axum::{
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use knossos_core::{
-    envelope::{Envelope, Suite},
+    envelope::{Envelope, RecoveryBlock, Suite},
     identity::{KeyId, PublicKey, RpId},
     metadata::Platform,
     now_ms,
@@ -39,7 +40,10 @@ use knossos_core::{
 use knossos_server::{
     Accepted, MemoryReplayCache, Reason, Rejection, Verifier,
     challenge::ChallengeKey,
-    http::{Authenticated, ProofVerifier, Registered, Rotation, RotationVerifier, SignedRequest},
+    http::{
+        Authenticated, ProofVerifier, Recovery, RecoveryVerifier, Registered, Rotation,
+        RotationVerifier, SignedRequest,
+    },
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -53,7 +57,7 @@ const MAX_ACCOUNTS: usize = 10_000;
 /// Registrations accepted per second, across all clients. Each one takes a
 /// replay-cache entry under a new key, which per-key quotas cannot limit.
 const REGISTRATIONS_PER_SECOND: u32 = 20;
-/// Rotations accepted per second, across all accounts.
+/// Rotations and recoveries accepted per second, across all accounts.
 const ROTATIONS_PER_SECOND: u32 = 20;
 
 /// What the server keeps per account: identifiers, the public key, suite,
@@ -73,6 +77,9 @@ struct Account {
     /// The site persona tag sent at registration, when the site allows one
     /// account per person.
     persona: Option<[u8; 16]>,
+    /// The recovery key enrolled at registration, if any: it can replace
+    /// the account's key at once, and only it can replace itself.
+    recovery: Option<RecoveryBlock>,
 }
 
 /// A rotation that takes effect at `effective_at_ms` unless the current key
@@ -97,10 +104,16 @@ impl Account {
             "epoch": self.epoch,
             "created_at_ms": self.created_at_ms,
             "stored_bytes": 16 + 16 + 1 + self.public_key.as_bytes().len() + 4 + 8
-                + if self.persona.is_some() { 16 } else { 0 },
+                + if self.persona.is_some() { 16 } else { 0 }
+                + self.recovery.as_ref().map_or(0, |r| r.encoded_len() + 16),
             "persona": self.persona.map(|p| hex(&p)),
             "name": self.name,
             "balance": self.balance,
+            "recovery": self.recovery.as_ref().map(|r| json!({
+                "key_id": hex(&r.key().key_id().0),
+                "suite": r.key().suite().name(),
+                "stored_bytes": r.encoded_len() + 16,
+            })),
             "pending_rotation": self.pending.as_ref().map(|p| json!({
                 "key_id": hex(&p.key_id.0),
                 "suite": p.public_key.suite().name(),
@@ -302,6 +315,49 @@ impl ProofVerifier for App {
     }
 }
 
+impl App {
+    /// The account whose recovery key has this identifier.
+    fn by_recovery_key(
+        accounts: &HashMap<KeyId, Account>,
+        recovery_key_id: KeyId,
+    ) -> Option<&Account> {
+        accounts.values().find(|a| {
+            a.recovery
+                .as_ref()
+                .is_some_and(|r| r.key().key_id() == recovery_key_id)
+        })
+    }
+
+    /// Whether a key, recovery key or recovery handle is already in use by
+    /// an account other than `except`.
+    fn recovery_taken(
+        accounts: &HashMap<KeyId, Account>,
+        block: &RecoveryBlock,
+        except: Option<KeyId>,
+    ) -> bool {
+        let id = block.key().key_id();
+        accounts.contains_key(&id)
+            || accounts.values().any(|a| {
+                Some(a.key_id) != except
+                    && a.recovery
+                        .as_ref()
+                        .is_some_and(|r| r.key().key_id() == id || r.handle() == block.handle())
+            })
+    }
+}
+
+impl RecoveryVerifier for App {
+    fn recovery_record(
+        &self,
+        recovery_key_id: KeyId,
+    ) -> impl Future<Output = Option<(PublicKey, u32)>> + Send {
+        let accounts = self.accounts();
+        let record = Self::by_recovery_key(&accounts, recovery_key_id)
+            .and_then(|a| a.recovery.as_ref().map(|r| (r.key().clone(), a.epoch)));
+        std::future::ready(record)
+    }
+}
+
 impl RotationVerifier for App {
     fn record(&self, key_id: KeyId) -> impl Future<Output = Option<(PublicKey, u32)>> + Send {
         let record = self
@@ -468,6 +524,17 @@ async fn register<const CHALLENGE: bool>(
                 return (StatusCode::CONFLICT, Json(json!({ "error": error }))).into_response();
             }
         }
+        if let Some(block) = &accepted.recovery
+            && App::recovery_taken(&accounts, block, None)
+        {
+            drop(accounts);
+            app.log(
+                "register",
+                "409",
+                "proof valid, but the recovery key or handle is already in use",
+            );
+            return (StatusCode::CONFLICT, Json(json!({ "error": "conflict" }))).into_response();
+        }
         if accounts.len() >= MAX_ACCOUNTS {
             drop(accounts);
             app.log("register", "503", "demo account limit reached");
@@ -492,6 +559,7 @@ async fn register<const CHALLENGE: bool>(
             } else {
                 None
             },
+            recovery: accepted.recovery.clone(),
         };
         accounts.insert(key_id, account.clone());
         account
@@ -500,9 +568,14 @@ async fn register<const CHALLENGE: bool>(
         "register",
         "200",
         format!(
-            "new account {} for key {} ({} mode, {server_us} us on the server)",
+            "new account {} for key {}{} ({} mode, {server_us} us on the server)",
             account.name,
             hex(&key_id.0[..4]),
+            account.recovery.as_ref().map_or(String::new(), |r| format!(
+                ", with {} recovery key {}",
+                r.key().suite().name(),
+                hex(&r.key().key_id().0[..4])
+            )),
             mode(CHALLENGE)
         ),
     );
@@ -692,6 +765,128 @@ async fn cancel_rotation(
     }
 }
 
+#[derive(Deserialize)]
+struct RecoveryLookup {
+    handle: String,
+}
+
+/// What a client recovering an account needs from the site: the record's
+/// epoch, and the recovery data stored with it (empty for a key derived
+/// straight from a rescue code). Found by the recovery handle, which only
+/// the rescue code's holder can compute.
+async fn recovery_info(
+    State(app): State<Arc<App>>,
+    axum::extract::Query(q): axum::extract::Query<RecoveryLookup>,
+) -> Response {
+    let found = {
+        let accounts = app.accounts();
+        accounts.values().find_map(|a| {
+            a.recovery
+                .as_ref()
+                .filter(|r| hex(r.handle()) == q.handle.to_ascii_lowercase())
+                .map(|r| {
+                    json!({
+                        "epoch": a.epoch,
+                        "suite": r.key().suite().name(),
+                        "data": URL_SAFE_NO_PAD.encode(r.data()),
+                    })
+                })
+        })
+    };
+    match found {
+        Some(v) => Json(v).into_response(),
+        None => {
+            app.log("recover", "404", "no account has this recovery handle");
+            (StatusCode::NOT_FOUND, Json(json!({ "error": "not_found" }))).into_response()
+        }
+    }
+}
+
+/// Recovery with the account's rescue code: the recovery key replaces the
+/// account's key and itself at once, cancels any pending rotation and ends
+/// the old key's sessions. The account's own key cannot stop it, which is
+/// the point: that key may be the one that was stolen.
+async fn recover(
+    State(app): State<Arc<App>>,
+    Extension(Started(started)): Extension<Started>,
+    headers: HeaderMap,
+    proof: Result<Recovery, Rejection>,
+) -> Response {
+    let recovered = match proof {
+        Ok(Recovery(r)) => r,
+        Err(r) => return app.reject("recover", r),
+    };
+    let server_us = started.elapsed().as_micros();
+    let recovery_id = recovered.recovery.verified.key_id;
+    let new_id = recovered.next.verified.key_id;
+    let conflict = |detail: &str| {
+        app.log("recover", "409", format!("proof valid, but {detail}"));
+        (StatusCode::CONFLICT, Json(json!({ "error": "conflict" }))).into_response()
+    };
+    let (account, old_id, cancelled) = {
+        let mut accounts = app.accounts();
+        let Some(old_id) = App::by_recovery_key(&accounts, recovery_id)
+            .filter(|a| a.epoch.checked_add(1) == Some(recovered.next_epoch))
+            .map(|a| a.key_id)
+        else {
+            drop(accounts);
+            return conflict("the account changed while the recovery was checked");
+        };
+        let next_taken = accounts.contains_key(&new_id)
+            || accounts
+                .values()
+                .any(|a| a.pending.as_ref().is_some_and(|p| p.key_id == new_id));
+        if next_taken || App::recovery_taken(&accounts, &recovered.next_recovery, Some(old_id)) {
+            drop(accounts);
+            return conflict("the new key or recovery key already belongs to an account");
+        }
+        let mut account = accounts.remove(&old_id).expect("found above");
+        let cancelled = account.pending.take().is_some();
+        account.key_id = new_id;
+        account.public_key = recovered.next.public_key.clone();
+        account.epoch = recovered.next_epoch;
+        account.recovery = Some(recovered.next_recovery.clone());
+        accounts.insert(new_id, account.clone());
+        (account, old_id, cancelled)
+    };
+    // Sessions of the old key end with it: they are looked up by key id.
+    app.log(
+        "recover",
+        "200",
+        format!(
+            "{}: the recovery key moved the account from key {} to {} key {} at epoch {} at once{}; a new recovery key replaces the used one ({server_us} us on the server)",
+            account.name,
+            hex(&old_id.0[..4]),
+            account.public_key.suite().name(),
+            hex(&new_id.0[..4]),
+            account.epoch,
+            if cancelled {
+                ", cancelling a pending rotation"
+            } else {
+                ""
+            },
+        ),
+    );
+    let cookie = app.start_session(new_id);
+    let proof = inspect(
+        &recovered.next.envelope,
+        &recovered.next,
+        &headers,
+        server_us,
+    );
+    let mut response = Json(json!({ "account": account.json(), "proof": proof })).into_response();
+    let out = response.headers_mut();
+    if let Ok(v) = header::HeaderValue::from_str(&cookie) {
+        out.insert(header::SET_COOKIE, v);
+    }
+    out.insert(
+        header::HeaderName::from_static("knossos-key-id"),
+        header::HeaderValue::from_str(&recovered.key_id_header())
+            .expect("hex is a valid header value"),
+    );
+    response
+}
+
 async fn me(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     match app.session(&headers) {
         Some(a) => Json(json!({ "account": a.json() })).into_response(),
@@ -810,6 +1005,7 @@ async fn guard(State(app): State<Arc<App>>, mut req: Request, next: Next) -> Res
             "/api/logout" => "logout",
             "/api/rotate" => "rotate",
             "/api/rotate/cancel" => "rotate-cancel",
+            "/api/recover" => "recover",
             _ => "post",
         };
         if let Some(r) = app.bad_origin(action, req.headers()) {
@@ -817,8 +1013,8 @@ async fn guard(State(app): State<Arc<App>>, mut req: Request, next: Next) -> Res
         }
         // Checked before the proof is verified, so refused registrations
         // consume nothing.
-        if action == "rotate" && !app.allow_rotation() {
-            app.log("rotate", "429", "rotation rate limit reached");
+        if matches!(action, "rotate" | "recover") && !app.allow_rotation() {
+            app.log(action, "429", "rotation and recovery rate limit reached");
             return (
                 StatusCode::TOO_MANY_REQUESTS,
                 Json(json!({ "error": "slow_down" })),
@@ -960,6 +1156,8 @@ async fn main() {
         .route("/api/logout", post(logout))
         .route("/api/rotate", post(rotate))
         .route("/api/rotate/cancel", post(cancel_rotation))
+        .route("/api/recovery", get(recovery_info))
+        .route("/api/recover", post(recover))
         .route("/api/transfer", post(transfer))
         .route("/api/events", get(events))
         .route_layer(middleware::from_fn_with_state(app.clone(), guard))

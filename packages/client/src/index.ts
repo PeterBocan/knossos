@@ -19,11 +19,19 @@
 
 import initWasm, {
   MetadataBuilder,
+  WasmKey,
   check_rp_id,
+  enrol_context,
   key_id,
   p384_compress,
   prepare,
+  recover_accept_context,
+  recover_context,
+  recovery_block,
+  recovery_handle,
   request_context,
+  rescue_code_encode,
+  rescue_code_parse,
   rotate_accept_context,
   rotate_context,
 } from "./wasm/knossos_wasm.js";
@@ -38,6 +46,13 @@ export type Suite = "ed25519" | "p384" | "p384-mldsa44";
 
 /** The suite for new keys unless {@link OpenOptions.suite} says otherwise. */
 export const DEFAULT_SUITE: Suite = "p384-mldsa44";
+
+/**
+ * The suite of recovery keys. Always the hybrid: a recovery key must
+ * outlast a break of elliptic curves, since it is what recovers the account
+ * from one.
+ */
+export const RECOVERY_SUITE: Suite = "p384-mldsa44";
 
 /** The algorithms that make up each suite's key, in proof order. */
 export const SUITE_PARTS: Readonly<Record<Suite, readonly Algorithm[]>> = {
@@ -89,11 +104,17 @@ export interface ProofOptions {
    * send it only when the site asks.
    */
   persona?: boolean;
+  /**
+   * At registration: enrol the recovery key of this rescue code (from
+   * {@link KnossosClient.newRescueCode}). Show the code to the user once the
+   * site accepts the registration; nothing keeps it.
+   */
+  recoveryCode?: string;
 }
 
 /** The most recent proof, for diagnostics and demos. */
 export interface ProofRecord {
-  readonly kind: ProofKind | "rotate";
+  readonly kind: ProofKind | "rotate" | "recover";
   readonly suite: Suite;
   /**
    * The bytes sent: `envelope || X` for registration, `current || next ||
@@ -584,12 +605,13 @@ async function generateParts(
 async function signProof(
   active: ActiveKey,
   rpId: string,
-  kind: ProofKind | "rotate",
+  kind: ProofKind | "rotate" | "recover",
   options: ProofOptions,
   context: Uint8Array,
   timestampMs: number,
   nonce: Uint8Array,
   personaTag?: Uint8Array,
+  recoveryBlock?: Uint8Array,
 ): Promise<Uint8Array> {
   const md = new MetadataBuilder();
   try {
@@ -601,10 +623,14 @@ async function signProof(
     if (options.siteToken) md.site_token(options.siteToken);
     for (const [k, v] of Object.entries(options.ext ?? {})) md.ext(k, v);
     if (personaTag) md.persona(personaTag);
-    const prepared = prepare(kind, rpId, active.info.suite, active.info.publicKey, timestampMs, nonce, md, context);
+    const ctx = recoveryBlock ? enrol_context(recoveryBlock) : context;
+    const prepared = prepare(kind, rpId, active.info.suite, active.info.publicKey, timestampMs, nonce, md, ctx);
     try {
       const signature = await active.sign(prepared.transcript());
-      return kind === "register" ? prepared.finish_registration(signature) : prepared.finish(signature);
+      if (kind !== "register") return prepared.finish(signature);
+      return recoveryBlock
+        ? prepared.finish_registration_with_recovery(signature, recoveryBlock)
+        : prepared.finish_registration(signature);
     } finally {
       prepared.free();
     }
@@ -775,6 +801,8 @@ export class KnossosClient {
     if (!active) throw new Error("no key for this site; call createKey() first");
     const started = performance.now();
     const personaTag = options.persona && kind === "register" ? await this.personaTag() : undefined;
+    const block =
+      options.recoveryCode !== undefined && kind === "register" ? this.recoveryBlock(options.recoveryCode) : undefined;
     const bytes = await signProof(
       active,
       this.rpId,
@@ -784,9 +812,185 @@ export class KnossosClient {
       Date.now() + offsetMs,
       random(16),
       personaTag,
+      block,
     );
     this.lastProof = { kind, suite: active.info.suite, bytes, proveMs: performance.now() - started };
     return bytes;
+  }
+
+  /**
+   * A new rescue code: 16 random bytes as 28 characters in groups of four,
+   * with a check value. Pass it as {@link ProofOptions.recoveryCode} when
+   * registering, and show it to the user once the site has accepted it.
+   */
+  newRescueCode(): string {
+    return rescue_code_encode(random(16));
+  }
+
+  /**
+   * The recovery handle of this site's account for a rescue code, as
+   * lowercase hex: what the site finds the account's recovery data and
+   * epoch by. Throws if the code is mistyped.
+   */
+  recoveryHandle(rescueCode: string): string {
+    const code = rescue_code_parse(rescueCode);
+    try {
+      return toHex(recovery_handle(code, this.rpId, this.account));
+    } finally {
+      code.fill(0);
+    }
+  }
+
+  /** The recovery block enrolling `rescueCode`'s recovery key for this account. */
+  private recoveryBlock(rescueCode: string): Uint8Array {
+    const code = rescue_code_parse(rescueCode);
+    try {
+      const key = WasmKey.recovery(code.slice(), RECOVERY_SUITE, this.rpId, this.account);
+      try {
+        const handle = recovery_handle(code.slice(), this.rpId, this.account);
+        return recovery_block(RECOVERY_SUITE, key.publicKey(), handle, new Uint8Array(0));
+      } finally {
+        key.free();
+      }
+    } finally {
+      code.fill(0);
+    }
+  }
+
+  /**
+   * Recovers this site's account with its rescue code, on this browser:
+   * the account's recovery key moves it to a new key, created here, and
+   * replaces itself with the recovery key of `newRescueCode`. The site
+   * applies this at once and cancels any pending rotation; the account's
+   * current key, wherever it is, stops working.
+   *
+   * `currentEpoch` is the account's epoch as the site reports it for the
+   * recovery handle ({@link recoveryHandle}). Posts the recovery request to
+   * `url` in the `knossos` form field. Show `newRescueCode` to the user once
+   * the site confirms with the `Knossos-Key-Id` header.
+   *
+   * The new key is saved before the request is sent. On a definitive
+   * rejection (401 or 409) it is discarded; after any other failure it is
+   * kept, as the pending key if this browser already had one, since only
+   * the site knows whether the recovery happened.
+   */
+  async recover(
+    url: string,
+    rescueCode: string,
+    options: ProofOptions & { newRescueCode: string; currentEpoch: number; suite?: Suite },
+  ): Promise<Response> {
+    return this.exclusive(() => this.recoverOnce(url, rescueCode, options));
+  }
+
+  private async recoverOnce(
+    url: string,
+    rescueCode: string,
+    options: ProofOptions & { newRescueCode: string; currentEpoch: number; suite?: Suite },
+  ): Promise<Response> {
+    const suite = options.suite ?? this.suite;
+    if (!Object.hasOwn(SUITE_PARTS, suite)) throw new Error(`unknown suite ${suite}`);
+    if (!Number.isSafeInteger(options.currentEpoch) || options.currentEpoch < 0) {
+      throw new Error("currentEpoch must be the epoch the site reports");
+    }
+    const resolved = sameOrigin(url);
+    const code = rescue_code_parse(rescueCode);
+    let recoveryKey: WasmKey;
+    try {
+      recoveryKey = WasmKey.recovery(code.slice(), RECOVERY_SUITE, this.rpId, this.account);
+    } finally {
+      code.fill(0);
+    }
+    const nextBlock = this.recoveryBlock(options.newRescueCode);
+    const recoveryPublic = recoveryKey.publicKey();
+    const recoverySigner: ActiveKey = {
+      info: {
+        rpId: this.rpId,
+        suite: RECOVERY_SUITE,
+        parts: [],
+        storage: "wasm",
+        publicKey: recoveryPublic,
+        keyId: key_id(RECOVERY_SUITE, recoveryPublic),
+        epoch: options.currentEpoch,
+        deviceId: random(16),
+        createdAt: Date.now(),
+      },
+      sign: async (t) => recoveryKey.sign(t, random(32)),
+      dispose: () => recoveryKey.free(),
+    };
+
+    let nextActive: ActiveKey | null = null;
+    let next: PendingKey | null = null;
+    let fresh = false;
+    try {
+      const { parts, worker } = await generateParts(suite, this.preferWasmSigner, this.wasmUrl);
+      next = {
+        suite,
+        parts,
+        publicKey: concat(parts.map((p) => p.publicKey)),
+        epoch: options.currentEpoch + 1,
+        createdAt: Date.now(),
+      };
+      const raw = await tx(this.db, "readonly", (s) => s.get(this.recordId) as IDBRequest<StoredKey | undefined>);
+      const deviceId = raw?.deviceId ?? random(16);
+      try {
+        nextActive = activeKey({ rpId: this.recordId, deviceId, ...next }, worker);
+      } catch (e) {
+        worker?.terminate();
+        throw e;
+      }
+      // Save the new key before sending: the site may apply the recovery
+      // even if its answer is lost.
+      const pendingNext = next;
+      if (raw) {
+        await updateRecord(this.db, this.recordId, (r) => (r ? { ...r, pending: pendingNext } : undefined));
+      } else {
+        fresh = true;
+        await tx(this.db, "readwrite", (s) =>
+          s.put({ rpId: this.recordId, deviceId, ...pendingNext } satisfies StoredKey),
+        );
+      }
+
+      const started = performance.now();
+      const res = await this.withSkewRetry(async (offset) => {
+        const timestamp = Date.now() + offset;
+        const nonce = random(16);
+        const authorise = recover_context(suite, pendingNext.publicKey, pendingNext.epoch, nextBlock);
+        const first = await signProof(recoverySigner, this.rpId, "recover", options, authorise, timestamp, nonce);
+        const accept = recover_accept_context(recoverySigner.info.keyId, nonce);
+        const second = await signProof(nextActive!, this.rpId, "recover", options, accept, timestamp, random(16));
+        const bytes = concat([first, second, pendingNext.publicKey, nextBlock]);
+        this.lastProof = { kind: "recover", suite, bytes, proveMs: performance.now() - started };
+        return fetch(resolved, {
+          method: "POST",
+          headers: { "Content-Type": "application/x-www-form-urlencoded" },
+          body: new URLSearchParams({ knossos: toBase64Url(bytes) }).toString(),
+          credentials: "same-origin",
+        });
+      });
+
+      const confirmed =
+        res.ok && !res.redirected && res.headers.get(KEY_ID_HEADER)?.toLowerCase() === toHex(nextActive.info.keyId);
+      if (confirmed) {
+        this.active?.dispose();
+        this.active = nextActive;
+        nextActive = null;
+        this.pending = null;
+        await updateRecord(this.db, this.recordId, (r) =>
+          r && sameBytes((r.pending ?? r).publicKey, pendingNext.publicKey) ? promote(r, pendingNext) : undefined,
+        ).catch(() => undefined);
+        return res;
+      }
+      if (res.status === 401 || res.status === 409) {
+        if (fresh) await tx(this.db, "readwrite", (s) => s.delete(this.recordId));
+        else await clearPending(this.db, this.recordId, pendingNext);
+      } else if (!fresh) {
+        this.pending = pendingNext;
+      }
+      return res;
+    } finally {
+      nextActive?.dispose();
+      recoverySigner.dispose();
+    }
   }
 
   /** The next key of a rotation whose outcome is unknown, if any. See {@link rotateKey}. */

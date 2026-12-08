@@ -99,3 +99,11 @@ summary { cursor: pointer; color: var(--accent); }
 .log li.warn .outcome { color: var(--warn); }
 .foot { color: var(--muted); font-size: 13px; padding-bottom: 30px; }
 [hidden] { display: none !important; }
+
+.rescue {
+  font-size: 1.15rem;
+  letter-spacing: 0.06em;
+  padding: 0.4rem 0.6rem;
+  border: 1px dashed currentColor;
+  user-select: all;
+}

@@ -167,6 +167,9 @@ function showAccount(account) {
   $("acct-name").textContent = account.name;
   $("acct-balance").textContent = account.balance.toLocaleString();
   $("acct-user").textContent = account.user_id;
+  $("acct-recovery").textContent = account.recovery
+    ? `rescue code enrolled (recovery key ${account.recovery.key_id.slice(0, 8)}…, ${SUITES[account.recovery.suite].label})`
+    : "none: if this key is lost, so is the account";
   $("acct-bytes").textContent = account.stored_bytes;
   $("acct-record").textContent = [
     `user_id     ${account.user_id}   16 B`,
@@ -175,6 +178,7 @@ function showAccount(account) {
     `public_key  ${account.public_key.length > 128 ? `${account.public_key.slice(0, 96)}…` : account.public_key}   ${account.public_key.length / 2} B`,
     `epoch       ${account.epoch}   4 B`,
     `created_at  ${new Date(account.created_at_ms).toISOString()}   8 B`,
+    ...(account.recovery ? [`recovery    key ${account.recovery.key_id}, handle, data   ${account.recovery.stored_bytes} B`] : []),
   ].join("\n");
 }
 
@@ -197,6 +201,9 @@ async function authenticate(kind) {
     if (kind === "register" && name) options.ext = { name };
     // The site asks for the persona tag only if it allows one account per person.
     if (kind === "register" && siteConfig.one_account_per_person) options.persona = true;
+    // A rescue code, shown once the site accepts the registration.
+    const rescue = kind === "register" && $("with-recovery").checked ? client.newRescueCode() : null;
+    if (rescue) options.recoveryCode = rescue;
     const res = await client.submit(
       // Each route has a fixed freshness policy; the client cannot pick it.
       endpoint + (challengeMode ? "/challenge" : ""),
@@ -210,6 +217,7 @@ async function authenticate(kind) {
       showProof(body.proof, total);
       const verb = kind === "register" ? "Registered" : "Signed in";
       status(el, `${verb} in ${challengeMode ? "two round trips" : "one round trip"}.`, "ok");
+      if (rescue) showRescueCode(rescue);
     } else if (res.status === 409 && body.error === "one_account_per_person") {
       status(el, "This site allows one account per person, and you already have one here. Switch to that account and sign in.", "warn");
     } else if (res.status === 409) {
@@ -258,6 +266,53 @@ async function rotateKey() {
   } finally {
     $("rotate").disabled = false;
     renderKey();
+    refreshLog();
+  }
+}
+
+function showRescueCode(code) {
+  $("rescue-code").textContent = code;
+  $("rescue-banner").hidden = false;
+}
+
+async function recoverAccount() {
+  const el = $("account-status");
+  const code = $("rescue-input").value.trim();
+  $("recover").disabled = true;
+  try {
+    // The rescue code finds the account: the site knows it by a handle
+    // derived from the code, and reports the epoch the request must name.
+    const handle = client.recoveryHandle(code);
+    const info = await fetch(`/api/recovery?handle=${handle}`);
+    if (!info.ok) {
+      status(el, "No account here has that rescue code.", "bad");
+      return;
+    }
+    const { epoch } = await info.json();
+    const newRescueCode = client.newRescueCode();
+    const started = performance.now();
+    const res = await client.recover("/api/recover", code, {
+      newRescueCode,
+      currentEpoch: epoch,
+      suite: $("suite").value,
+    });
+    const total = performance.now() - started;
+    const body = await res.json().catch(() => ({}));
+    if (res.ok) {
+      $("rescue-input").value = "";
+      showAccount(body.account);
+      showProof(body.proof, total);
+      showRescueCode(newRescueCode);
+      status(el, "Account recovered to a new key in this browser. The old key no longer works; the old rescue code is used up.", "ok");
+    } else {
+      status(el, `Server answered ${res.status} ${body.error ?? ""}.`, "bad");
+    }
+  } catch (e) {
+    status(el, `Recovery failed: ${e.message ?? e}`, "bad");
+  } finally {
+    $("recover").disabled = false;
+    renderKey();
+    await renderAccounts();
     refreshLog();
   }
 }
@@ -355,23 +410,38 @@ function envelopeAt(bytes, at, prefix) {
 
 /**
  * Splits what was sent into labelled fields: an envelope; for registration
- * followed by the public key; for rotation the current key's envelope, the
- * next key's envelope and the next public key.
+ * followed by the public key and any recovery block; for rotation and
+ * recovery the first key's envelope, the next key's envelope and the next
+ * public key, and for recovery the new recovery block.
  */
 function segments(bytes, kind) {
-  const first = envelopeAt(bytes, 0, kind === "rotate" ? "Current key: " : "");
+  const two = kind === "rotate" || kind === "recover";
+  const first = envelopeAt(bytes, 0, kind === "rotate" ? "Current key: " : kind === "recover" ? "Recovery key: " : "");
   const segs = first.segs;
   let { suite, end } = first;
-  if (kind === "rotate") {
+  if (two) {
     const second = envelopeAt(bytes, end, "Next key: ");
     segs.push(...second.segs);
     ({ suite, end } = second);
   }
-  if (kind === "register" || kind === "rotate") {
+  if (kind === "register" || two) {
     for (const [cls, label, n] of suite.key) {
-      segs.push([cls, (kind === "rotate" ? "Next key: " : "") + label, bytes.subarray(end, end + n)]);
+      segs.push([cls, (two ? "Next key: " : "") + label, bytes.subarray(end, end + n)]);
       end += n;
     }
+  }
+  if (end < bytes.length) {
+    // A recovery block: suite, key, handle, data length, data.
+    const rsuite = SUITES[SUITE_BY_BYTE[bytes[end]]];
+    segs.push(["suite", "Recovery block: suite", bytes.subarray(end, end + 1)]);
+    end += 1;
+    for (const [cls, label, n] of rsuite.key) {
+      segs.push([cls, `Recovery block: ${label.replace("Public key", "recovery key")}`, bytes.subarray(end, end + n)]);
+      end += n;
+    }
+    segs.push(["nonce", "Recovery block: handle", bytes.subarray(end, end + 16)]);
+    segs.push(["mlen", "Recovery block: data length", bytes.subarray(end + 16, end + 18)]);
+    segs.push(["md", "Recovery block: data", bytes.subarray(end + 18)]);
   }
   return segs;
 }
@@ -501,6 +571,11 @@ async function start() {
   $("login").addEventListener("click", () => authenticate("authenticate"));
   $("logout").addEventListener("click", logout);
   $("rotate").addEventListener("click", rotateKey);
+  $("recover").addEventListener("click", recoverAccount);
+  $("rescue-done").addEventListener("click", () => {
+    $("rescue-code").textContent = "";
+    $("rescue-banner").hidden = true;
+  });
   $("cancel-rotation").addEventListener("click", cancelRotation);
   $("adopt-key").addEventListener("click", async () => {
     await client.adoptPendingKey();

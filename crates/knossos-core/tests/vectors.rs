@@ -15,12 +15,15 @@ use common::Deterministic;
 use knossos_core::envelope::Suite;
 use knossos_core::{
     Error,
-    envelope::{Envelope, ProofType, Registration, RotationRequest},
+    envelope::{
+        Envelope, ProofType, RecoveryBlock, RecoveryRequest, Registration, RotationRequest,
+    },
     identity::{PublicKey, RootSecret, RpId},
     metadata::{Metadata, Platform},
-    prove::{ProofInput, prove, register, rotate},
+    prove::{ProofInput, prove, recover, register, register_with_recovery, rotate},
+    recovery::RescueCode,
     transcript::{self, TranscriptFields, body_digest, request_context, rotate_context},
-    verify::{VerifyInput, verify, verify_registration, verify_rotation},
+    verify::{VerifyInput, verify, verify_recovery, verify_registration, verify_rotation},
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -61,6 +64,7 @@ fn kind_name(k: ProofType) -> &'static str {
         ProofType::Authenticate => "authenticate",
         ProofType::Request => "request",
         ProofType::Rotate => "rotate",
+        ProofType::Recover => "recover",
     }
 }
 
@@ -548,9 +552,9 @@ fn generate() -> Value {
     }
     {
         let mut w = auth_wire.clone();
-        w[1] = 0x05;
+        w[1] = 0x06;
         push(
-            "unknown type 0x05",
+            "unknown type 0x06",
             w,
             rp,
             ProofType::Authenticate,
@@ -786,6 +790,109 @@ fn generate() -> Value {
         }));
     }
 
+    // Recovery: rescue codes, enrolment at registration, and a recovery
+    // request, all with one code per account.
+    let recovery = {
+        let rp_id = RpId::new("example.com").unwrap();
+        let old = RescueCode::from_bytes([0x31; 16]);
+        let new = RescueCode::from_bytes([0x32; 16]);
+        let suite = Suite::P384MlDsa44;
+        let block_of = |c: &RescueCode| {
+            RecoveryBlock::new(
+                c.recovery_key(suite, &rp_id, None).public_key().clone(),
+                c.recovery_handle(&rp_id, None),
+                Vec::new(),
+            )
+            .unwrap()
+        };
+        let account =
+            Deterministic(RootSecret::from_bytes(root(0x40)).derive_site_key(suite, &rp_id, 0));
+        let md = Metadata {
+            origin: Some("https://example.com".into()),
+            ..Metadata::default()
+        };
+        let input = |kind, nonce| ProofInput {
+            rp_id: &rp_id,
+            kind,
+            timestamp_ms: TS,
+            nonce,
+            metadata: &md,
+            context: &[],
+        };
+        let reg = register_with_recovery(
+            &account,
+            block_of(&old),
+            &input(ProofType::Register, [0x41; 16]),
+        )
+        .unwrap();
+        let reg_wire = reg.encode();
+        let _ = verify_registration(
+            &Registration::decode(&reg_wire).unwrap(),
+            &VerifyInput::new(&rp_id, ProofType::Register, TS),
+        )
+        .unwrap();
+        let recovery_key = Deterministic(old.recovery_key(suite, &rp_id, None));
+        let next =
+            Deterministic(RootSecret::from_bytes(root(0x50)).derive_site_key(suite, &rp_id, 1));
+        let req = recover(
+            &recovery_key,
+            &next,
+            1,
+            block_of(&new),
+            &input(ProofType::Recover, [0x42; 16]),
+        )
+        .unwrap();
+        let req_wire = req.encode();
+        let _ = verify_recovery(
+            &RecoveryRequest::decode(&req_wire).unwrap(),
+            recovery_key.0.public_key(),
+            1,
+            &VerifyInput::new(&rp_id, ProofType::Recover, TS),
+        )
+        .unwrap();
+        let mut codes = vec![];
+        for c in [&old, &new] {
+            codes.push(json!({
+                "bytes": hex::encode(c.expose_secret()),
+                "code": &*c.encode(),
+                "recovery_handle": hex::encode(c.recovery_handle(&rp_id, None)),
+                "recovery_public_key": hex::encode(c.recovery_key(suite, &rp_id, None).public_key().as_bytes()),
+            }));
+        }
+        #[cfg_attr(not(feature = "identity-lock"), allow(unused_mut))]
+        let mut out = json!({
+            "rp_id": "example.com",
+            "suite": suite.name(),
+            "rescue_codes": codes,
+            "account_root": hex::encode(root(0x40)),
+            "registration_hex": hex::encode(&reg_wire),
+            "next_root": hex::encode(root(0x50)),
+            "next_epoch": 1,
+            "recovery_request_hex": hex::encode(&req_wire),
+        });
+        #[cfg(feature = "identity-lock")]
+        {
+            let person = RescueCode::from_bytes([0x33; 16]);
+            let lock = person.identity_lock();
+            let block = lock.enrol(suite, &rp_id, None, &[0x34; 32]);
+            assert_eq!(
+                person
+                    .unlock(suite, &rp_id, None, block.data())
+                    .unwrap()
+                    .public_key(),
+                block.key()
+            );
+            out["identity_lock"] = json!({
+                "code": &*person.encode(),
+                "root": hex::encode(person.root().expose_secret()),
+                "lock_hex": hex::encode(&*lock.to_bytes()),
+                "entropy": hex::encode([0x34; 32]),
+                "block_hex": hex::encode(block.encode()),
+            });
+        }
+        out
+    };
+
     // Metadata encodings that must be rejected.
     let invalid_metadata: Vec<Value> = [
         ("empty map; empty metadata is zero bytes", "a0"),
@@ -820,6 +927,7 @@ fn generate() -> Value {
         "proofs": proofs,
         "invalid_proofs": invalid,
         "rotations": rotations,
+        "recovery": recovery,
         "invalid_metadata": invalid_metadata,
     })
 }
@@ -833,8 +941,17 @@ fn vectors_match_committed_file() {
         std::fs::write(&p, &generated).unwrap();
         return;
     }
-    let committed = std::fs::read_to_string(&p)
+    let mut committed = std::fs::read_to_string(&p)
         .unwrap_or_else(|_| panic!("{} missing; run with KNOSSOS_UPDATE_VECTORS=1", p.display()));
+    if !cfg!(feature = "identity-lock") {
+        // Without the feature the identity-lock vectors cannot be generated;
+        // compare the rest.
+        let mut v: Value = serde_json::from_str(&committed).unwrap();
+        if let Some(r) = v.get_mut("recovery").and_then(Value::as_object_mut) {
+            r.remove("identity_lock");
+        }
+        committed = serde_json::to_string_pretty(&v).unwrap() + "\n";
+    }
     assert!(
         committed == generated,
         "test vectors changed; review and regenerate with KNOSSOS_UPDATE_VECTORS=1"

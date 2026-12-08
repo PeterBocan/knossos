@@ -15,10 +15,11 @@
 //! module has no imports beyond what wasm-bindgen generates.
 
 use knossos_core::{
-    envelope::{ProofType, Suite},
-    identity::{PublicKey, RpId, SiteKey},
+    envelope::{ProofType, RecoveryBlock, Suite},
+    identity::{AccountLabel, KeyId, PublicKey, RpId, SiteKey},
     metadata::{Metadata, Platform},
     prove::{self, Prepared, ProofInput},
+    recovery::RescueCode,
     transcript,
 };
 use ml_dsa::{ExpandedSigningKey, MlDsa44};
@@ -46,6 +47,7 @@ fn proof_type(name: &str) -> Result<ProofType, JsError> {
         "authenticate" => ProofType::Authenticate,
         "request" => ProofType::Request,
         "rotate" => ProofType::Rotate,
+        "recover" => ProofType::Recover,
         _ => return Err(JsError::new("unknown proof type")),
     })
 }
@@ -203,6 +205,25 @@ impl PreparedProof {
             .map_err(js_err)?
             .encode())
     }
+
+    /// Like `finish_registration`, appending the recovery block the proof
+    /// was prepared over (context `enrol_context(block)`).
+    ///
+    /// # Errors
+    ///
+    /// If the block is malformed, or as for `finish_registration`.
+    pub fn finish_registration_with_recovery(
+        &mut self,
+        proof: &[u8],
+        block: &[u8],
+    ) -> Result<Vec<u8>, JsError> {
+        let block = RecoveryBlock::decode(block).map_err(js_err)?;
+        Ok(self
+            .take()?
+            .finish_registration_with_recovery(proof, block)
+            .map_err(js_err)?
+            .encode())
+    }
 }
 
 /// Builds the transcript for a proof.
@@ -291,6 +312,124 @@ pub fn rotate_accept_context(
     ))
 }
 
+fn account(label: Option<String>) -> Result<Option<AccountLabel>, JsError> {
+    label
+        .map(|l| AccountLabel::new(&l))
+        .transpose()
+        .map_err(js_err)
+}
+
+fn rescue_code(bytes: &[u8]) -> Result<RescueCode, JsError> {
+    Ok(RescueCode::from_bytes(array(bytes, "rescue code")?))
+}
+
+/// Formats 16 random bytes as a rescue code: 28 characters in groups of
+/// four, with a check value.
+///
+/// # Errors
+///
+/// If `bytes` is not 16 bytes.
+#[wasm_bindgen]
+pub fn rescue_code_encode(bytes: Vec<u8>) -> Result<String, JsError> {
+    let raw = Zeroizing::new(bytes);
+    Ok(rescue_code(&raw)?.encode().to_string())
+}
+
+/// Parses a rescue code as the user typed it into its 16 bytes.
+///
+/// # Errors
+///
+/// If it is mistyped: wrong length, unknown character or wrong check value.
+#[wasm_bindgen]
+pub fn rescue_code_parse(code: &str) -> Result<Vec<u8>, JsError> {
+    Ok(RescueCode::parse(code)
+        .map_err(|_| JsError::new("that rescue code is mistyped"))?
+        .expose_secret()
+        .to_vec())
+}
+
+/// The recovery handle for this site's account, from its rescue code.
+///
+/// # Errors
+///
+/// If the code is not 16 bytes, or the host name or label is invalid.
+#[wasm_bindgen]
+pub fn recovery_handle(
+    code: Vec<u8>,
+    rp_id: &str,
+    account_label: Option<String>,
+) -> Result<Vec<u8>, JsError> {
+    let raw = Zeroizing::new(code);
+    let rp_id = RpId::new(rp_id).map_err(js_err)?;
+    Ok(rescue_code(&raw)?
+        .recovery_handle(&rp_id, account(account_label)?.as_ref())
+        .to_vec())
+}
+
+/// Encodes a recovery block: `suite || R || handle || u16(len(data)) ||
+/// data`.
+///
+/// # Errors
+///
+/// If the key or handle is malformed, or the data too long.
+#[wasm_bindgen]
+pub fn recovery_block(
+    suite_name: &str,
+    public_key: &[u8],
+    handle: &[u8],
+    data: Vec<u8>,
+) -> Result<Vec<u8>, JsError> {
+    let key = PublicKey::from_bytes(suite(suite_name)?, public_key).map_err(js_err)?;
+    let block = RecoveryBlock::new(key, array(handle, "handle")?, data).map_err(js_err)?;
+    Ok(block.encode())
+}
+
+/// The context of a register proof that enrols `block`.
+///
+/// # Errors
+///
+/// If the block is malformed.
+#[wasm_bindgen]
+pub fn enrol_context(block: &[u8]) -> Result<Vec<u8>, JsError> {
+    let block = RecoveryBlock::decode(block).map_err(js_err)?;
+    Ok(transcript::enrol_context(&block))
+}
+
+/// The context the recovery key signs: binds the next key, its suite and
+/// epoch, and the next recovery block.
+///
+/// # Errors
+///
+/// If the suite is unknown or a key or the block is malformed.
+#[wasm_bindgen]
+pub fn recover_context(
+    next_suite: &str,
+    next_public_key: &[u8],
+    next_epoch: u32,
+    next_block: &[u8],
+) -> Result<Vec<u8>, JsError> {
+    let pk = PublicKey::from_bytes(suite(next_suite)?, next_public_key).map_err(js_err)?;
+    let block = RecoveryBlock::decode(next_block).map_err(js_err)?;
+    Ok(transcript::recover_context(&pk, next_epoch, &block))
+}
+
+/// The context the next key signs in a recovery request: binds the
+/// recovery key's identifier and the nonce of its proof.
+///
+/// # Errors
+///
+/// If the key identifier or nonce is not 16 bytes.
+#[wasm_bindgen]
+pub fn recover_accept_context(
+    recovery_key_id: &[u8],
+    recovery_nonce: &[u8],
+) -> Result<Vec<u8>, JsError> {
+    Ok(transcript::recover_accept_context(
+        KeyId(array(recovery_key_id, "key id")?),
+        &array(recovery_nonce, "nonce")?,
+    ))
+}
+
 /// The 16-byte key identifier for a `suite` public key.
 ///
 /// # Errors
@@ -333,7 +472,8 @@ pub struct WasmKey {
 }
 
 enum Key {
-    /// Ed25519 or ECDSA P-384, as a one-algorithm site key.
+    /// Ed25519 or ECDSA P-384, as a one-algorithm site key; or a recovery
+    /// key of any suite.
     Site(Box<SiteKey>),
     /// ML-DSA-44, the post-quantum half of the hybrid suite.
     MlDsa44(Box<ExpandedSigningKey<MlDsa44>>, Vec<u8>),
@@ -370,8 +510,35 @@ impl WasmKey {
         Ok(Self { inner })
     }
 
+    /// The recovery key of this site's account, of `suite`, derived from
+    /// its rescue code (16 bytes). Use it to sign one recovery request, then
+    /// call `free()`.
+    ///
+    /// # Errors
+    ///
+    /// If the code is not 16 bytes, or the suite, host name or label is
+    /// invalid.
+    pub fn recovery(
+        code: Vec<u8>,
+        suite_name: &str,
+        rp_id: &str,
+        account_label: Option<String>,
+    ) -> Result<WasmKey, JsError> {
+        let raw = Zeroizing::new(code);
+        let rp_id = RpId::new(rp_id).map_err(js_err)?;
+        let key = rescue_code(&raw)?.recovery_key(
+            suite(suite_name)?,
+            &rp_id,
+            account(account_label)?.as_ref(),
+        );
+        Ok(Self {
+            inner: Key::Site(Box::new(key)),
+        })
+    }
+
     /// The public key: 32 bytes for Ed25519, 49 (compressed) for P-384,
-    /// 1312 for ML-DSA-44.
+    /// 1312 for ML-DSA-44, and for a recovery key of the hybrid suite both
+    /// concatenated (1361).
     #[wasm_bindgen(js_name = publicKey)]
     #[must_use]
     pub fn public_key(&self) -> Vec<u8> {

@@ -716,3 +716,171 @@ async fn origin_is_checked() {
     let v = verifier().with_origins(&["http://localhost:8080"]);
     assert_eq!(v.origins(), ["http://localhost:8080"]);
 }
+
+fn recovery_block(
+    code: &knossos_core::recovery::RescueCode,
+    suite: Suite,
+) -> knossos_core::envelope::RecoveryBlock {
+    knossos_core::envelope::RecoveryBlock::new(
+        code.recovery_key(suite, &rp(), None).public_key().clone(),
+        code.recovery_handle(&rp(), None),
+        Vec::new(),
+    )
+    .unwrap()
+}
+
+fn registration_with_recovery(
+    key: &SiteKey,
+    block: knossos_core::envelope::RecoveryBlock,
+) -> Vec<u8> {
+    let rp_id = rp();
+    let md = with_origin(&Metadata::default());
+    knossos_core::prove::register_with_recovery(
+        key,
+        block,
+        &ProofInput {
+            rp_id: &rp_id,
+            kind: ProofType::Register,
+            timestamp_ms: NOW,
+            nonce: [6; 16],
+            metadata: &md,
+            context: &[],
+        },
+    )
+    .unwrap()
+    .encode()
+}
+
+fn recovery_request(
+    recovery_key: &SiteKey,
+    next: &SiteKey,
+    next_epoch: u32,
+    block: knossos_core::envelope::RecoveryBlock,
+    md: &Metadata,
+) -> Vec<u8> {
+    let rp_id = rp();
+    let md = with_origin(md);
+    knossos_core::prove::recover(
+        recovery_key,
+        next,
+        next_epoch,
+        block,
+        &ProofInput {
+            rp_id: &rp_id,
+            kind: ProofType::Recover,
+            timestamp_ms: NOW,
+            nonce: [7; 16],
+            metadata: &md,
+            context: &[],
+        },
+    )
+    .unwrap()
+    .encode()
+}
+
+#[tokio::test]
+async fn registration_returns_the_recovery_block() {
+    use knossos_core::recovery::RescueCode;
+    let v = verifier();
+    let code = RescueCode::from_bytes([1; 16]);
+    let block = recovery_block(&code, Suite::P384MlDsa44);
+    let wire = registration_with_recovery(&site_key(), block.clone());
+    let accepted = v.register(&wire, NOW, Freshness::Timestamp).await.unwrap();
+    assert_eq!(accepted.recovery, Some(block));
+
+    // The recovery key's suite must be accepted too.
+    let v = verifier().with_suites(&[Suite::Ed25519, Suite::EcdsaP384]);
+    let wire = registration_with_recovery(&site_key(), recovery_block(&code, Suite::P384MlDsa44));
+    assert_eq!(
+        v.register(&wire, NOW, Freshness::Timestamp)
+            .await
+            .unwrap_err(),
+        Rejection::InvalidProof(Reason::Suite(Suite::P384MlDsa44))
+    );
+}
+
+#[tokio::test]
+async fn recovery_replaces_key_and_recovery_key_at_once() {
+    use knossos_core::recovery::RescueCode;
+    let v = verifier();
+    let old = RescueCode::from_bytes([1; 16]);
+    let new = RescueCode::from_bytes([2; 16]);
+    let r = old.recovery_key(Suite::P384MlDsa44, &rp(), None);
+    let next = RootSecret::from_bytes([0x77; 32]).derive_site_key(Suite::P384MlDsa44, &rp(), 0);
+    let wire = recovery_request(
+        &r,
+        &next,
+        3,
+        recovery_block(&new, Suite::P384MlDsa44),
+        &Metadata::default(),
+    );
+    let rpk = r.public_key().clone();
+    let record = |id| {
+        let found = (id == rpk.key_id()).then(|| (rpk.clone(), 2));
+        async move { found }
+    };
+    let recovered = v
+        .recover(&wire, NOW, Freshness::Timestamp, record)
+        .await
+        .unwrap();
+    assert_eq!(&recovered.next.public_key, next.public_key());
+    assert_eq!(recovered.next_epoch, 3);
+    assert_eq!(
+        recovered.next_recovery,
+        recovery_block(&new, Suite::P384MlDsa44)
+    );
+    assert_eq!(recovered.key_id_header().len(), 32);
+    // Once only.
+    assert_eq!(
+        v.recover(&wire, NOW, Freshness::Timestamp, record)
+            .await
+            .unwrap_err(),
+        Rejection::InvalidProof(Reason::Replay)
+    );
+    // An unknown recovery key costs a verification and is refused.
+    let v = verifier();
+    assert_eq!(
+        v.recover(&wire, NOW, Freshness::Timestamp, |_| async { None })
+            .await
+            .unwrap_err(),
+        Rejection::InvalidProof(Reason::UnknownKey)
+    );
+    // A wrong stored epoch fails the proof.
+    let v = verifier();
+    let rpk2 = r.public_key().clone();
+    assert!(matches!(
+        v.recover(&wire, NOW, Freshness::Timestamp, |_| {
+            let found = Some((rpk2.clone(), 5));
+            async move { found }
+        })
+        .await
+        .unwrap_err(),
+        Rejection::InvalidProof(Reason::Proof(_))
+    ));
+}
+
+#[tokio::test]
+async fn recover_proofs_only_through_recover() {
+    use knossos_core::recovery::RescueCode;
+    let v = verifier();
+    let r = RescueCode::from_bytes([1; 16]).recovery_key(Suite::Ed25519, &rp(), None);
+    let ctx = knossos_core::transcript::recover_accept_context(
+        knossos_core::identity::KeyId([0; 16]),
+        &[0; 16],
+    );
+    let wire = proof(&r, ProofType::Recover, NOW, 1, &Metadata::default(), &ctx);
+    let pk = r.public_key().clone();
+    assert_eq!(
+        v.verify(
+            &wire,
+            ProofType::Recover,
+            &ctx,
+            NOW,
+            Freshness::Timestamp,
+            |_| found(pk.clone())
+        )
+        .await
+        .unwrap_err(),
+        Rejection::InvalidProof(Reason::WrongType)
+    );
+}

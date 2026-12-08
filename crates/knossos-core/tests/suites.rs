@@ -293,9 +293,13 @@ fn registration_key_length_is_exact() {
             Registration::decode(&wire[..wire.len() - 1]),
             Err(Error::Truncated)
         );
+        // Bytes after the key must be a whole recovery block.
         let mut long = wire.clone();
         long.push(0);
-        assert_eq!(Registration::decode(&long), Err(Error::TrailingBytes));
+        assert_eq!(Registration::decode(&long), Err(Error::UnsupportedSuite(0)));
+        long.pop();
+        long.push(0x01);
+        assert_eq!(Registration::decode(&long), Err(Error::Truncated));
     }
 }
 

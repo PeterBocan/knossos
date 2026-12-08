@@ -7,7 +7,9 @@ takes part in a login. The prototype's browser client keeps one
 non-extractable key per site; the full design (see the paper) derives every
 site key from one root secret held by a trusted client.
 Proofs can be post-quantum: the default suite pairs ECDSA P-384 with
-ML-DSA-44 and needs both to verify.
+ML-DSA-44 and needs both to verify. An account can enrol a recovery key held
+offline behind a rescue code, which can take the account back from whoever
+holds its key; the idea is SQRL's identity lock, which Knossos builds on.
 
 **Not audited. Do not use it to protect real accounts.**
 
@@ -16,20 +18,20 @@ ML-DSA-44 and needs both to verify.
 - [spec/knossos-v1.md](spec/knossos-v1.md): wire specification
 - [spec/vectors/v1.json](spec/vectors/v1.json): test vectors
 
-| Suite | Proof | Public key | Notes |
-| --- | --- | --- | --- |
-| `ed25519` (`0x01`) | 108 B | 32 B | Schnorr proof, Ed25519 encoding |
-| `p384` (`0x02`) | 140 B | 49 B | ECDSA P-384 |
-| `p384-mldsa44` (`0x03`, default) | 2560 B | 1361 B | ECDSA P-384 and ML-DSA-44; both must verify |
+| Suite | Envelope, no metadata | Signature | Public key | Notes |
+| --- | --- | --- | --- | --- |
+| `ed25519` (`0x01`) | 108 B | 64 B | 32 B | Schnorr signature, Ed25519 encoding |
+| `p384` (`0x02`) | 140 B | 96 B | 49 B | ECDSA P-384 |
+| `p384-mldsa44` (`0x03`, default) | 2560 B | 2516 B | 1361 B | ECDSA P-384 and ML-DSA-44; both must verify |
 
 ## What is here
 
 | Path | Contents |
 | --- | --- |
-| `crates/knossos-core` | Key derivation, metadata, envelope, transcript, proving and strict verification for all suites; key rotation |
-| `crates/knossos-server` | Verifier pipeline with a per-site suite policy, replay cache (in memory, or Redis with the `redis` feature), stateless challenges, rotation, axum extractors |
+| `crates/knossos-core` | Key derivation, metadata, envelope, transcript, proving and strict verification for all suites; key rotation; recovery keys, rescue codes and the identity lock (P-384 + ML-KEM-768) |
+| `crates/knossos-server` | Verifier pipeline with a per-site suite policy, replay cache (in memory, or Redis with the `redis` feature), stateless challenges, rotation, recovery, axum extractors |
 | `crates/knossos-wasm` | WebAssembly bindings for the browser |
-| `packages/client` | TypeScript SDK: non-extractable WebCrypto keys, a WebAssembly signer in a worker for algorithms WebCrypto lacks, request proofs, rotation |
+| `packages/client` | TypeScript SDK: non-extractable WebCrypto keys, a WebAssembly signer in a worker for algorithms WebCrypto lacks, request proofs, rotation, recovery with a rescue code |
 | `examples/demo` | Demo site and its browser tests |
 | `paper/` | Whitepaper |
 | `spec/` | Wire specification and test vectors |
@@ -57,6 +59,10 @@ to the host name). Then:
    the post-quantum hybrid. The rotation takes effect after a cooling-off
    period (`--rotation-delay-secs`, default 10), during which the current key
    keeps working and can cancel it.
+5. Registration shows a rescue code once. In another browser, or after
+   forgetting the identity, "Recover an account with its rescue code" moves
+   the account to a new key at once, whatever the old key did, and issues a
+   new code.
 
 `?signer=wasm` in the URL uses the WebAssembly signer instead of WebCrypto.
 Starting the server with `--suites p384-mldsa44` makes the site refuse the
@@ -85,14 +91,18 @@ The server's default `aws-lc` feature needs a C compiler; build with
 
 ## Measured
 
-Apple Silicon laptop, one core; browser figures are median / p99 of 300
-proofs. More in the whitepaper.
+Apple M1 Pro laptop, one core; browser figures are median / p99 of 300
+proofs, each including the SDK's own check of the signature. More in the
+whitepaper.
 
 | | `ed25519` | `p384` | `p384-mldsa44` |
 | --- | --- | --- | --- |
 | Login request with SDK metadata | 174 B | 206 B | 2626 B |
 | Verify on the server (AWS-LC for P-384) | 0.035 ms | 0.17 ms | 0.22 ms |
-| Prove in Chrome 158 | 0.2 / 0.4 ms | 2.8 / 3.2 ms | 3.4 / 4.1 ms |
-| Prove in Firefox 159 and WebKit 27.2 | under 1 / 1 ms | 3 / 3 ms | 4 / 9 ms |
+| Sign in Chrome 158 | 0.2 / 0.4 ms | 2.8 / 3.2 ms | 3.5 / 4.4 ms |
+| Sign in Firefox 159 | under 1 / 1 ms | 3 / 4 ms | 4 / 9 ms |
+| Sign in WebKit 27.2 | under 1 / 1 ms | 3 / 4 ms | 4 / 8 ms |
 
-The WebAssembly module is 136 kB compressed.
+Enrolling a hybrid recovery key adds 1380 B to a registration; a recovery
+request moving an account to the hybrid suite is about 8 kB. The WebAssembly
+module is 144 kB compressed.
