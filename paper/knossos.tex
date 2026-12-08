@@ -35,30 +35,18 @@
 \maketitle
 
 \begin{abstract}
-Sites leak their password databases, attackers crack the hashes offline and
-replay the results across sites, and the two common escapes each add a party
-to trust: identity providers put one company's signing keys and support
-systems in the path of every login, and password managers concentrate every
-password in one vault while sites still store crackable hashes. \knossos{}
-removes the shared secret instead. The site stores only a public key; to log
-in, the client sends one HTTP request carrying a proof of possession of the
-private key, which is a signature over a transcript covering the site's name
-and origin, the time and client metadata. A leaked database contains nothing
-to crack, and no third party takes part in a login. \knossos{} builds on
-SQRL: in the full design every site key derives from one root secret held by
-a trusted client, and, as with SQRL's identity lock, an account can enrol a
-recovery key, kept offline behind a rescue code, that takes the account back
-at once from whoever holds its key. To SQRL's design \knossos{} adds a
-single-request proof that can also sign individual HTTP requests,
-replaceable signature suites with a hybrid of P-384 and the post-quantum
-ML-DSA-44 as the default, key rotation with a cooling-off period, an identity
-lock built on a hybrid post-quantum KEM, and several unlinkable accounts per
-site. The proof of concept implements the protocol, a server, and a browser
-client that keeps a separate, non-extractable key per site and a rescue code
-per account. A hybrid login costs
-2.6\,kB, about 4\,ms of signing in desktop browsers and 0.22\,ms of
-verification on one laptop core. We argue that the client belongs in the web
-browser, as WebAuthn's does, and discuss what that would take and cost.
+Sites leak password databases that attackers crack offline, and the usual
+escapes, identity providers and password managers, each add a party to
+trust. \knossos{} removes the shared secret: the site stores only a public
+key, and the client logs in with one HTTP request carrying a signature over
+the site's name and origin, the time and client metadata. A leaked database
+contains nothing to crack, and no third party takes part in a login.
+\knossos{} builds on SQRL, deriving every site key from one root secret and
+letting an offline rescue code take an account back from whoever holds its
+key; it adds request signing, a post-quantum hybrid of P-384 and ML-DSA-44,
+and key rotation. A hybrid login costs 2.6\,kB, about 4\,ms of signing in
+desktop browsers and 0.22\,ms of verification on one laptop core. We argue
+that the client belongs in the web browser, as WebAuthn's does.
 \end{abstract}
 
 \noindent\textbf{Keywords:} passwordless authentication; proof of
