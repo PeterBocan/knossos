@@ -79,8 +79,9 @@ cargo run --release -p knossos-core --features aws-lc --example bench
 
 cd examples/demo/e2e && npm install          # with the demo running
 node e2e.mjs                                 # installed Chrome
+BROWSER=moz-firefox node e2e.mjs             # installed Firefox, over WebDriver BiDi
 npx playwright-core install firefox webkit
-BROWSER=firefox node e2e.mjs
+BROWSER=firefox node e2e.mjs                 # Playwright's Firefox build
 BROWSER=webkit node e2e.mjs
 ```
 
@@ -103,7 +104,7 @@ whitepaper.
 | Login request with SDK metadata | 174 B | 206 B | 2626 B |
 | Verify on the server (AWS-LC for P-384) | 0.035 ms | 0.16 ms | 0.23 ms |
 | Sign in Chrome 158 | 0.2 / 0.4 ms | 2.8 / 3.2 ms | 3.5 / 4.4 ms |
-| Sign in Firefox 159 | under 1 / 1 ms | 3 / 4 ms | 4 / 9 ms |
+| Sign in Firefox 162 | under 1 / 1 ms | 3 / 4 ms | 4 / 9 ms |
 | Sign in WebKit 27.2 | under 1 / 1 ms | 3 / 4 ms | 4 / 8 ms |
 
 Enrolling a hybrid recovery key adds 1380 B to a registration; a recovery
@@ -119,6 +120,6 @@ start the demo with `--experimental-suites` to try them):
 | Login request with SDK metadata | 366 B | 494 B | 2914 B |
 | Verify on the server (pure Rust) | 0.047 ms | 0.10 ms | 0.16 ms |
 | Sign in Chrome 158 | 0.8 / 1.1 ms | 2.3 / 2.6 ms | 3.1 / 3.5 ms |
-| Sign in Firefox 159 | 4 / 6 ms | 11 / 14 ms | 12 / 16 ms |
+| Sign in Firefox 162 | 3 / 5 ms | 10 / 13 ms | 11 / 14 ms |
 | Sign in WebKit 27.2 | 2 / 4 ms | 4 / 6 ms | 5 / 9 ms |
-| Create the key in a browser, median | 45–119 ms | 145–474 ms | as `rsa3072` |
+| Create the key in a browser, median of 31 | 58–101 ms | 232–405 ms | as `rsa3072` |
