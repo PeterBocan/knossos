@@ -3,6 +3,7 @@
   "version": "0.1.0",
   "description": "Browser SDK for Knossos passwordless authentication",
   "private": true,
+  "license": "MIT OR Apache-2.0",
   "type": "module",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",

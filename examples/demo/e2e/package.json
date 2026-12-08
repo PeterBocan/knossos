@@ -1,6 +1,7 @@
 {
   "name": "knossos-demo-e2e",
   "private": true,
+  "license": "MIT OR Apache-2.0",
   "type": "module",
   "devDependencies": {
     "playwright-core": "^1.65.1"

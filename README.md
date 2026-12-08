@@ -107,3 +107,14 @@ whitepaper.
 Enrolling a hybrid recovery key adds 1380 B to a registration; a recovery
 request moving an account to the hybrid suite is about 8 kB. The WebAssembly
 module is 144 kB compressed.
+
+## Licence
+
+The code is licensed under either of [Apache License 2.0](LICENSE-APACHE) or
+[MIT](LICENSE-MIT), at your option. The whitepaper (`paper/`) and the
+specification and test vectors (`spec/`) are licensed under
+[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+
+Unless you state otherwise, any contribution you intentionally submit for
+inclusion in this work, as defined in the Apache-2.0 licence, is dual
+licensed as above, without any additional terms or conditions.

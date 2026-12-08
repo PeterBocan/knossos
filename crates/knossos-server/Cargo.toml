@@ -3,6 +3,7 @@ name = "knossos-server"
 description = "Knossos verifier pipeline, replay cache and HTTP integration"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
