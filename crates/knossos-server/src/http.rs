@@ -22,7 +22,9 @@ use knossos_core::{
 
 use crate::{
     replay::ReplayCache,
-    verifier::{Accepted, Freshness, Reason, Recovered, Rejection, Rotated, Verifier},
+    verifier::{
+        Accepted, Freshness, Reason, Recovered, Rejection, Rotated, RotationRecord, Verifier,
+    },
 };
 
 /// The form field that carries an envelope.
@@ -347,11 +349,11 @@ impl<S: ProofVerifier, const CHALLENGE: bool> FromRequest<S> for SignedRequest<C
 pub trait RotationVerifier: ProofVerifier {
     /// The stored public key and epoch for `key_id`, if an account has it.
     /// As for [`ProofVerifier::public_key`], return an already parsed key.
-    fn record(&self, key_id: KeyId) -> impl Future<Output = Option<(PublicKey, u32)>> + Send;
+    fn record(&self, key_id: KeyId) -> impl Future<Output = Option<RotationRecord>> + Send;
 }
 
 impl<T: RotationVerifier> RotationVerifier for Arc<T> {
-    fn record(&self, key_id: KeyId) -> impl Future<Output = Option<(PublicKey, u32)>> + Send {
+    fn record(&self, key_id: KeyId) -> impl Future<Output = Option<RotationRecord>> + Send {
         (**self).record(key_id)
     }
 }

@@ -8,7 +8,7 @@
 //! owner out for good.
 //!
 //! The secret behind recovery keys is a code the user writes down, in
-//! Crockford base32 with a check value. It is held in one of two ways:
+//! Crockford base32 with Reed-Solomon check characters. It is held in one of two ways:
 //!
 //! - **One code per account** (the browser prototype): a [`RescueCode`] of
 //!   16 bytes, 28 characters. The client derives the account's recovery key
@@ -43,7 +43,6 @@
 use alloc::string::String;
 
 use hmac::Mac as _;
-use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
@@ -61,15 +60,148 @@ use crate::{
 pub const RECOVERY_KEY_SALT: &[u8] = b"knossos/v1/recovery-key";
 /// Salt for deriving a recovery handle.
 pub const RECOVERY_HANDLE_SALT: &[u8] = b"knossos/v1/recovery-handle";
-/// Tag of a code's check value.
-pub const RESCUE_CODE_TAG: &[u8] = b"knossos/v1/rescue-code";
 /// Length of a per-account rescue code's secret.
 pub const RESCUE_CODE_LEN: usize = 16;
-/// Characters in a formatted rescue code, without separators: 16 bytes and
-/// a one-byte check value.
+/// Characters in a formatted rescue code, without separators: 16 bytes in
+/// 26 characters and two check characters.
 pub const RESCUE_CODE_CHARS: usize = 28;
 
 const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+
+// Codes are written in blocks of 28 Crockford base32 characters: 16 bytes
+// as 26 characters (the last two bits zero), then two check characters, a
+// Reed-Solomon code over GF(32). Any one or two wrong characters in a
+// block, including two swapped ones, change the check: the code has
+// distance 3 and a block is shorter than 31 symbols.
+
+const BLOCK_BYTES: usize = 16;
+const BLOCK_DATA: usize = 26;
+const BLOCK_CHARS: usize = 28;
+
+/// Multiplication in GF(32) with the primitive polynomial `x^5 + x^2 + 1`.
+fn gf32_mul(mut a: u8, mut b: u8) -> u8 {
+    let mut p = 0;
+    while b != 0 {
+        if b & 1 != 0 {
+            p ^= a;
+        }
+        b >>= 1;
+        a <<= 1;
+        if a & 0x20 != 0 {
+            a ^= 0x25;
+        }
+    }
+    p
+}
+
+/// The two check symbols of `data`: the remainder of `data(x) * x^2`
+/// divided by `(x - 2)(x - 4)`, coefficients highest first.
+fn rs_check(data: &[u8]) -> [u8; 2] {
+    let (a1, a2) = (2u8, 4u8);
+    let g1 = a1 ^ a2;
+    let g0 = gf32_mul(a1, a2);
+    let mut r = [0u8; 2];
+    for &d in data {
+        let f = d ^ r[0];
+        r[0] = r[1] ^ gf32_mul(f, g1);
+        r[1] = gf32_mul(f, g0);
+    }
+    r
+}
+
+/// The 28 symbols of one 16-byte block.
+fn encode_block(bytes: &[u8]) -> Zeroizing<[u8; BLOCK_CHARS]> {
+    let mut symbols = Zeroizing::new([0u8; BLOCK_CHARS]);
+    for (i, s) in symbols[..BLOCK_DATA].iter_mut().enumerate() {
+        let bit = 5 * i;
+        let hi = u16::from(bytes[bit / 8]) << 8;
+        let lo = u16::from(bytes.get(bit / 8 + 1).copied().unwrap_or(0));
+        // Five bits, so the cast cannot truncate.
+        #[allow(clippy::cast_possible_truncation)]
+        let v = (((hi | lo) >> (11 - (bit % 8))) & 0x1f) as u8;
+        *s = v;
+    }
+    let check = rs_check(&symbols[..BLOCK_DATA]);
+    symbols[BLOCK_DATA..].copy_from_slice(&check);
+    symbols
+}
+
+/// The 16 bytes of one block, after checking its check symbols and that
+/// its two padding bits are zero.
+fn decode_block(symbols: &[u8], out: &mut [u8]) -> Result<(), Error> {
+    if rs_check(&symbols[..BLOCK_DATA]) != symbols[BLOCK_DATA..BLOCK_CHARS] {
+        return Err(Error::InvalidRecovery);
+    }
+    // The last data symbol carries the final three bits and two zero bits.
+    if symbols[BLOCK_DATA - 1] & 0b11 != 0 {
+        return Err(Error::InvalidRecovery);
+    }
+    out.fill(0);
+    for (i, &v) in symbols[..BLOCK_DATA].iter().enumerate() {
+        let bit = 5 * i;
+        let shifted = u16::from(v) << (11 - (bit % 8));
+        let [hi, lo] = shifted.to_be_bytes();
+        out[bit / 8] |= hi;
+        if let Some(b) = out.get_mut(bit / 8 + 1) {
+            *b |= lo;
+        }
+    }
+    Ok(())
+}
+
+/// Writes `secret` (a multiple of 16 bytes) as blocks of 28 characters, in
+/// groups of four joined by `-`.
+fn encode_code(secret: &[u8]) -> Zeroizing<String> {
+    let blocks = secret.len() / BLOCK_BYTES;
+    let chars = blocks * BLOCK_CHARS;
+    let mut out = Zeroizing::new(String::with_capacity(chars + chars / 4));
+    for (b, chunk) in secret.chunks(BLOCK_BYTES).enumerate() {
+        let symbols = encode_block(chunk);
+        for (i, &v) in symbols.iter().enumerate() {
+            let n = b * BLOCK_CHARS + i;
+            if n > 0 && n.is_multiple_of(4) {
+                out.push('-');
+            }
+            out.push(char::from(ALPHABET[usize::from(v)]));
+        }
+    }
+    out
+}
+
+/// Reads a code written by hand into `out` (a multiple of 16 bytes): case
+/// is ignored, `-` and white space are skipped, and `O`, `I` and `L` read
+/// as `0`, `1` and `1`.
+fn parse_code(code: &str, out: &mut [u8]) -> Result<(), Error> {
+    let chars = out.len() / BLOCK_BYTES * BLOCK_CHARS;
+    let mut symbols = Zeroizing::new(alloc::vec::Vec::with_capacity(chars));
+    for c in code.chars() {
+        if c == '-' || c.is_whitespace() {
+            continue;
+        }
+        let c = match c.to_ascii_uppercase() {
+            'O' => '0',
+            'I' | 'L' => '1',
+            other => other,
+        };
+        let v = ALPHABET
+            .iter()
+            .position(|&a| char::from(a) == c)
+            .ok_or(Error::InvalidRecovery)?;
+        if symbols.len() == chars {
+            return Err(Error::InvalidRecovery);
+        }
+        // An index into a 32-entry alphabet.
+        #[allow(clippy::cast_possible_truncation)]
+        symbols.push(v as u8);
+    }
+    if symbols.len() != chars {
+        return Err(Error::InvalidRecovery);
+    }
+    for (block, chunk) in symbols.chunks(BLOCK_CHARS).zip(out.chunks_mut(BLOCK_BYTES)) {
+        decode_block(block, chunk)?;
+    }
+    Ok(())
+}
 
 /// HKDF-SHA-512 with one output block: `L <= 64`.
 fn hkdf<const L: usize>(salt: &[u8], ikm: &[u8], info: &[&[u8]]) -> Zeroizing<[u8; L]> {
@@ -144,102 +276,8 @@ pub fn recovery_handle_from(
     )
 }
 
-/// The check value of a code: `SHA-256(RESCUE_CODE_TAG || 0x00 || secret)`,
-/// truncated.
-fn check_value(secret: &[u8], out: &mut [u8]) {
-    let mut h = Sha256::new();
-    h.update(RESCUE_CODE_TAG);
-    h.update([0u8]);
-    h.update(secret);
-    let digest = h.finalize();
-    out.copy_from_slice(&digest[..out.len()]);
-}
-
-/// Writes `raw` in Crockford base32, most significant bit first, in groups
-/// of four joined by `-`, zero-padding the last character.
-fn encode_base32(raw: &[u8]) -> Zeroizing<String> {
-    let chars = (raw.len() * 8).div_ceil(5);
-    let mut out = Zeroizing::new(String::with_capacity(chars + chars / 4));
-    for i in 0..chars {
-        if i > 0 && i % 4 == 0 {
-            out.push('-');
-        }
-        let bit = 5 * i;
-        let byte = bit / 8;
-        let hi = u16::from(raw[byte]) << 8;
-        let lo = u16::from(raw.get(byte + 1).copied().unwrap_or(0));
-        let v = ((hi | lo) >> (11 - (bit % 8))) & 0x1f;
-        out.push(char::from(ALPHABET[usize::from(v)]));
-    }
-    out
-}
-
-/// Reads a code written by hand into `raw`, which must be filled exactly:
-/// case is ignored, `-` and white space are skipped, and `O`, `I` and `L`
-/// read as `0`, `1` and `1`. Padding bits must be zero.
-fn parse_base32(code: &str, raw: &mut [u8]) -> Result<(), Error> {
-    let chars = (raw.len() * 8).div_ceil(5);
-    let mut n = 0usize;
-    for c in code.chars() {
-        if c == '-' || c.is_whitespace() {
-            continue;
-        }
-        let c = match c.to_ascii_uppercase() {
-            'O' => '0',
-            'I' | 'L' => '1',
-            other => other,
-        };
-        let v = ALPHABET
-            .iter()
-            .position(|&a| char::from(a) == c)
-            .ok_or(Error::InvalidRecovery)?;
-        if n >= chars {
-            return Err(Error::InvalidRecovery);
-        }
-        let bit = 5 * n;
-        // v < 32, so it fits in 5 bits.
-        let v = u16::try_from(v).unwrap_or(0) << (11 - (bit % 8));
-        let [hi, lo] = v.to_be_bytes();
-        raw[bit / 8] |= hi;
-        if lo != 0 {
-            match raw.get_mut(bit / 8 + 1) {
-                Some(b) => *b |= lo,
-                None => return Err(Error::InvalidRecovery),
-            }
-        }
-        n += 1;
-    }
-    if n == chars {
-        Ok(())
-    } else {
-        Err(Error::InvalidRecovery)
-    }
-}
-
-/// `secret || check` with a `C`-byte check value, as written down.
-fn encode_code<const N: usize, const C: usize>(secret: &[u8; N]) -> Zeroizing<String> {
-    let mut raw = Zeroizing::new([[0u8; N].as_slice(), [0u8; C].as_slice()].concat());
-    raw[..N].copy_from_slice(secret);
-    let (body, check) = raw.split_at_mut(N);
-    check_value(body, check);
-    encode_base32(&raw)
-}
-
-fn parse_code<const N: usize, const C: usize>(code: &str) -> Result<Zeroizing<[u8; N]>, Error> {
-    let mut raw = Zeroizing::new([[0u8; N].as_slice(), [0u8; C].as_slice()].concat());
-    parse_base32(code, &mut raw)?;
-    let mut want = [0u8; C];
-    check_value(&raw[..N], &mut want);
-    if want != raw[N..] {
-        return Err(Error::InvalidRecovery);
-    }
-    let mut secret = Zeroizing::new([0u8; N]);
-    secret.copy_from_slice(&raw[..N]);
-    Ok(secret)
-}
-
 /// One account's rescue code: 16 bytes the user writes down, as 28
-/// characters with a one-byte check value. Erased when dropped.
+/// characters with two check characters. Erased when dropped.
 pub struct RescueCode([u8; RESCUE_CODE_LEN]);
 
 impl RescueCode {
@@ -268,25 +306,25 @@ impl RescueCode {
         &self.0
     }
 
-    /// The code as the user writes it: the 16 bytes and one check byte in
-    /// Crockford base32, 28 characters in seven groups of four. The last
-    /// character carries four zero bits.
+    /// The code as the user writes it: 28 Crockford base32 characters in
+    /// seven groups of four.
     #[must_use]
     pub fn encode(&self) -> Zeroizing<String> {
-        encode_code::<RESCUE_CODE_LEN, 1>(&self.0)
+        encode_code(&self.0)
     }
 
     /// Parses a code written by hand: case is ignored, `-` and white space
-    /// are skipped, and `O`, `I` and `L` read as `0`, `1` and `1`. The check
-    /// byte catches all but one in 256 typing errors.
+    /// are skipped, and `O`, `I` and `L` read as `0`, `1` and `1`. Any one or
+    /// two wrong characters, including a swapped pair, are caught.
     ///
     /// # Errors
     ///
     /// [`Error::InvalidRecovery`] for a wrong length, an unknown character,
-    /// non-zero padding bits or a wrong check value.
+    /// non-zero padding bits or a wrong check.
     pub fn parse(code: &str) -> Result<Self, Error> {
-        let secret = parse_code::<RESCUE_CODE_LEN, 1>(code)?;
-        Ok(Self(*secret))
+        let mut code_bytes = Self([0u8; RESCUE_CODE_LEN]);
+        parse_code(code, &mut code_bytes.0)?;
+        Ok(code_bytes)
     }
 
     /// The account's recovery key, derived from the code itself.
@@ -317,13 +355,13 @@ impl Drop for RescueCode {
 /// Length of a person's identity code.
 #[cfg(feature = "identity-lock")]
 pub const IDENTITY_CODE_LEN: usize = 32;
-/// Characters in a formatted identity code, without separators: 32 bytes
-/// and a three-byte check value.
+/// Characters in a formatted identity code, without separators: two
+/// blocks of 28.
 #[cfg(feature = "identity-lock")]
 pub const IDENTITY_CODE_CHARS: usize = 56;
 
 /// A person's code for a root-secret client: 32 bytes the user writes down,
-/// as 56 characters with a three-byte check value. It derives the root
+/// as 56 characters, two blocks of 28 with two check characters each. It derives the root
 /// secret and the identity lock, so every key of the person rests on it,
 /// which is why it is twice the length of a [`RescueCode`]. Erased when
 /// dropped.
@@ -355,7 +393,7 @@ impl IdentityCode {
     /// four.
     #[must_use]
     pub fn encode(&self) -> Zeroizing<String> {
-        encode_code::<IDENTITY_CODE_LEN, 3>(&self.0)
+        encode_code(&self.0)
     }
 
     /// Parses a code written by hand, as [`RescueCode::parse`].
@@ -364,8 +402,9 @@ impl IdentityCode {
     ///
     /// [`Error::InvalidRecovery`] if it is mistyped.
     pub fn parse(code: &str) -> Result<Self, Error> {
-        let secret = parse_code::<IDENTITY_CODE_LEN, 3>(code)?;
-        Ok(Self(*secret))
+        let mut code_bytes = Self([0u8; IDENTITY_CODE_LEN]);
+        parse_code(code, &mut code_bytes.0)?;
+        Ok(code_bytes)
     }
 
     /// The root secret, so the code also restores every account on a new
@@ -548,11 +587,14 @@ mod lock {
     }
 
     fn x_of(scalar: &SigningKey, point: &VerifyingKey) -> Zeroizing<[u8; 48]> {
-        let shared = (ProjectivePoint::from(*point.as_affine())
+        let mut shared = (ProjectivePoint::from(*point.as_affine())
             * scalar.as_nonzero_scalar().as_ref())
         .to_affine();
         let mut x = Zeroizing::new([0u8; 48]);
-        x.copy_from_slice(&shared.x());
+        let mut coordinate = shared.x();
+        x.copy_from_slice(&coordinate);
+        coordinate.zeroize();
+        shared.zeroize();
         x
     }
 

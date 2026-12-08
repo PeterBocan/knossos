@@ -62,6 +62,7 @@ arguments are informal. Do not use it to protect real accounts.}}
 \end{center}
 
 \section{Motivation}
+\label{sec:motivation}
 
 \paragraph{Passwords leak.} A password is a low-entropy secret that the user
 sends to the site at every login and that the site keeps a verifier for.
@@ -137,13 +138,15 @@ Identity provider & account link & little; an IdP breach reaches every site & ev
 \addlinespace
 Passkeys & public key & nothing & none, or a sync provider & no & verified by the authenticator & sync provider, or one per device \\
 \addlinespace
-\knossos{} design & public key & nothing & none in login; a sync provider if the root is synchronised & no & up to the client & the rescue code restores the root and recovers accounts \\
+\knossos{} design & public key & nothing & none in login; a sync provider if the root is synchronised & no\textsuperscript{b} & up to the client & the rescue code restores the root and recovers accounts \\
 \addlinespace
-\knossos{} prototype & public key & nothing & none & no\textsuperscript{a} & none & a rescue code per account moves it to another browser \\
+\knossos{} prototype & public key & nothing & none & no\textsuperscript{a,b} & none & a rescue code per account moves it to another browser \\
 \bottomrule
 \end{tabularx}
 \par\smallskip
 \raggedright\footnotesize\textsuperscript{a}\,While the site's own script is honest.
+\textsuperscript{b}\,For login; a rescue or identity code, typed by the user, is
+phishable (Section~\ref{sec:security}).
 \caption{What each approach exposes. The full \knossos{} design needs a
 trusted client to hold the root secret (Section~\ref{sec:modes}); the
 prototype keeps one key per site in the browser instead.}
@@ -235,7 +238,9 @@ the site's time so that a client with a wrong clock can retry once. Refusals
 made after a proof verifies, such as a key, persona tag, recovery key or
 recovery handle that is already in use, or a rotation that is already
 pending, use other answers
-(\texttt{409}), which only the key's holder can provoke.
+(\texttt{409}). A refusal for a key or a rotation can be provoked only by
+the key's holder; one for a recovery key, handle or persona tag by anyone
+who knows that value, since enrolment proves possession of $X$ alone.
 
 \subsection{Two ways to hold keys}
 \label{sec:modes}
@@ -317,8 +322,8 @@ Every registration brings a new key, so nothing but a rate limit bounds them.
   \draw[gray] (0,-0.3) -- (0,-9.3);
   \draw[gray] (8.4,-0.3) -- (8.4,-9.3);
   % Registration.
-  \node[anchor=west, font=\small\bfseries] at (-3.0,-0.6) {Registration};
-  \node[align=right, anchor=east] at (-0.2,-1.55) {create $(x, X)$\\optional: rescue\\code; $R$, $h$ from it\\$\pi \gets \mathrm{Sign}_x(M)$};
+  \node[anchor=west, font=\small\bfseries] at (-3.0,-0.35) {Registration};
+  \node[align=right, anchor=east] at (-0.2,-1.65) {create $(x, X)$\\optional: rescue\\code; $R$, $h$ from it\\$\pi \gets \mathrm{Sign}_x(M)$};
   \draw[->, thick] (0,-2.5) -- node[above]{register proof, $X$ [, recovery block]} (8.4,-2.5);
   \node[align=left, anchor=west] at (8.6,-3.2) {1. pre-checks pass\\2. $\pi$ verifies under the\\\phantom{2. }$X$ that came with it\\3. $X$ well-formed; nonce,\\\phantom{3. }$X$, $R$, $h$ and persona\\\phantom{3. }tag not in use\\4. store $X$, suite, $\mathit{kid}$,\\\phantom{4. }$e = 0$ [, block]};
   \draw[<-, thick] (0,-4.2) -- node[above]{session, \texttt{401} or \texttt{409}} (8.4,-4.2);
@@ -433,7 +438,7 @@ scheduled.
   \draw[<-, thick] (0,-1.9) -- node[above]{scheduled: next key's identifier, delay} (8.4,-1.9);
   \fill[gray!15] (0.05,-2.3) rectangle (8.35,-5.0);
   \node[align=center] at (4.2,-2.85) {cooling-off period: $x$ still logs in, $x'$ does not;\\the site shows the pending rotation};
-  \draw[->, dashed] (0,-3.9) -- node[above]{or: recovery with the rescue code (Fig.~\ref{fig:recovery})} (8.4,-3.9);
+  \draw[->, dashed] (0,-3.9) -- node[above]{or: recovery with the code (Fig.~\ref{fig:recovery})} (8.4,-3.9);
   \draw[->, dashed] (0,-4.7) -- node[above]{or: cancel, signed by $x$} (8.4,-4.7);
   \draw[gray, dashed] (-1.6,-5.0) -- (8.4,-5.0);
   \node[anchor=east, font=\footnotesize] at (-1.6,-5.0) {period ends};
@@ -442,20 +447,21 @@ scheduled.
   \draw[->, thick] (0,-6.9) -- node[above]{login with $x'$} (8.4,-6.9);
 \end{tikzpicture}
 \caption{Rotation with a cooling-off period. Until it ends, the current key
-can cancel the rotation, and a recovery with the rescue code overrides it at
+can cancel the rotation, and a recovery with the account's code overrides it at
 any time. A rotation never changes the recovery key.}
 \label{fig:rotation}
 \end{figure}
 
-\paragraph{Recovery} takes an account back with its rescue code, on any
+\paragraph{Recovery} takes an account back with its code (a rescue code, or
+an identity code with a root-secret client), on any
 device, for example after injected script rotated it to a key of its own and
 nobody cancelled in time (Figure~\ref{fig:recovery}).
 \begin{enumerate}
   \item The client computes the account's \emph{recovery handle} from the
-  rescue code and asks the site for the record's epoch and any recovery data
+  code and asks the site for the record's epoch and any recovery data
   stored with it.
   \item It derives $r$ from the code (and that data), creates a new key pair
-  $(x', X')$ and a new rescue code, shows the new code, and sends one
+  $(x', X')$ and a new code, shows the new code, and sends one
   request: a recover proof by $r$ naming $X'$, the next epoch and the new
   recovery block, a proof by $x'$ bound to it, $X'$, and the new block.
   \item The site finds the record by the recovery key's identifier, verifies
@@ -466,7 +472,7 @@ nobody cancelled in time (Figure~\ref{fig:recovery}).
   lost, the user keeps both until signing in shows which applies.
 \end{enumerate}
 
-\begin{figure}[!tb]
+\begin{figure}[!htb]
 \centering
 \begin{tikzpicture}[>=Stealth, every node/.style={font=\small}]
   \node at (0,0) {\textbf{Client}};
@@ -483,7 +489,7 @@ nobody cancelled in time (Figure~\ref{fig:recovery}).
   \draw[<-, thick] (0,-6.7) -- node[above]{session, \texttt{Knossos-Key-Id}} (8.0,-6.7);
   \node[align=right, anchor=east] at (-0.2,-6.7) {new code confirmed};
 \end{tikzpicture}
-\caption{Recovery with a rescue code, on any device. The recovery key $r$
+\caption{Recovery with a code, on any device. The recovery key $r$
 replaces the account's key and itself at once, with no cooling-off period;
 the old key stops working wherever it is.}
 \label{fig:recovery}
@@ -639,7 +645,7 @@ while the old one is still trusted.
 \toprule
 Byte & Suite & $|X|$ & $|\pi|$ & Signature \\
 \midrule
-\texttt{0x01} & \texttt{ed25519} & 32 & 64 & Ed25519 $R \cat S$, strict verification \\
+\texttt{0x01} & \texttt{ed25519} & 32 & 64 & Ed25519 $\bar R \cat S$, strict verification \\
 \texttt{0x02} & \texttt{p384} & 49 & 96 & ECDSA P-384/SHA-384, $r \cat s$, $s \le n/2$ \\
 \texttt{0x03} & \texttt{p384-mldsa44} & 1361 & 2516 & ECDSA P-384 $\cat$ ML-DSA-44, both verify \\
 \bottomrule
@@ -651,10 +657,11 @@ Byte & Suite & $|X|$ & $|\pi|$ & Signature \\
 \paragraph{Ed25519.} An Ed25519 signature~\cite{rfc8032} is a Schnorr
 signature~\cite{schnorr}: the Fiat--Shamir transform~\cite{fiatshamir} of a
 proof of knowledge of the discrete logarithm of $X$ to base $B$, with $M$
-bound into the challenge $h = \mathrm{SHA\text{-}512}(R \cat X \cat M)$. Using
+bound into the challenge $\lambda = \mathrm{SHA\text{-}512}(\bar R \cat X \cat M)$, where
+$\bar R$ is the signature's commitment point. Using
 the standard encoding lets audited libraries and platform keystores produce
 it. Verification is strict~\cite{taming}: canonical $S < \ell$, canonical
-encodings of $R$ and $X$, neither of small order, the cofactorless equation,
+encodings of $\bar R$ and $X$, neither of small order, the cofactorless equation,
 and a prime-order check on $X$ at registration.
 
 \paragraph{ECDSA P-384.} A curve the advisory does not ask operators to
@@ -755,15 +762,15 @@ $\mathrm{env}_R \cat \mathrm{env}_{\mathrm{next}} \cat X' \cat
 \[ c_R = \str{knossos/v1/recovery} \cat \mathtt{0x01} \cat \suite' \cat X' \cat \mathrm{u32}(e+1) \cat \mathit{block}', \]
 and the next key signs $\str{knossos/v1/recovery} \cat \mathtt{0x02} \cat
 \mathit{kid}_R \cat \nu_R$, as in rotation. The site finds the record by
-$\mathit{kid}_R$, computes $e+1$ itself, refuses an $R'$ equal to $R$ or
-$X'$, and applies the recovery at once.
+$\mathit{kid}_R$, computes $e+1$ itself, refuses an $X'$ equal to $R$ and
+an $R'$ equal to $R$ or $X'$, and applies the recovery at once.
 
 \paragraph{Codes.} A rescue code $u$, for one account, is 16 random bytes
-written as 28 characters of base32 with a check byte, which catches all but
-one in 256 typing errors before anything is sent. An identity code, for a
-person, is 32 bytes and 56 characters with a three-byte check: the root and
-every key of the person rest on it, so it matches the 256-bit strength of
-the rest of the design. From input keying material $\mathit{ikm}$
+written as 28 characters of base32: 26 for the bytes and two Reed--Solomon
+check characters, so any one or two wrong characters, including a swapped
+pair, are caught before anything is sent. An identity code, for a person,
+is 32 bytes in two such blocks, 56 characters: the root and every key of the
+person rest on it, so it is as long as the 32-byte root it derives. From input keying material $\mathit{ikm}$
 and $\mathit{ikm}_h$, the recovery key pair is the suite's key pair from the
 seed
 \begin{align*}
@@ -779,30 +786,31 @@ browser recovering on a new device may not know, and the data is empty.
 Figure~\ref{fig:codes} shows both ways.
 
 \paragraph{Identity lock.} A root-secret client uses the person's identity
-code $u$, which derives the root $k$, a key pair of P-384 ($d$, $D = [d]G$) and of
+code $u$, which derives the root $k$, a key pair of P-384 ($l$, $L = [l]G$) and of
 ML-KEM-768~\cite{fips203} ($\mathit{dk}$, $\mathit{ek}$), and a handle key
-$\eta$. The everyday client keeps $k$ and the \emph{lock} $(D,
+$\eta$. The everyday client keeps $k$ and the \emph{lock} $(L,
 \mathit{ek}, \eta)$, never $u$. To enrol at a site it encapsulates to the
-lock with fresh randomness: $E = [e]G$, $(c, K) =
+lock with fresh randomness: $W = [w]G$, $(C, \kappa) =
 \mathrm{ML\text{-}KEM.Encaps}(\mathit{ek})$, and
 \begin{align*}
-\sigma = \mathrm{SHA\text{-}512}(&\str{knossos/v1/identity-lock} \cat \mathtt{0x00} \cat K \cat x([e]D)\\
-&\cat E \cat D \cat c \cat \mathit{ek})[0{:}32],
+\sigma = \mathrm{SHA\text{-}512}(&\str{knossos/v1/identity-lock} \cat \mathtt{0x00} \cat \kappa \cat x([w]L)\\
+&\cat W \cat L \cat C \cat \mathit{ek})[0{:}32],
 \end{align*}
 then uses $\mathit{ikm} = \sigma$, $\mathit{ikm}_h = \eta$ and
-$\mathit{data} = E \cat c$ (1137 bytes), and erases $e$, $K$, $\sigma$ and
-the recovery key's private half. Only the rescue code can compute $\sigma$
-again from the data, by $x([d]E)$ and $\mathrm{ML\text{-}KEM.Decaps}(\mathit{dk},
-c)$. This is SQRL's identity lock, in which the client uses Diffie--Hellman
+$\mathit{data} = W \cat C$ (1137 bytes), and erases $w$, $\kappa$, $\sigma$ and
+the recovery key's private half. Only the identity code can compute $\sigma$
+again from the data, by $x([l]W)$ and $\mathrm{ML\text{-}KEM.Decaps}(\mathit{dk},
+C)$. This is SQRL's identity lock, in which the client uses Diffie--Hellman
 to make a per-site unlock key without holding the unlock secret, with a
 hybrid KEM in place of the elliptic-curve exchange. The combiner hashes both
-shared secrets with both ciphertexts and both public keys, so the recovery
-key stays secret if either P-384 or ML-KEM-768 does, without relying on
-properties particular to either. SQRL's rescue code is about 80 bits behind
-a memory-hard key-derivation function; \knossos's codes are 128 or 256 bits
-and are not stretched.
+shared secrets with both ciphertexts and both public keys; modelling the
+hash as a random oracle, such a combiner is secure if either component
+is~\cite{ghp,xwing}, so the recovery key stays secret if either P-384 or
+ML-KEM-768 does. SQRL's rescue code is about 80 bits behind a memory-hard
+key-derivation function; \knossos's codes are 128 or 256 bits and are not
+stretched.
 
-\begin{figure}[!tb]
+\begin{figure}[!htb]
 \centering
 \begin{tikzpicture}[>=Stealth, every node/.style={font=\small},
   box/.style={draw, rounded corners=2pt, align=center, inner sep=4pt},
@@ -816,14 +824,15 @@ and are not stretched.
   % Identity lock.
   \node[box] (u) at (-5.4,-1.2) {identity code $u$,\\one per person:\\32 bytes, 56 characters};
   \node[box] (k) at (0,-0.1) {root $k$: site keys};
-  \node[box] (lock) at (0,-1.3) {identity lock\\$D$, $\mathit{ek}$, handle key $\eta$};
-  \node[box] (enr) at (0,-2.85) {enrolment: fresh $e$,\\Encaps $\to \sigma \to (r, R)$,\\then erased};
-  \node[box] (blk) at (5.4,-1.3) {block: $\suite_R$, $R$, $h$,\\$\mathit{data} = E \cat c$\\(1137 B; 2517 B in all)};
+  \node[box] (lock) at (0,-1.3) {identity lock\\$L$, $\mathit{ek}$, handle key $\eta$};
+  \node[box] (enr) at (0,-2.85) {enrolment: fresh $w$,\\Encaps $\to \sigma \to (r, R)$,\\then erased};
+  \node[box] (blk) at (5.4,-1.3) {block: $\suite_R$, $R$, $h$,\\$\mathit{data} = W \cat C$\\(1137 B; 2517 B in all)};
   \draw[->] (u.north east) -- node[lbl, fill=white, inner sep=1pt]{HKDF} (k.west);
   \draw[->] (u.east) -- node[lbl, fill=white, inner sep=1pt]{HKDF} (lock.west);
   \draw[->] (lock) -- (enr);
   \draw[->] (enr.east) -- node[lbl, fill=white, inner sep=1pt]{$R$, $h$, $\mathit{data}$} (blk.south west);
-  \draw[->, dashed] (blk.south) to[out=-90, in=-90, looseness=0.55] node[lbl, fill=white, inner sep=1pt, pos=0.5]{recovery only: $u$ and $\mathit{data}$ give $\sigma$, then $r$} (u.south);
+  \draw[->, dashed] (blk.south) .. controls (5.4,-4.1) and (-5.4,-4.1) .. (u.south);
+  \node[lbl, fill=white, inner sep=1pt] at (0,-3.95) {recovery only: $u$ and $\mathit{data}$ give $\sigma$, then $r$};
   % Prototype.
   \node[box] (u2) at (-5.4,-5.8) {rescue code $u$,\\one per account:\\16 bytes, 28 characters};
   \node[box] (pg) at (0,-5.8) {page script: $(r, R)$\\and $h$ from $u$;\\shown, then erased};
@@ -856,7 +865,8 @@ machine-checked proof.
 may read the site's database, may run phishing sites and colluding sites,
 may replay and modify any request, and may inject script into a page of the
 site for a limited time. The client platform's random number generator and
-the client code are trusted, and a rescue code is kept offline. In the
+the client code are trusted, and codes are kept offline and typed only into
+the client. In the
 prototype the client code is the JavaScript the site delivers, so injection
 is in scope, but the prototype defends against it only with the cooling-off
 period and the rescue code; the limitations below say what that leaves.
@@ -913,7 +923,7 @@ requests avoid bearer tokens for the actions that warrant it.
 transcript naming the next key, the next epoch and the next recovery block,
 so the unforgeability argument covers it, and the account's own key can
 neither sign it nor change $R$. Recovery has no cooling-off period, which
-makes the rescue code the account's strongest credential: whoever holds it
+makes the code the account's strongest credential: whoever holds it
 can take the account at once, so it must stay offline. The recovery key's
 private half exists only while it is enrolled and while it is used. In the
 prototype the page's script derives it from the code at registration and at
@@ -928,7 +938,7 @@ handle lookup tells only someone who holds the code, or with an identity lock
 the lock, that the account exists; it is unauthenticated, so sites should
 rate-limit it. A rescue code's 128 bits resist classical search, and give
 about 64 bits against Grover's algorithm for one account; the identity code,
-on which every key of a person rests, has 256.
+on which every key of a person rests, has 256, as many as the root.
 
 \paragraph{Phishing resistance.} A look-alike site cannot obtain a proof the
 real site accepts. With a root-secret client, $\mathit{rp}$ enters both the
@@ -937,7 +947,12 @@ over a different $\mathit{rp}$. In the prototype the browser's origin
 isolation keeps the key from the look-alike entirely, but only while the
 site's own script is honest. In both, the site's origin check
 (Section~\ref{sec:transcript}) refuses proofs made for another scheme or
-port of the same host.
+port of the same host. This covers proofs, not codes. A rescue or identity
+code is a bearer secret the user types, bound to no origin: a look-alike
+site that persuades the user to type it in can recover the account at once,
+and an identity code gives it every account. The code must therefore be
+typed only into the client's own interface, never into a web page, which
+the prototype, whose client is the page, cannot ensure.
 
 \paragraph{Unlinkability.} At the protocol layer: with a root-secret client,
 site seeds are HKDF outputs under $k$; treating HKDF as a
@@ -952,12 +967,12 @@ link them.
 
 \paragraph{Enumeration.} Every failed proof check gets the same answer, and
 an unknown $\mathit{kid}$ costs a dummy verification after the same
-pre-checks (Section~\ref{sec:fresh}). A timing difference remains: in a
-single run of our benchmark, pure-Rust verification rejected a known P-384 or
-hybrid key 4--7\,\textmu s (about 1\%) more slowly than an unknown one, and
-Ed25519 showed no difference. We did not test the AWS-LC path or whether the
-difference can be seen over a network. Exploiting it requires already
-knowing $X$, from which $\mathit{kid}$ is computed.
+pre-checks (Section~\ref{sec:fresh}). In our benchmark, which compares the
+two paths directly, rejecting a bad proof under a registered key and a proof
+for an unregistered key took the same time to within 1\% for every suite,
+with pure-Rust verification. We did not test the AWS-LC path, or whether a
+difference that small can be seen over a network; exploiting one would
+require already knowing $X$, from which $\mathit{kid}$ is computed.
 
 \paragraph{Elliptic curves falling.} A quantum computer running Shor's
 algorithm~\cite{shor}, or a classical advance, which the 2026 advisory may or
@@ -968,7 +983,7 @@ observed a registration or rotation. Records must therefore move to suite
 \texttt{0x03} before such an attacker exists. Afterwards the old key no
 longer identifies its owner: the attacker can log in, and either side can
 cancel the other's rotations. An account that enrolled a hybrid recovery key
-can still be taken back with its rescue code, at once and for good; one
+can still be taken back with its code, at once and for good; one
 without needs a channel outside the protocol. Past proofs gain an attacker nothing. Once elliptic curves fall, a
 hybrid record rests on ML-DSA-44 alone, and so on a young implementation
 (Section~\ref{sec:impl}); conversely, an ML-DSA flaw alone does not break the
@@ -986,13 +1001,14 @@ hybrid.
   (Section~\ref{sec:impl}) it can unseal that half and keep it, and once
   elliptic curves fall that half is the whole key. Requiring user presence,
   as passkeys do, would close this.
-  \item \emph{Stolen root or rescue code.} A thief of a root secret holds
-  every key derived from it, but the owner can recover each account that has
-  a recovery key with the rescue code, moving it to keys under a new code and
-  root. A thief of the rescue code, by contrast, can take every such account
-  at once, and nothing in the protocol recovers from that. Synchronising the
-  root between devices remains out of scope: a rescue code is a backup of
-  last resort, not a way to use one identity on several devices. A service
+  \item \emph{Stolen root or code.} A thief of a root secret holds every key
+  derived from it, but the owner can recover each account that has a
+  recovery key with the identity code, moving it to keys under a new code and
+  root. A thief of the identity code, by contrast, can take every such
+  account at once, a thief of a rescue code one account, and nothing in the
+  protocol recovers from that; a code is phishable, as above. Synchronising
+  the root between devices remains out of scope: a code is a backup of last
+  resort, not a way to use one identity on several devices. A service
   that synchronised it would be a party to trust for custody, though not for
   logins.
   \item \emph{One account per person.} The persona tag binds honest clients
@@ -1009,6 +1025,16 @@ hybrid.
   \item \emph{Pre-computation.} In timestamp mode, brief use of the key lets
   an attacker pre-compute proofs for future timestamps; challenge mode limits
   this to a challenge's lifetime.
+  \item \emph{Recovery only from registration.} A recovery key can be
+  enrolled only at registration, or replaced by a recovery; an existing
+  account cannot add one, since its own key, which may be stolen, would have
+  to authorise it.
+  \item \emph{Recovery and the persona tag.} The prototype keeps its persona
+  tag per browser, so a browser that recovers an account adopts the tag the
+  site holds for it; a client that did not would present a second persona.
+  \item \emph{Site identity.} $\mathit{rp}$ is the full host name, so
+  \texttt{www.example.com} and \texttt{example.com} are different sites; the
+  specification leaves open whether to use the registrable domain instead.
   \item \emph{Denial of service.} Registration, rotation and recovery bring
   fresh key identifiers, which per-key replay quotas do not bound, so they
   must be rate-limited; a replay cache that fills up fails closed and blocks every
@@ -1052,7 +1078,7 @@ each signature before it is sent. Request sizes include the SDK's metadata
 for the origin \texttt{http://localhost:8080}. Table~\ref{tab:eval} gives the
 results.
 
-\begin{table}[!tb]
+\begin{table}[!htb]
 \centering
 \begin{tabular}{@{}lrrr@{}}
 \toprule
@@ -1092,8 +1118,9 @@ check in Chrome (3.5 against 0.2\,ms) and cuts verification throughput from
 28\,000 to 4\,400 per second per core. Most of the extra time in
 verification and in browsers is P-384; in native signing, ML-DSA takes two
 thirds. Neither suite with P-384 meets the goal of 10\,000 verifications per
-second per core, and no P-384 library we measured does (AWS-LC about 5\,800,
-\texttt{ring} about 1\,600, pure Rust about 1\,400).
+second per core, and neither P-384 implementation we measured does
+(AWS-LC about 5\,800, the pure-Rust \texttt{p384} about 1\,400; both with
+the repository's benchmark).
 
 \begin{table}[!tb]
 \centering
@@ -1217,14 +1244,14 @@ passkeys for portability, and the trade has a price.
 \begin{itemize}
   \item A derivable root must be exportable, for backup and for new devices,
   so it cannot be bound to hardware as a passkey can. Malware that reads it
-  holds every account until the owner recovers them with the rescue code,
+  holds every account until the owner recovers them with the identity code,
   which is why the code stays offline (Section~\ref{sec:recovery}).
   \item If the browser synchronises the root between devices, its sync
   service becomes a party to trust for custody, as for passkeys and for a
   password manager's vault, and a single valuable target. It should hold the
   root end-to-end encrypted, and synchronisation should be the user's choice,
-  with the rescue code as the written-down alternative. A browser could also
-  show the rescue code in its own interface, out of page script's reach,
+  with the identity code as the written-down alternative. A browser could
+  also show the identity code in its own interface, out of page script's reach,
   which the prototype cannot.
   \item A login API gives every site a stable identifier, the key
   identifier, that survives clearing cookies. Clearing a site's data should
@@ -1249,13 +1276,13 @@ decades of proposals to replace passwords and find none that dominates them
 on every axis; \knossos{} gives up deployability benefits that passwords
 have, such as working with no client software. Federated login (OAuth~2.0~\cite{rfc6749}
 and OpenID Connect~\cite{oidc}) removes per-site passwords by trusting an
-identity provider, with the costs of Section~1. Password managers have their
+identity provider, with the costs of Section~\ref{sec:motivation}. Password managers have their
 own attack surface, notably autofill and vault design~\cite{silver,li}.
 Augmented PAKEs such as OPAQUE~\cite{opaque} keep the password but never
 reveal it to the server.
 
 \paragraph{Per-site keys from one root.} The closest prior design is
-SQRL~\cite{sqrl}, compared in Section~1: the client derives a per-site
+SQRL~\cite{sqrl}, compared in Section~\ref{sec:motivation}: the client derives a per-site
 Ed25519 key from one master key by a keyed hash of the domain, the site
 stores only the public key, and an identity lock, unlocked by a rescue code
 kept offline, lets the user replace a compromised identity. \knossos{}
@@ -1316,7 +1343,7 @@ the protocol, an external audit, and measurements on phones.
 \bibitem{csrb} Cyber Safety Review Board. \emph{Review of the Summer 2023 Microsoft Exchange Online Intrusion}. 20 March 2024. \url{https://www.cisa.gov/sites/default/files/2024-04/CSRB_Review_of_the_Summer_2023_MEO_Intrusion_Final_508c.pdf}
 \bibitem{okta} Okta. \emph{Unauthorized Access to Okta's Support Case Management System: Root Cause and Remediation}. November 2023. \url{https://sec.okta.com/articles/2023/11/unauthorized-access-oktas-support-case-management-system-root-cause/}
 \bibitem{lastpass} LastPass. \emph{Notice of recent security incident}, updated 22 December 2022. \url{https://blog.lastpass.com/posts/2022/12/security-incident-update-recommended-actions}
-\bibitem{sqrl} S. Gibson. \emph{SQRL: Secure Quick Reliable Login}. Gibson Research Corporation. \url{https://www.grc.com/sqrl/sqrl.htm}
+\bibitem{sqrl} S. Gibson. \emph{SQRL: Secure Quick Reliable Login}. Gibson Research Corporation, 2013--2019. \url{https://www.grc.com/sqrl/sqrl.htm}, accessed December 2026.
 \bibitem{nsa2026} NSA. Cybersecurity advisory \emph{Immediate Actions: Push Toward PQC}. 1 December 2026. \url{https://media.defense.gov/2026/Dec/01/2004039413/-1/-1/0/CSA_Immediate_Actions_Push_Toward_PQC.PDF}
 \bibitem{cisa2026} ONCD, NSA and CISA. \emph{Joint Statement on Recent Advances in Cryptographic and Cybersecurity Capabilities}. 2 December 2026. \url{https://www.cisa.gov/news-events/news/joint-statement-recent-advances-cryptographic-and-cybersecurity-capabilities}
 \bibitem{labs2026} Anthropic and OpenAI. \emph{Joint statement from Anthropic and OpenAI on recent advances in cryptography}. 5 December 2026. \url{https://www.anthropic.com/news/joint-statement-cryptography}
@@ -1334,6 +1361,8 @@ the protocol, an external audit, and measurements on phones.
 \bibitem{lyubashevsky} V. Lyubashevsky. Fiat-Shamir with aborts: applications to lattice and factoring-based signatures. \emph{ASIACRYPT}, 2009.
 \bibitem{rfc8017} K. Moriarty, B. Kaliski, J. Jonsson and A. Rusch. \emph{PKCS \#1: RSA Cryptography Specifications Version 2.2}. RFC 8017, 2016.
 \bibitem{fips203} NIST. \emph{Module-Lattice-Based Key-Encapsulation Mechanism Standard}. FIPS 203, 2024.
+\bibitem{ghp} F. Giacon, F. Heuer and B. Poettering. KEM combiners. \emph{PKC}, 2018.
+\bibitem{xwing} M. Barbosa, D. Connolly, J. D. Duarte, A. Kaiser, P. Schwabe, K. Varner and B. Westerbaan. X-Wing: the hybrid KEM you've been looking for. \emph{IACR Communications in Cryptology} 1(1), 2024.
 \bibitem{brendel} J. Brendel, C. Cremers, D. Jackson and M. Zhao. The provable security of Ed25519: theory and practice. \emph{IEEE Symposium on Security and Privacy}, 2021.
 \bibitem{brown} D. R. L. Brown. Generic groups, collision resistance, and ECDSA. \emph{Designs, Codes and Cryptography} 35(1), 2005.
 \bibitem{fersch} M. Fersch, E. Kiltz and B. Poettering. On the provable security of (EC)DSA signatures. \emph{ACM CCS}, 2016.
@@ -1350,11 +1379,11 @@ the protocol, an external audit, and measurements on phones.
 \bibitem{opaque} D. Bourdrez, H. Krawczyk, K. Lewi and C. A. Wood. \emph{The OPAQUE Augmented Password-Authenticated Key Exchange (aPAKE) Protocol}. RFC 9807, 2025.
 \bibitem{pwdhash} B. Ross, C. Jackson, N. Miyake, D. Boneh and J. C. Mitchell. Stronger password authentication using browser extensions. \emph{USENIX Security}, 2005.
 \bibitem{bip32} P. Wuille. \emph{Hierarchical Deterministic Wallets}. Bitcoin Improvement Proposal 32, 2012.
-\bibitem{u2f} Yubico. \emph{U2F key generation}. \url{https://developers.yubico.com/U2F/Protocol_details/Key_generation.html}
+\bibitem{u2f} Yubico. \emph{U2F key generation}. \url{https://developers.yubico.com/U2F/Protocol_details/Key_generation.html}, accessed December 2026.
 \bibitem{rfc8471} A. Popov, M. Nystroem, D. Balfanz and J. Hodges. \emph{The Token Binding Protocol Version 1.0}. RFC 8471, 2018.
 \bibitem{rfc9449} D. Fett, B. Campbell, J. Bradley, T. Lodderstedt, M. Jones and D. Waite. \emph{OAuth 2.0 Demonstrating Proof of Possession (DPoP)}. RFC 9449, 2023.
 \bibitem{rfc9421} A. Backman, J. Richer and M. Sporny. \emph{HTTP Message Signatures}. RFC 9421, 2024.
-\bibitem{rfc9964} IETF. \emph{ML-DSA for JOSE and COSE}. RFC 9964, 2026.
+\bibitem{rfc9964} M. Prorock, O. Steele, R. Misoczki, M. Osborne and C. Cloostermans. \emph{ML-DSA for JOSE and COSE}. RFC 9964, 2026.
 \bibitem{composite} M. Ounsworth, J. Gray, M. Pala, J. Klaußner and S. Fluhrer. \emph{Composite ML-DSA for use in X.509 public key infrastructure}. Internet-Draft \texttt{draft-ietf-lamps-pq-composite-sigs}, work in progress.
 \end{thebibliography}
 \endgroup

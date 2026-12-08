@@ -168,6 +168,18 @@ fn hex(bytes: &[u8]) -> String {
     })
 }
 
+/// What [`Verifier::rotate`] needs from the record: its key, its epoch, and
+/// its recovery key, which the next key must not be.
+#[derive(Debug, Clone)]
+pub struct RotationRecord {
+    /// The record's current key.
+    pub key: PublicKey,
+    /// The record's epoch.
+    pub epoch: u32,
+    /// The record's recovery key, if it has one.
+    pub recovery_key: Option<PublicKey>,
+}
+
 /// The verifier for one relying party.
 #[derive(Debug)]
 pub struct Verifier<C> {
@@ -375,8 +387,9 @@ impl<C: ReplayCache> Verifier<C> {
     /// do not bound it: rate-limit rotation per account, as for
     /// registration.
     ///
-    /// `lookup` returns the stored key and epoch for the current key's
-    /// identifier. The suite policy applies to both the current and the
+    /// `lookup` returns the stored key, epoch and recovery key for the
+    /// current key's identifier; the next key may be neither the current
+    /// key nor the recovery key. The suite policy applies to both the current and the
     /// next key, so a record cannot rotate to a suite this verifier refuses.
     /// Rotation is a sensitive action: prefer [`Freshness::Challenge`].
     ///
@@ -392,7 +405,7 @@ impl<C: ReplayCache> Verifier<C> {
     ) -> Result<Rotated, Rejection>
     where
         F: FnOnce(KeyId) -> Fut,
-        Fut: Future<Output = Option<(PublicKey, u32)>>,
+        Fut: Future<Output = Option<RotationRecord>>,
     {
         let req = RotationRequest::decode(wire).map_err(|e| reject(Reason::Malformed(e)))?;
         let (current, next) = (req.current(), req.next());
@@ -407,7 +420,12 @@ impl<C: ReplayCache> Verifier<C> {
             max_skew_ms,
             ..VerifyInput::new(&self.rp_id, ProofType::Rotate, now_ms)
         };
-        let Some((public_key, epoch)) = lookup(current.key_id()).await else {
+        let Some(RotationRecord {
+            key: public_key,
+            epoch,
+            recovery_key,
+        }) = lookup(current.key_id()).await
+        else {
             // Hash a context of the same size as a hit would.
             let context = knossos_core::transcript::rotate_context(req.next_public_key(), 1);
             let _ = verify_unknown_key(
@@ -422,8 +440,9 @@ impl<C: ReplayCache> Verifier<C> {
         let next_epoch = epoch
             .checked_add(1)
             .ok_or(reject(Reason::Proof(Error::InvalidContext)))?;
-        let verified = verify_rotation(&req, &public_key, next_epoch, &input)
-            .map_err(|e| reject(Reason::Proof(e)))?;
+        let verified =
+            verify_rotation(&req, &public_key, recovery_key.as_ref(), next_epoch, &input)
+                .map_err(|e| reject(Reason::Proof(e)))?;
         self.remember(&verified.current, current_expiry, now_ms)
             .await?;
         self.remember(&verified.next, next_expiry, now_ms).await?;

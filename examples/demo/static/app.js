@@ -215,13 +215,17 @@ async function authenticate(kind) {
     if (kind === "register" && name) options.ext = { name };
     // The site asks for the persona tag only if it allows one account per person.
     if (kind === "register" && siteConfig.one_account_per_person) options.persona = true;
-    // A rescue code, shown once the site accepts the registration.
-    const rescue = kind === "register" && $("with-recovery").checked ? client.newRescueCode() : null;
-    if (rescue) {
+    // A rescue code, shown before sending: if the answer is lost, the site
+    // may have enrolled it, and only this code could then recover the
+    // account. A code whose registration outcome is unknown is reused, never
+    // replaced.
+    const banner = $("rescue-banner");
+    const retrying = banner.dataset.state === "unknown-register";
+    let rescue = null;
+    if (kind === "register" && $("with-recovery").checked) {
+      rescue = retrying ? $("rescue-code").textContent : client.newRescueCode();
       options.recoveryCode = rescue;
-      // Shown before sending: if the answer is lost, the site may have
-      // enrolled it, and only this code could then recover the account.
-      showRescueCode(rescue, "pending");
+      if (!retrying) showRescueCode(rescue, "pending");
     }
     const res = await client.submit(
       // Each route has a fixed freshness policy; the client cannot pick it.
@@ -237,9 +241,12 @@ async function authenticate(kind) {
       const verb = kind === "register" ? "Registered" : "Signed in";
       status(el, `${verb} in ${challengeMode ? "two round trips" : "one round trip"}.`, "ok");
       if (rescue) showRescueCode(rescue, "final");
-    } else if (rescue && res.status !== 401 && res.status !== 409) {
-      showRescueCode(rescue, "unknown");
+      if (kind === "authenticate") settleUnknownCode(body.account);
+    } else if (rescue && ![401, 403, 409, 429].includes(res.status)) {
+      showRescueCode(rescue, "unknown-register");
       status(el, `Server answered ${res.status}; the outcome is unknown, so keep the rescue code shown.`, "warn");
+    } else if (res.status === 409 && retrying) {
+      status(el, "This identity already has an account, perhaps from the attempt whose answer was lost. Sign in to see whether the rescue code shown is the account's.", "warn");
     } else if (res.status === 409 && body.error === "one_account_per_person") {
       status(el, "This site allows one account per person, and you already have one here. Switch to that account and sign in.", "warn");
     } else if (res.status === 409) {
@@ -250,8 +257,7 @@ async function authenticate(kind) {
   } catch (e) {
     status(el, `Failed: ${e.message ?? e}`, "bad");
     if ($("rescue-banner").dataset.state === "pending") {
-      $("rescue-banner").dataset.state = "unknown";
-      $("rescue-text").textContent = RESCUE_TEXT.unknown;
+      showRescueCode($("rescue-code").textContent, "unknown-register");
     }
   } finally {
     if ($("rescue-banner").dataset.state === "pending") hideRescueCode();
@@ -302,9 +308,33 @@ const RESCUE_TEXT = {
     "Write down this new rescue code now, before the site answers. If the answer is lost, the site may already have enrolled it, and only this code could then recover the account.",
   final:
     "Write down this rescue code and keep it offline. It is the account's only rescue code; the site cannot show it again, and this browser does not keep it.",
-  unknown:
-    "The outcome is unknown: the site may have enrolled this new code. Keep it, and keep the old one, until signing in tells you which applies.",
+  "unknown-register":
+    "The outcome is unknown: the site may have enrolled this rescue code. Keep it. Registering again reuses it, and signing in shows whether it is the account's code.",
+  "unknown-recover":
+    "The outcome is unknown: the site may have enrolled this new rescue code. Keep it and the old one until signing in shows which applies.",
 };
+
+/**
+ * After signing in, resolves a code whose outcome was unknown: it is the
+ * account's code if the account's recovery key is the code's.
+ */
+function settleUnknownCode(account) {
+  const state = $("rescue-banner").dataset.state;
+  if (state !== "unknown-register" && state !== "unknown-recover") return;
+  const code = $("rescue-code").textContent;
+  let enrolled = false;
+  try {
+    enrolled = !!account?.recovery && account.recovery.key_id === client.recoveryKeyId(code);
+  } catch {
+    enrolled = false;
+  }
+  if (enrolled) showRescueCode(code, "final");
+  else hideRescueCode();
+}
+
+function fromHex(hex) {
+  return Uint8Array.from(hex.match(/../g) ?? [], (b) => parseInt(b, 16));
+}
 
 function showRescueCode(code, state) {
   $("rescue-code").textContent = code;
@@ -320,7 +350,12 @@ function hideRescueCode() {
 }
 
 async function recoveryEpoch(handle) {
-  const info = await fetch(`/api/recovery?handle=${handle}`);
+  // A POST, so that the handle stays out of URLs and access logs.
+  const info = await fetch("/api/recovery", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ handle }),
+  });
   return info.ok ? (await info.json()).epoch : null;
 }
 
@@ -353,10 +388,12 @@ async function recoverAccount() {
         replaceExistingKey: replaceExistingKey || !!client.key,
       });
     let res = await attempt();
-    if (res.status === 401) {
-      // A pending rotation may have taken effect since the epoch was read.
+    if (res.status === 401 || res.status === 409) {
+      // A pending rotation may have taken effect since the epoch was read,
+      // or the record changed while the request was checked: read the
+      // epoch again and retry once.
       const again = await recoveryEpoch(handle);
-      if (again !== null && again !== epoch) {
+      if (again !== null && (again !== epoch || res.status === 409)) {
         epoch = again;
         res = await attempt();
       }
@@ -368,16 +405,22 @@ async function recoverAccount() {
       showAccount(body.account);
       showProof(body.proof, total);
       showRescueCode(newRescueCode, "final");
+      // Keep the persona tag the site has for the account, if any, so this
+      // browser does not present a second one.
+      if (body.account?.persona) await client.adoptPersonaTag(fromHex(body.account.persona));
       status(el, "Account recovered to a new key in this browser. The old key no longer works; the old rescue code is used up.", "ok");
     } else if (res.status === 401 || res.status === 409) {
       hideRescueCode();
       status(el, `Server answered ${res.status} ${body.error ?? ""}; the old rescue code still works.`, "bad");
+    } else if ([403, 429].includes(res.status)) {
+      hideRescueCode();
+      status(el, `Server answered ${res.status} ${body.error ?? ""}; nothing changed, and the old rescue code still works.`, "bad");
     } else {
-      showRescueCode(newRescueCode, "unknown");
+      showRescueCode(newRescueCode, "unknown-recover");
       status(el, `Server answered ${res.status}; the outcome is unknown.`, "warn");
     }
   } catch (e) {
-    if (newRescueCode) showRescueCode(newRescueCode, "unknown");
+    if (newRescueCode) showRescueCode(newRescueCode, "unknown-recover");
     status(el, `Recovery failed: ${e.message ?? e}`, "bad");
   } finally {
     $("recover").disabled = false;

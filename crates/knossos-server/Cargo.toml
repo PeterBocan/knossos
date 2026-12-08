@@ -11,7 +11,8 @@ axum = { version = "0.8.9", default-features = false, features = ["original-uri"
 base64 = { version = "0.23.1", optional = true }
 getrandom = "0.4"
 hmac = "0.13"
-knossos-core = { path = "../knossos-core" }
+# A verifier needs neither key derivation features nor the identity lock.
+knossos-core = { path = "../knossos-core", default-features = false, features = ["std"] }
 redis = { version = "1.2.2", default-features = false, features = ["tokio-comp", "connection-manager", "script"], optional = true }
 serde_json = { version = "1.0.154", optional = true }
 sha2 = "0.11"
@@ -29,6 +30,7 @@ aws-lc = ["knossos-core/aws-lc"]
 redis = ["dep:redis"]
 
 [dev-dependencies]
+knossos-core = { path = "../knossos-core" }
 http-body-util = "0.1.5"
 tokio = { version = "1.54.1", features = ["macros", "rt", "rt-multi-thread", "time"] }
 tower = { version = "0.5.3", features = ["util"] }

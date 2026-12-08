@@ -433,7 +433,8 @@ mod rotation {
                 let wire = request(&current, &next, 1, 7).encode();
                 let parsed = RotationRequest::decode(&wire).unwrap();
                 assert_eq!(parsed.next_public_key(), next.public_key());
-                let v = verify_rotation(&parsed, current.public_key(), 1, &vi(&rp_id)).unwrap();
+                let v =
+                    verify_rotation(&parsed, current.public_key(), None, 1, &vi(&rp_id)).unwrap();
                 assert_eq!(v.current.key_id, current.key_id());
                 assert_eq!(v.next.key_id, next.key_id());
                 assert_ne!(v.current.replay_key(), v.next.replay_key());
@@ -448,7 +449,7 @@ mod rotation {
         let next = site(Suite::P384MlDsa44, 0x43);
         let req = request(&current, &next, 1, 7);
         assert_eq!(
-            verify_rotation(&req, current.public_key(), 2, &vi(&rp_id)),
+            verify_rotation(&req, current.public_key(), None, 2, &vi(&rp_id)),
             Err(Error::InvalidProof)
         );
     }
@@ -471,7 +472,7 @@ mod rotation {
         wire.extend_from_slice(victim_next.public_key().as_bytes());
         let forged = RotationRequest::decode(&wire).unwrap();
         assert_eq!(
-            verify_rotation(&forged, attacker.public_key(), 1, &vi(&rp_id)),
+            verify_rotation(&forged, attacker.public_key(), None, 1, &vi(&rp_id)),
             Err(Error::InvalidProof)
         );
     }
@@ -482,7 +483,7 @@ mod rotation {
         let current = site(Suite::EcdsaP384, 0x42);
         let same = request(&current, &current, 1, 7);
         assert_eq!(
-            verify_rotation(&same, current.public_key(), 1, &vi(&rp_id)),
+            verify_rotation(&same, current.public_key(), None, 1, &vi(&rp_id)),
             Err(Error::InvalidContext)
         );
         // The trailing key must be the one the next envelope names.

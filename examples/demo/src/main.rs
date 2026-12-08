@@ -38,7 +38,7 @@ use knossos_core::{
     now_ms,
 };
 use knossos_server::{
-    Accepted, MemoryReplayCache, Reason, Rejection, Verifier,
+    Accepted, MemoryReplayCache, Reason, Rejection, RotationRecord, Verifier,
     challenge::ChallengeKey,
     http::{
         Authenticated, ProofVerifier, Recovery, RecoveryVerifier, Registered, Rotation,
@@ -388,11 +388,12 @@ impl RecoveryVerifier for App {
 }
 
 impl RotationVerifier for App {
-    fn record(&self, key_id: KeyId) -> impl Future<Output = Option<(PublicKey, u32)>> + Send {
-        let record = self
-            .accounts()
-            .get(&key_id)
-            .map(|a| (a.public_key.clone(), a.epoch));
+    fn record(&self, key_id: KeyId) -> impl Future<Output = Option<RotationRecord>> + Send {
+        let record = self.accounts().get(&key_id).map(|a| RotationRecord {
+            key: a.public_key.clone(),
+            epoch: a.epoch,
+            recovery_key: a.recovery.as_ref().map(|r| r.key().clone()),
+        });
         std::future::ready(record)
     }
 }
@@ -800,11 +801,9 @@ struct RecoveryLookup {
 /// epoch, and the recovery data stored with it (empty for a key derived
 /// straight from a rescue code). Found by the recovery handle, which only
 /// the holder of the rescue code (or of an identity lock) can compute.
-/// Unauthenticated, so rate-limited.
-async fn recovery_info(
-    State(app): State<Arc<App>>,
-    axum::extract::Query(q): axum::extract::Query<RecoveryLookup>,
-) -> Response {
+/// Unauthenticated, so rate-limited, and a POST so that handles stay out of
+/// URLs and access logs.
+async fn recovery_info(State(app): State<Arc<App>>, Json(q): Json<RecoveryLookup>) -> Response {
     if !app.allow_lookup() {
         app.log("recover", "429", "recovery lookup rate limit reached");
         return (
@@ -1038,6 +1037,7 @@ async fn guard(State(app): State<Arc<App>>, mut req: Request, next: Next) -> Res
             "/api/rotate" => "rotate",
             "/api/rotate/cancel" => "rotate-cancel",
             "/api/recover" => "recover",
+            "/api/recovery" => "recover-lookup",
             _ => "post",
         };
         if let Some(r) = app.bad_origin(action, req.headers()) {
@@ -1189,7 +1189,7 @@ async fn main() {
         .route("/api/logout", post(logout))
         .route("/api/rotate", post(rotate))
         .route("/api/rotate/cancel", post(cancel_rotation))
-        .route("/api/recovery", get(recovery_info))
+        .route("/api/recovery", post(recovery_info))
         .route("/api/recover", post(recover))
         .route("/api/transfer", post(transfer))
         .route("/api/events", get(events))

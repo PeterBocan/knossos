@@ -884,9 +884,9 @@ export class KnossosClient {
   private recoveryBlock(rescueCode: string): Uint8Array {
     const code = rescue_code_parse(rescueCode);
     try {
-      const key = WasmKey.recovery(code.slice(), RECOVERY_SUITE, this.rpId);
+      const key = WasmKey.recovery(code, RECOVERY_SUITE, this.rpId);
       try {
-        const handle = recovery_handle(code.slice(), this.rpId);
+        const handle = recovery_handle(code, this.rpId);
         return recovery_block(RECOVERY_SUITE, key.publicKey(), handle, new Uint8Array(0));
       } finally {
         key.free();
@@ -963,7 +963,7 @@ export class KnossosClient {
     const code = rescue_code_parse(rescueCode);
     let recoveryKey: WasmKey;
     try {
-      recoveryKey = WasmKey.recovery(code.slice(), RECOVERY_SUITE, this.rpId);
+      recoveryKey = WasmKey.recovery(code, RECOVERY_SUITE, this.rpId);
     } finally {
       code.fill(0);
     }
@@ -1018,7 +1018,19 @@ export class KnossosClient {
       }
 
       const started = performance.now();
-      const res = await this.withSkewRetry(async (offset) => {
+      // After a lost answer the site may hold the new key: keep it in use.
+      const unknownOutcome = () => {
+        if (fresh) {
+          this.active?.dispose();
+          this.active = nextActive;
+          nextActive = null;
+        } else {
+          this.pending = pendingNext;
+        }
+      };
+      let res: Response;
+      try {
+        res = await this.withSkewRetry(async (offset) => {
         const timestamp = Date.now() + offset;
         const nonce = random(16);
         const authorise = recover_context(suite, pendingNext.publicKey, pendingNext.epoch, nextBlock);
@@ -1034,9 +1046,13 @@ export class KnossosClient {
           credentials: "same-origin",
         });
       });
+      } catch (e) {
+        unknownOutcome();
+        throw e;
+      }
 
       const confirmed =
-        res.ok && !res.redirected && res.headers.get(KEY_ID_HEADER)?.toLowerCase() === toHex(nextActive.info.keyId);
+        res.ok && !res.redirected && res.headers.get(KEY_ID_HEADER)?.toLowerCase() === toHex(nextActive!.info.keyId);
       if (confirmed) {
         this.active?.dispose();
         this.active = nextActive;
@@ -1047,17 +1063,50 @@ export class KnossosClient {
         ).catch(() => undefined);
         return res;
       }
-      if (res.status === 401 || res.status === 409) {
+      // Refusals that applied nothing: the proof failed (401), the origin
+      // was refused (403), the record conflicted (409), or the site was
+      // rate-limiting before it looked at the request (429).
+      if ([401, 403, 409, 429].includes(res.status)) {
         if (fresh) await tx(this.db, "readwrite", (s) => s.delete(this.recordId));
         else await clearPending(this.db, this.recordId, pendingNext);
-      } else if (!fresh) {
-        this.pending = pendingNext;
+      } else {
+        unknownOutcome();
       }
       return res;
     } finally {
       nextActive?.dispose();
       recoverySigner.dispose();
     }
+  }
+
+  /**
+   * The identifier of a rescue code's recovery key at this site, as
+   * lowercase hex: compare it with the account's recovery key to learn
+   * whether the site enrolled this code. Throws if the code is mistyped.
+   */
+  recoveryKeyId(rescueCode: string): string {
+    const code = rescue_code_parse(rescueCode);
+    try {
+      const key = WasmKey.recovery(code, RECOVERY_SUITE, this.rpId);
+      try {
+        return toHex(key_id(RECOVERY_SUITE, key.publicKey()));
+      } finally {
+        key.free();
+      }
+    } finally {
+      code.fill(0);
+    }
+  }
+
+  /**
+   * Keeps `tag` as this site's persona tag if this browser has none yet:
+   * after recovering an account into a new browser, adopt the tag the site
+   * has for it, so the browser does not present a second persona.
+   */
+  async adoptPersonaTag(tag: Uint8Array): Promise<void> {
+    if (tag.length !== 16) throw new Error("a persona tag is 16 bytes");
+    const id = personaIdFor(this.rpId);
+    await tx(this.db, "readwrite", (s) => s.add({ rpId: id, persona: tag })).catch(() => undefined);
   }
 
   /** The next key of a rotation whose outcome is unknown, if any. See {@link rotateKey}. */

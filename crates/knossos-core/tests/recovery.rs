@@ -418,3 +418,37 @@ fn signer_trait_covers_recovery_keys() {
     let pk: &PublicKey = Signer::public_key(&r);
     let _ = verify(&env, pk, &vi(ProofType::Authenticate)).unwrap();
 }
+
+#[test]
+fn every_single_substitution_and_adjacent_swap_is_caught() {
+    let alphabet: Vec<char> = "0123456789ABCDEFGHJKMNPQRSTVWXYZ".chars().collect();
+    for seed in [0u8, 0x37, 0xa5] {
+        let mut bytes = [0u8; 16];
+        for (i, b) in bytes.iter_mut().enumerate() {
+            *b = seed.wrapping_mul(31).wrapping_add(i as u8 * 17);
+        }
+        let text: Vec<char> = RescueCode::from_bytes(bytes)
+            .encode()
+            .chars()
+            .filter(|c| *c != '-')
+            .collect();
+        assert_eq!(text.len(), RESCUE_CODE_CHARS);
+        for i in 0..text.len() {
+            for &c in &alphabet {
+                if c == text[i] {
+                    continue;
+                }
+                let mut t = text.clone();
+                t[i] = c;
+                let typo: String = t.into_iter().collect();
+                assert!(RescueCode::parse(&typo).is_err(), "substitution at {i}");
+            }
+            if i + 1 < text.len() && text[i] != text[i + 1] {
+                let mut t = text.clone();
+                t.swap(i, i + 1);
+                let typo: String = t.into_iter().collect();
+                assert!(RescueCode::parse(&typo).is_err(), "swap at {i}");
+            }
+        }
+    }
+}

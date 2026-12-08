@@ -1,11 +1,14 @@
 //! Rough timings for each suite (the whitepaper's performance section).
 //!
 //! ```sh
-//! cargo run --release -p knossos-core --example bench
+//! cargo run --release -p knossos-core --features aws-lc --example bench
+//! cargo run --release -p knossos-core --example bench   # pure-Rust P-384
 //! ```
 //!
 //! Reports the median and 99th percentile of individual calls. This is a
 //! smoke test against the acceptance thresholds, not a rigorous benchmark.
+//! It also compares rejecting a bad proof under a registered key with
+//! rejecting a proof for an unregistered key, which should cost the same.
 
 use std::{hint::black_box, time::Instant};
 
@@ -15,7 +18,7 @@ use knossos_core::{
     identity::{PublicKey, RootSecret, RpId},
     metadata::{Metadata, Platform},
     prove::{ProofInput, prove},
-    verify::{VerifyInput, verify},
+    verify::{VerifyInput, verify, verify_unknown_key},
 };
 
 fn measure(name: &str, iterations: usize, mut f: impl FnMut()) {
@@ -97,6 +100,18 @@ fn main() {
         measure("parse envelope, verify (key parsed)", n, || {
             let e = Envelope::decode(black_box(&wire)).unwrap();
             let _ = black_box(verify(&e, &pk, &vi).unwrap());
+        });
+        // A valid-looking proof with one bit flipped: rejected under the
+        // registered key after a full check, and against the dummy key.
+        let mut bad = wire.clone();
+        let last = bad.len() - 1;
+        bad[last] ^= 1;
+        let bad = Envelope::decode(&bad).unwrap();
+        measure("reject bad proof, registered key", n, || {
+            let _ = black_box(verify(black_box(&bad), &pk, &vi));
+        });
+        measure("reject proof, unregistered key", n, || {
+            let _ = black_box(verify_unknown_key(black_box(&bad), &vi));
         });
         let t = Instant::now();
         for _ in 0..n {

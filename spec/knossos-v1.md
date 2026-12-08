@@ -138,27 +138,36 @@ ever transmitted.
 ### 3.3 Recovery keys
 
 An account MAY enrol a **recovery key** `R` at registration (section 5). It
-is held offline, behind a rescue code, and can replace the account's key at
+is held offline, behind a code the user writes down, and can replace the account's key at
 any time (section 6.6); the account's own key can never change or remove
 it. This is SQRL's identity lock, generalised to a post-quantum KEM. `R`
 SHOULD be of suite `0x03`, since it must still be trustworthy after the
 elliptic-curve suites fall.
 
-A code `u` is written down as `u || c`, where
-`c = SHA-256("knossos/v1/rescue-code" || 0x00 || u)[0..n]`, in Crockford
-base32 (`0123456789ABCDEFGHJKMNPQRSTVWXYZ`), most significant bit first, in
-groups of four characters joined by `-`. There are two kinds:
+A code `u` is written in Crockford base32
+(`0123456789ABCDEFGHJKMNPQRSTVWXYZ`) as blocks of 28 characters, in groups
+of four joined by `-`. Each block holds 16 bytes of `u`: 26 data symbols,
+the bytes most significant bit first with two zero bits after the last,
+then two check symbols `c1 c2`, the remainder of `data(x) * x^2` divided by
+`(x - 2)(x - 4)` over GF(32) with the primitive polynomial `x^5 + x^2 + 1`
+(symbols as coefficients, highest degree first). This is a Reed-Solomon
+code of distance 3, so any one or two wrong symbols in a block, including a
+swapped pair, are detected. There are two kinds:
 
-- a **rescue code**, for one account: `u` is 16 bytes from a CSPRNG and
-  `n = 1`, 28 characters, the last carrying four zero bits;
+- a **rescue code**, for one account: `u` is 16 bytes from a CSPRNG, one
+  block, 28 characters;
 - an **identity code**, for a person's root-secret client: `u` is 32 bytes
-  from a CSPRNG and `n = 3`, 56 characters. Every key of the person rests on
-  it, so it has the strength of the rest of the design.
+  from a CSPRNG, two blocks, 56 characters, as long as the 32-byte root it
+  derives.
 
 A parser MUST ignore case, `-` and white space, MUST read `O` as `0` and
 `I` and `L` as `1`, and MUST reject any other character, a wrong length,
-non-zero padding bits or a wrong `c`. A one-byte `c` lets one mistyping in
-256 through; the result then finds no account.
+non-zero padding bits or a wrong check.
+
+A code is a bearer secret, bound to no origin: whoever learns it can recover
+the account, at once. A client MUST take a code only in its own interface,
+never from a page or a site, and SHOULD warn the user never to type it into
+a web page.
 
 From input keying material `ikm`, the recovery key and its handle are
 
@@ -571,7 +580,8 @@ A recovery moves an account to a new key with the account's recovery key
 
 To learn `epoch_next` and, for an identity lock, the recovery data, a client
 first asks the site for the record by its recovery handle. A site MAY answer
-that lookup, and SHOULD rate-limit it, since it is unauthenticated; the
+that lookup, SHOULD rate-limit it, since it is unauthenticated, and SHOULD
+take the handle in a request body rather than a URL, which ends up in logs; the
 handle is unguessable without the code or, for an identity lock, the lock.
 If the record's epoch changes between the lookup and the request, for
 example because a pending rotation takes effect, the request fails; a client
@@ -619,10 +629,9 @@ available as section 3.3 requires.
 | `knossos/v1/rsa-key` | RSA prime-search stream from a site seed, section 3 (experimental) |
 | `knossos/v1/rsa-pss` | RSA-PSS salt and blinding stream in the reference signer (experimental) |
 | `knossos/v1/challenge` | challenge MAC, section 6.4 |
-| `knossos/v1/rescue-code` | rescue-code check value, section 3.3 |
 | `knossos/v1/recovery-key` | HKDF salt for a recovery key, section 3.3 |
 | `knossos/v1/recovery-handle` | HKDF salt for a recovery handle, section 3.3 |
-| `knossos/v1/root` | HKDF salt for a root from a rescue code, section 3.3 |
+| `knossos/v1/root` | HKDF salt for a root from an identity code, section 3.3 |
 | `knossos/v1/identity-lock` | HKDF salt for the identity lock, and its KEM combiner, section 3.3 |
 | `knossos/v1/identity-lock-p384` | P-384 scalars of the identity lock, section 3.3 |
 | `knossos/v1/identity-lock-ml-kem-768` | ML-KEM-768 seed (`0x00`) and encapsulation randomness (`0x01`), section 3.3 |
@@ -631,5 +640,5 @@ available as section 3.3 requires.
 
 ## 8. Not yet specified
 
-- A backup file format for the identity lock (the rescue code is the
+- A backup file format for the identity lock (the identity code is the
   recovery phrase; section 3.3).
