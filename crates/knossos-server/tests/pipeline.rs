@@ -432,7 +432,7 @@ async fn far_future_timestamps_do_not_pin_cache_entries() {
 
 #[tokio::test]
 async fn every_suite_through_the_pipeline() {
-    let v = verifier();
+    let v = verifier().with_suites(&Suite::ALL);
     let md = Metadata::default();
     for suite in Suite::ALL {
         let key = site_key_for(suite);
@@ -917,4 +917,19 @@ async fn rotation_cannot_move_to_the_recovery_key() {
         err,
         Rejection::InvalidProof(Reason::Proof(knossos_core::Error::InvalidRecovery))
     );
+}
+
+#[tokio::test]
+async fn experimental_suites_are_refused_by_default() {
+    let v = verifier();
+    let md = Metadata::default();
+    for suite in Suite::ALL.into_iter().filter(|s| s.is_experimental()) {
+        let reg = proof(&site_key_for(suite), ProofType::Register, NOW, 1, &md, &[]);
+        assert_eq!(
+            v.register(&reg, NOW, Freshness::Timestamp)
+                .await
+                .unwrap_err(),
+            Rejection::InvalidProof(Reason::Suite(suite))
+        );
+    }
 }

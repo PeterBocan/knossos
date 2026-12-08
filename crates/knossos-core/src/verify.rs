@@ -225,6 +225,8 @@ pub(crate) fn normalize_p384_s(proof: &mut [u8]) -> Result<(), Error> {
 /// - Ed25519: canonical `s`, canonical `R`, no small-order `R` or key.
 /// - ECDSA P-384: `r` and `s` in `[1, n)` and `s <= n/2`.
 /// - P-384 + ML-DSA-44: both of the ECDSA and ML-DSA-44 signatures.
+/// - RSA-PSS (experimental): exactly the modulus length, below `n`, the
+///   suite's hash and salt length; the RSA hybrid also needs ML-DSA-44.
 ///
 /// # Errors
 ///

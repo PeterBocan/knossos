@@ -347,6 +347,15 @@ impl SiteKey {
     /// - P-384 + ML-DSA-44: the P-384 scalar as above, and the ML-DSA-44
     ///   key from `KeyGen_internal` (FIPS 204, algorithm 6) with
     ///   `ξ = HMAC-SHA-512(seed, ML_DSA_44_KEY_TAG || 0x00)[0..32]`.
+    /// - RSA (experimental): a prime search on a stream keyed by the seed
+    ///   (see the `rsa_suite` module), tens to hundreds of milliseconds; the
+    ///   RSA hybrid adds the ML-DSA-44 key as above.
+    ///
+    /// # Panics
+    ///
+    /// For the experimental RSA suites without the `rsa-keygen` feature,
+    /// which provides the prime search; check [`Suite::is_experimental`]
+    /// first in such builds.
     #[must_use]
     pub fn from_seed(suite: Suite, seed: &[u8; 32]) -> Self {
         let (secret, public) = match suite {
@@ -424,7 +433,6 @@ impl SiteKey {
     }
 }
 
-/// The P-384 secret scalar for a site seed, by rejection sampling.
 /// The ML-DSA-44 key of a hybrid suite from its site seed.
 fn ml_dsa_from_seed(seed: &[u8; 32]) -> Box<ExpandedSigningKey<MlDsa44>> {
     let mut xi = hmac_sha512(seed)
@@ -448,6 +456,7 @@ pub(crate) fn rsa_size(suite: Suite) -> crate::rsa_suite::Size {
     }
 }
 
+/// The P-384 secret scalar for a site seed, by rejection sampling.
 fn p384_from_seed(seed: &[u8; 32]) -> p384_ecdsa::SigningKey {
     p384_scalar(seed, P384_KEY_TAG)
 }
@@ -559,6 +568,9 @@ impl PublicKey {
     ///   modulus. The group has prime order, so no further check is needed.
     /// - P-384 + ML-DSA-44: the P-384 key as above, then a 1312-byte
     ///   ML-DSA-44 key (every such string is a valid key).
+    /// - RSA (experimental): the modulus, exactly 256 or 384 bytes with the
+    ///   top bit set, odd; `e = 65537`. The RSA hybrid: that, then the
+    ///   ML-DSA-44 key.
     ///
     /// # Errors
     ///

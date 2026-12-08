@@ -30,7 +30,7 @@ use crate::{
 };
 
 #[cfg(feature = "rsa-keygen")]
-pub(crate) use private::{Private, from_seed, sign};
+pub(crate) use private::{Private, from_seed, sign, sign_with_salt_len};
 
 const E: u64 = 65537;
 
@@ -105,18 +105,32 @@ pub(crate) fn decode(size: Size, bytes: &[u8]) -> Result<Public, Error> {
 
 /// Strict RSA-PSS verification: exactly the modulus length, below `n`, and
 /// the fixed salt length.
+///
+/// The exponentiation always runs, even for a signature out of range, which
+/// is replaced by 1 for the purpose: otherwise rejecting a proof against
+/// the dummy key of an unregistered identifier (whose modulus is small
+/// among moduli of its size) would be measurably faster than against a
+/// registered key, and timing would reveal which keys exist.
 pub(crate) fn verify(public: &Public, message: &[u8], proof: &[u8]) -> Result<(), Error> {
     let n = encode(public);
-    // Big-endian strings of equal length compare as the integers do.
-    if proof.len() != n.len() || proof >= n.as_slice() {
+    if proof.len() != n.len() {
         return Err(Error::InvalidProof);
     }
-    let sig = Signature::try_from(proof).map_err(|_| Error::InvalidProof)?;
-    match public {
-        Public::Rsa2048(k) => k.verify(message, &sig),
-        Public::Rsa3072(k) => k.verify(message, &sig),
+    // Big-endian strings of equal length compare as the integers do.
+    let in_range = proof < n.as_slice();
+    let mut one = alloc::vec![0u8; n.len()];
+    let last = one.len() - 1;
+    one[last] = 1;
+    let checked: &[u8] = if in_range { proof } else { &one };
+    let valid = Signature::try_from(checked).is_ok_and(|sig| match public {
+        Public::Rsa2048(k) => k.verify(message, &sig).is_ok(),
+        Public::Rsa3072(k) => k.verify(message, &sig).is_ok(),
+    });
+    if in_range && valid {
+        Ok(())
+    } else {
+        Err(Error::InvalidProof)
     }
-    .map_err(|_| Error::InvalidProof)
 }
 
 /// A valid key of `size` that nobody signs with, for dummy verification:
@@ -262,11 +276,34 @@ mod private {
         message: &[u8],
         entropy: Option<&[u8; 32]>,
     ) -> Vec<u8> {
-        let e: &[u8] = entropy.map_or(&[], |e| &e[..]);
-        let mut rng = Stream::new(&[RSA_SIGN_TAG, &[0u8], e, message], seed);
+        // A presence byte keeps hedged and deterministic streams apart.
+        let (flag, e): (u8, &[u8]) = entropy.map_or((0, &[]), |e| (1, &e[..]));
+        let mut rng = Stream::new(&[RSA_SIGN_TAG, &[0u8], &[flag], e, message], seed);
         match private {
             Private::Rsa2048(k) => k.sign_with_rng(&mut rng, message).to_vec(),
             Private::Rsa3072(k) => k.sign_with_rng(&mut rng, message).to_vec(),
+        }
+    }
+
+    /// Signs with a salt length other than the suite's, for testing that
+    /// verifiers refuse it.
+    pub(crate) fn sign_with_salt_len(
+        private: &Private,
+        message: &[u8],
+        salt_len: usize,
+    ) -> Vec<u8> {
+        let mut rng = Stream::new(&[b"test", message], &[0u8; 32]);
+        match private {
+            Private::Rsa2048(k) => {
+                SigningKey::<Sha256>::new_with_salt_len(k.as_ref().as_ref().clone(), salt_len)
+                    .sign_with_rng(&mut rng, message)
+                    .to_vec()
+            }
+            Private::Rsa3072(k) => {
+                SigningKey::<Sha384>::new_with_salt_len(k.as_ref().as_ref().clone(), salt_len)
+                    .sign_with_rng(&mut rng, message)
+                    .to_vec()
+            }
         }
     }
 }

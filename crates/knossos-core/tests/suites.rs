@@ -664,6 +664,23 @@ fn rsa_keys_and_signatures_are_strict() {
             verify(&bad, key.public_key(), &vi),
             Err(Error::InvalidProof)
         );
+        // A signature with another salt length (as a WebCrypto caller
+        // might produce) is refused.
+        let p = prepare(
+            key.public_key(),
+            &input(&rp_id, ProofType::Authenticate, &md, &[]),
+        )
+        .unwrap();
+        for salt in [0usize, 20] {
+            let sig = key
+                .rsa_sign_with_salt_len_for_tests(p.transcript(), salt)
+                .unwrap();
+            assert_eq!(
+                p.clone().finish(&sig).err(),
+                Some(Error::InvalidProof),
+                "salt {salt}"
+            );
+        }
         // Deterministic signing is reproducible; hedged signing differs.
         let p = prepare(
             key.public_key(),

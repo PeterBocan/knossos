@@ -656,6 +656,10 @@ async function start() {
   const account = params.get("account") || undefined;
   client = await KnossosClient.open({ preferWasmSigner: prefer, suite, ...(account ? { account } : {}) });
   siteConfig = await (await fetch("/api/config")).json();
+  // Offer only the suites this site accepts.
+  for (const sel of [$("suite"), $("rotate-suite")]) {
+    for (const o of [...sel.options]) if (!siteConfig.suites.includes(o.value)) o.remove();
+  }
   await renderAccounts();
   $("account").addEventListener("change", (e) => switchAccount(e.target.value));
   $("open-account").addEventListener("click", () => {

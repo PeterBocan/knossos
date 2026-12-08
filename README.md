@@ -23,9 +23,9 @@ holds its key; the idea is SQRL's identity lock, which Knossos builds on.
 | `ed25519` (`0x01`) | 108 B | 64 B | 32 B | Schnorr signature, Ed25519 encoding |
 | `p384` (`0x02`) | 140 B | 96 B | 49 B | ECDSA P-384 |
 | `p384-mldsa44` (`0x03`, default) | 2560 B | 2516 B | 1361 B | ECDSA P-384 and ML-DSA-44; both must verify |
-| `rsa2048` (`0x04`, experimental) | 300 B | 256 B | 256 B | RSA-PSS, SHA-256 |
-| `rsa3072` (`0x05`, experimental) | 428 B | 384 B | 384 B | RSA-PSS, SHA-384 |
-| `rsa3072-mldsa44` (`0x06`, experimental) | 2848 B | 2804 B | 1696 B | RSA-3072 and ML-DSA-44, no elliptic curve; both must verify |
+| `rsa2048` (`0x04`, experimental, off by default) | 300 B | 256 B | 256 B | RSA-PSS, SHA-256 |
+| `rsa3072` (`0x05`, experimental, off by default) | 428 B | 384 B | 384 B | RSA-PSS, SHA-384 |
+| `rsa3072-mldsa44` (`0x06`, experimental, off by default) | 2848 B | 2804 B | 1696 B | RSA-3072 and ML-DSA-44, no elliptic curve; both must verify |
 
 ## What is here
 
@@ -108,4 +108,17 @@ whitepaper.
 
 Enrolling a hybrid recovery key adds 1380 B to a registration; a recovery
 request moving an account to the hybrid suite is about 8 kB. The WebAssembly
-module is 144 kB compressed.
+module is 144 kB compressed, or 169 kB on this branch with RSA
+verification.
+
+The experimental RSA-PSS suites (accepted only with `Verifier::with_suites`;
+start the demo with `--experimental-suites` to try them):
+
+| | `rsa2048` | `rsa3072` | `rsa3072-mldsa44` |
+| --- | --- | --- | --- |
+| Login request with SDK metadata | 366 B | 494 B | 2914 B |
+| Verify on the server (pure Rust) | 0.047 ms | 0.10 ms | 0.16 ms |
+| Sign in Chrome 158 | 0.8 / 1.1 ms | 2.3 / 2.6 ms | 3.1 / 3.5 ms |
+| Sign in Firefox 159 | 4 / 6 ms | 11 / 14 ms | 12 / 16 ms |
+| Sign in WebKit 27.2 | 2 / 4 ms | 4 / 6 ms | 5 / 9 ms |
+| Create the key in a browser, median | 45–119 ms | 145–474 ms | as `rsa3072` |

@@ -320,6 +320,7 @@ const WEBCRYPTO: Record<
 
 /** The modulus of an exported RSA JWK, big-endian, `len` bytes. */
 function rsaModulus(jwk: JsonWebKey, len: number): Uint8Array {
+  if (jwk.e !== "AQAB") throw new Error("RSA keys must have exponent 65537");
   const b = atob((jwk.n ?? "").replace(/-/g, "+").replace(/_/g, "/"));
   const n = Uint8Array.from(b, (c) => c.charCodeAt(0));
   const start = n.length > len && n[0] === 0 ? 1 : 0;

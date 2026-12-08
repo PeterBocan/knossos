@@ -1094,7 +1094,7 @@ fn args() -> Result<Args, String> {
         addr: SocketAddr::from(([127, 0, 0, 1], 8080)),
         rp_id: "localhost".into(),
         origin: None,
-        suites: Suite::ALL.to_vec(),
+        suites: Suite::STABLE.to_vec(),
         rotation_delay_secs: 10,
         one_account_per_person: false,
     };
@@ -1111,6 +1111,10 @@ fn args() -> Result<Args, String> {
                     .parse()
                     .map_err(|e| format!("--rotation-delay-secs: {e}"))?;
             }
+            "--experimental-suites" => {
+                out.suites
+                    .extend(Suite::ALL.into_iter().filter(|s| s.is_experimental()));
+            }
             "--suites" => {
                 out.suites = value()?
                     .split(',')
@@ -1122,7 +1126,7 @@ fn args() -> Result<Args, String> {
             }
             "-h" | "--help" => {
                 return Err(
-                    "usage: knossos-demo [--addr 127.0.0.1:8080] [--rp-id localhost] [--origin http://localhost:8080] [--suites ed25519,p384,p384-mldsa44] [--rotation-delay-secs 10] [--one-account-per-person]".into(),
+                    "usage: knossos-demo [--addr 127.0.0.1:8080] [--rp-id localhost] [--origin http://localhost:8080] [--suites ed25519,p384,p384-mldsa44] [--experimental-suites] [--rotation-delay-secs 10] [--one-account-per-person]".into(),
                 );
             }
             other => return Err(format!("unknown argument {other}")),

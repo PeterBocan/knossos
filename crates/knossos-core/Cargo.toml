@@ -32,7 +32,8 @@ ecdsa = { version = "0.17.0", default-features = false, features = ["algorithm"]
 ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc", "zeroize"] }
 ml-kem = { version = "0.3.4", default-features = false, features = ["zeroize"], optional = true }
 # RSA-PSS suites (experimental): constant-time arithmetic from crypto-bigint.
-rsa = { version = "0.10.0", default-features = false }
+# Pinned: derived RSA keys depend on the crate's prime search.
+rsa = { version = "=0.10.0", default-features = false }
 p384 = { version = "0.14.0", default-features = false, features = ["ecdsa"] }
 curve25519-dalek = { version = "5.1.0", default-features = false }
 ed25519-dalek = { version = "3.0.0", default-features = false, features = ["zeroize", "hazmat", "fast"] }

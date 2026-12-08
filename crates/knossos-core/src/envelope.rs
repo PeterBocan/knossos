@@ -104,7 +104,18 @@ pub enum Suite {
 }
 
 impl Suite {
-    /// Every suite this implementation knows, oldest first.
+    /// The suites of the design, which a verifier accepts by default:
+    /// Ed25519, ECDSA P-384 and the P-384 + ML-DSA-44 hybrid.
+    pub const STABLE: [Self; 3] = [Self::Ed25519, Self::EcdsaP384, Self::P384MlDsa44];
+
+    /// Whether this is one of the experimental RSA suites.
+    #[must_use]
+    pub const fn is_experimental(self) -> bool {
+        matches!(self, Self::Rsa2048 | Self::Rsa3072 | Self::Rsa3072MlDsa44)
+    }
+
+    /// Every suite this implementation knows, the experimental RSA suites
+    /// last.
     pub const ALL: [Self; 6] = [
         Self::Ed25519,
         Self::EcdsaP384,
@@ -163,7 +174,8 @@ impl Suite {
         }
     }
 
-    /// A short lowercase name: `ed25519`, `p384` or `p384-mldsa44`.
+    /// A short lowercase name: `ed25519`, `p384`, `p384-mldsa44`, or for
+    /// the experimental suites `rsa2048`, `rsa3072`, `rsa3072-mldsa44`.
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {

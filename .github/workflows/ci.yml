@@ -79,7 +79,7 @@ jobs:
       - name: Browser tests against the demo (Chrome, Firefox, WebKit)
         run: |
           cargo build --release -p knossos-demo
-          target/release/knossos-demo &
+          target/release/knossos-demo --experimental-suites &
           target/release/knossos-demo --addr 127.0.0.1:8081 --one-account-per-person &
           for i in $(seq 30); do curl -sf localhost:8080/api/config && curl -sf localhost:8081/api/config && break; sleep 1; done
           export BASE_SINGLE=http://localhost:8081

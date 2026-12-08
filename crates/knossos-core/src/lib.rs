@@ -6,8 +6,10 @@
 //!
 //! - [`identity`]: the root secret, per-site key derivation, public keys and
 //!   key identifiers.
-//! - [`envelope::Suite`]: the three proof systems: Ed25519, ECDSA P-384, and
-//!   ECDSA P-384 together with ML-DSA-44 (post-quantum).
+//! - [`envelope::Suite`]: the proof systems: Ed25519, ECDSA P-384, and
+//!   ECDSA P-384 together with ML-DSA-44 (post-quantum); and, as an
+//!   experiment, RSA-PSS with 2048- and 3072-bit moduli and RSA-3072 with
+//!   ML-DSA-44.
 //! - [`metadata`]: the request metadata map and its deterministic CBOR codec.
 //! - [`envelope`]: the fixed-layout proof envelope and the registration
 //!   request.

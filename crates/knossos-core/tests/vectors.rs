@@ -7,9 +7,6 @@
 //! KNOSSOS_UPDATE_VECTORS=1 cargo test -p knossos-core --test vectors
 //! ```
 
-// RSA vectors need key derivation, so the file is generated only with it.
-#![cfg(feature = "rsa-keygen")]
-
 mod common;
 
 use std::path::PathBuf;
@@ -225,7 +222,7 @@ fn generate() -> Value {
     ] {
         let rs = RootSecret::from_bytes(r);
         let rp_id = RpId::new(rp).unwrap();
-        for suite in Suite::ALL {
+        for suite in common::suites() {
             let key = rs.derive_site_key(suite, &rp_id, epoch);
             derivation.push(json!({
                 "suite": suite.name(),
@@ -250,7 +247,7 @@ fn generate() -> Value {
         let rs = RootSecret::from_bytes(r);
         let rp_id = RpId::new(rp).unwrap();
         let account = knossos_core::identity::AccountLabel::new(label).unwrap();
-        for suite in Suite::ALL {
+        for suite in common::suites() {
             let key = rs.derive_account_key(suite, &rp_id, &account, epoch);
             accounts.push(json!({
                 "suite": suite.name(),
@@ -302,7 +299,7 @@ fn generate() -> Value {
     // Valid proofs.
     let mut proofs = vec![];
     let mut kept: Vec<(Envelope, PublicKey, RpId, ProofType, Vec<u8>)> = vec![];
-    for (suite, c) in Suite::ALL
+    for (suite, c) in common::suites()
         .into_iter()
         .flat_map(|suite| valid_cases(suite).into_iter().map(move |c| (suite, c)))
     {
@@ -744,6 +741,91 @@ fn generate() -> Value {
         );
     }
 
+    // The experimental RSA suites: a signature at or above the modulus, a
+    // wrong PSS salt length, and a broken ML-DSA half of the RSA hybrid.
+    #[cfg(feature = "rsa-keygen")]
+    let mut invalid_public_keys = vec![];
+    #[cfg(feature = "rsa-keygen")]
+    for suite in [Suite::Rsa2048, Suite::Rsa3072, Suite::Rsa3072MlDsa44] {
+        let rp_id = RpId::new("example.com").unwrap();
+        let key =
+            Deterministic(RootSecret::from_bytes(root(0x60)).derive_site_key(suite, &rp_id, 0));
+        let md = Metadata::default();
+        let input = ProofInput {
+            rp_id: &rp_id,
+            kind: ProofType::Authenticate,
+            timestamp_ms: TS,
+            nonce: [0x61; 16],
+            metadata: &md,
+            context: &[],
+        };
+        let wire = prove(&key, &input).unwrap().encode();
+        let pk = key.0.public_key().as_bytes().to_vec();
+        let n_len = if suite == Suite::Rsa2048 { 256 } else { 384 };
+        let at = wire.len() - suite.proof_len();
+        let mut high = wire.clone();
+        high[at..at + n_len].copy_from_slice(&pk[..n_len]);
+        push(
+            &format!("{}: RSA signature equal to the modulus", suite.name()),
+            high,
+            "example.com",
+            ProofType::Authenticate,
+            TS,
+            (suite, &pk),
+            "invalid_proof",
+        );
+        if suite == Suite::Rsa3072MlDsa44 {
+            let mut broken = wire.clone();
+            broken[at + n_len + 7] ^= 1;
+            push(
+                "rsa3072-mldsa44: valid RSA half, broken ML-DSA half",
+                broken,
+                "example.com",
+                ProofType::Authenticate,
+                TS,
+                (suite, &pk),
+                "invalid_proof",
+            );
+        } else {
+            let t = knossos_core::prove::prepare(key.0.public_key(), &input).unwrap();
+            let sig = key
+                .0
+                .rsa_sign_with_salt_len_for_tests(t.transcript(), 0)
+                .unwrap();
+            let mut salted = wire.clone();
+            salted[at..].copy_from_slice(&sig);
+            push(
+                &format!(
+                    "{}: PSS salt of 0 bytes instead of the hash length",
+                    suite.name()
+                ),
+                salted,
+                "example.com",
+                ProofType::Authenticate,
+                TS,
+                (suite, &pk),
+                "invalid_proof",
+            );
+            let mut even = pk.clone();
+            *even.last_mut().unwrap() &= 0xfe;
+            let mut short = pk.clone();
+            short[0] &= 0x7f;
+            for (d, k) in [
+                ("even modulus", even),
+                ("modulus with its top bit clear", short),
+            ] {
+                assert!(PublicKey::from_bytes(suite, &k).is_err());
+                invalid_public_keys.push(json!({
+                    "description": format!("{}: {d}", suite.name()),
+                    "suite": suite.name(),
+                    "public_key": hex::encode(&k),
+                }));
+            }
+        }
+    }
+    #[cfg(not(feature = "rsa-keygen"))]
+    let invalid_public_keys: Vec<Value> = vec![];
+
     // Rotation requests, moving a record to the hybrid suite.
     let mut rotations = vec![];
     for (from, nonce) in [(Suite::Ed25519, 0x21u8), (Suite::EcdsaP384, 0x22)] {
@@ -923,7 +1005,7 @@ fn generate() -> Value {
 
     json!({
         "protocol": knossos_core::PROTOCOL_TAG,
-        "notes": "Generated by crates/knossos-core/tests/vectors.rs. Signatures are deterministic (Ed25519 per RFC 8032, ECDSA per RFC 6979 with low s, ML-DSA with rnd = 0) so envelopes are reproducible; production signers hedge, which changes the signatures but not their validity.",
+        "notes": "Generated by crates/knossos-core/tests/vectors.rs. Signatures are deterministic (Ed25519 per RFC 8032, ECDSA per RFC 6979 with low s, ML-DSA with rnd = 0, and RSA-PSS with salt and blinding drawn from the HMAC-SHA-512 stream keyed by HMAC-SHA-512(site_seed, \"knossos/v1/rsa-pss\" || 0x00 || 0x00 || M)) so envelopes are reproducible; production signers hedge, which changes the signatures but not their validity. Entries of the experimental RSA suites 0x04-0x06 that contain derived keys depend on the reference implementation's prime search (rsa 0.10.0, crypto-primes 0.7.2, crypto-bigint 0.7.12); other implementations need not reproduce them, and should check only that those proofs verify.",
         "derivation": derivation,
         "accounts": accounts,
         "personas": personas,
@@ -933,6 +1015,7 @@ fn generate() -> Value {
         "rotations": rotations,
         "recovery": recovery,
         "invalid_metadata": invalid_metadata,
+        "invalid_public_keys": invalid_public_keys,
     })
 }
 
@@ -947,6 +1030,13 @@ fn vectors_match_committed_file() {
     }
     let mut committed = std::fs::read_to_string(&p)
         .unwrap_or_else(|_| panic!("{} missing; run with KNOSSOS_UPDATE_VECTORS=1", p.display()));
+    if !cfg!(feature = "rsa-keygen") {
+        // Without RSA key generation the RSA vectors cannot be generated;
+        // compare the rest.
+        let mut v: Value = serde_json::from_str(&committed).unwrap();
+        drop_rsa(&mut v);
+        committed = serde_json::to_string_pretty(&v).unwrap() + "\n";
+    }
     if !cfg!(feature = "identity-lock") {
         // Without the feature the identity-lock vectors cannot be generated;
         // compare the rest.
@@ -960,4 +1050,25 @@ fn vectors_match_committed_file() {
         committed == generated,
         "test vectors changed; review and regenerate with KNOSSOS_UPDATE_VECTORS=1"
     );
+}
+
+/// Removes every array element that belongs to an experimental RSA suite.
+fn drop_rsa(v: &mut Value) {
+    let is_rsa = |e: &Value| {
+        ["suite", "public_key_suite", "description"]
+            .iter()
+            .any(|k| {
+                e.get(*k)
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s.starts_with("rsa"))
+            })
+    };
+    match v {
+        Value::Array(items) => {
+            items.retain(|e| !is_rsa(e));
+            items.iter_mut().for_each(drop_rsa);
+        }
+        Value::Object(map) => map.values_mut().for_each(drop_rsa),
+        _ => {}
+    }
 }

@@ -113,6 +113,17 @@ fn main() {
         measure("reject proof, unregistered key", n, || {
             let _ = black_box(verify_unknown_key(black_box(&bad), &vi));
         });
+        // A proof of all ones bytes: out of range for every suite.
+        let mut high = wire.clone();
+        let at = high.len() - suite.proof_len();
+        high[at..].fill(0xff);
+        let high = Envelope::decode(&high).unwrap();
+        measure("reject out-of-range proof, registered key", n, || {
+            let _ = black_box(verify(black_box(&high), &pk, &vi));
+        });
+        measure("reject out-of-range proof, unregistered key", n, || {
+            let _ = black_box(verify_unknown_key(black_box(&high), &vi));
+        });
         let t = Instant::now();
         for _ in 0..n {
             let e = Envelope::decode(black_box(&wire)).unwrap();

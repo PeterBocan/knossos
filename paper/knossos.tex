@@ -188,7 +188,8 @@ per account.
 
 \paragraph{Keys.} The client holds one key pair $(x, X)$ per site, of one of
 three \emph{suites} (Section~\ref{sec:suites}): Ed25519, ECDSA P-384, or the
-post-quantum hybrid of P-384 and ML-DSA-44. The private key $x$ never leaves
+post-quantum hybrid of P-384 and ML-DSA-44; three RSA suites are an
+experiment, which sites accept only when configured to. The private key $x$ never leaves
 the client. A site is identified by its host name $\mathit{rp}$, for example
 \texttt{example.com}, which the client takes from the address it is actually
 connected to, never from the site.
@@ -648,6 +649,11 @@ Byte & Suite & $|X|$ & $|\pi|$ & Signature \\
 \texttt{0x01} & \texttt{ed25519} & 32 & 64 & Ed25519 $\bar R \cat S$, strict verification \\
 \texttt{0x02} & \texttt{p384} & 49 & 96 & ECDSA P-384/SHA-384, $r \cat s$, $s \le n/2$ \\
 \texttt{0x03} & \texttt{p384-mldsa44} & 1361 & 2516 & ECDSA P-384 $\cat$ ML-DSA-44, both verify \\
+\midrule
+\multicolumn{5}{@{}l}{\emph{Experimental, not accepted by default}} \\
+\texttt{0x04} & \texttt{rsa2048} & 256 & 256 & RSA-PSS, SHA-256 \\
+\texttt{0x05} & \texttt{rsa3072} & 384 & 384 & RSA-PSS, SHA-384 \\
+\texttt{0x06} & \texttt{rsa3072-mldsa44} & 1696 & 2804 & RSA-3072 $\cat$ ML-DSA-44, both verify \\
 \bottomrule
 \end{tabular}
 \caption{Suites, with public-key and signature sizes in bytes.}
@@ -691,14 +697,22 @@ the modulus. RSA rests on factoring rather than on elliptic-curve
 discrete logarithms, so if the advance behind the 2026 advisory is specific
 to curves, \texttt{0x06} keeps both of its halves; a quantum computer
 breaks RSA as it breaks the curves, and then \texttt{0x06} rests on
-ML-DSA-44 alone, like \texttt{0x03}. RSA fits the site and the prototype
+ML-DSA-44 alone, like \texttt{0x03}. RSA-2048 gives about 112 bits of
+classical security and RSA-3072 about 128~\cite{sp80057}, against P-384's
+192. One caveat: the recovery key the prototype enrols is always of suite
+\texttt{0x03}, so an account of suite \texttt{0x06} can still be taken over
+by whoever breaks P-384 and ML-DSA-44 together; a curve-free recovery key
+would need RSA key generation from the code, which the browser build leaves
+out. RSA fits the site and the prototype
 well: every major browser's WebCrypto holds a non-extractable RSA-PSS key,
 and verification is cheap (Table~\ref{tab:rsa}). It fits the root-secret
 design poorly. An RSA key is not a simple function of a seed but the result
 of a prime search, which takes tens to hundreds of milliseconds, and whose
 outcome depends on the implementation's search: a derived RSA key is
-portable only between clients that run the same search. We therefore treat
-these suites as an experiment, not part of the design.
+portable only between clients that run the same search, and in the
+reference implementation only between builds of the same, pinned, crate
+versions. We therefore treat these suites as an experiment, not part of the
+design, and the reference verifier accepts them only when configured to.
 
 \subsection{Freshness and replay}
 \label{sec:fresh}
@@ -880,7 +894,9 @@ prove Ed25519 unforgeable (EUF-CMA) under the discrete-logarithm assumption
 in the random-oracle model~\cite{brendel}; ECDSA has proofs only in
 idealised models~\cite{brown,fersch}; ML-DSA reduces to the Module-LWE and
 SelfTargetMSIS problems in the quantum random-oracle
-model~\cite{kls,dilithium}. Because $X$ is part of $M$, a signature under one
+model~\cite{kls,dilithium}; and RSA-PSS, in the experimental suites, is
+unforgeable under the RSA assumption in the random-oracle
+model~\cite{bellarerogaway}. Because $X$ is part of $M$, a signature under one
 key is not valid under another except with negligible probability, and we
 expect the single-key arguments to extend to many users. For the hybrid
 suite the concatenation of two signatures on one message is EUF-CMA if
@@ -890,7 +906,8 @@ either component is~\cite{bindel}.
 have many valid signatures; what matters is that an adversary cannot make a
 new valid one even for a message it has seen signed. Strict Ed25519 has this
 property~\cite{brendel}, ML-DSA is designed for it, and low-$s$ ECDSA is
-believed to have it; the concatenation keeps it while both components do.
+believed to have it, as is RSA-PSS with signatures below the modulus; the
+concatenation keeps it while both components do.
 Replay protection does not depend on it, since the cache keys on
 $(\mathit{kid}, \nu)$.
 
@@ -903,8 +920,8 @@ used by the default suite, is not a Schnorr signature.
 \paragraph{Database compromise.} A record holds a public key and bookkeeping.
 Unlike a password hash, $X$ is not derived from a low-entropy secret, so a
 stolen database offers nothing to guess offline: recovering $x$ from $X$ is
-the discrete-logarithm problem, and for the hybrid suite also the
-Module-LWE problem. The records are useless at other sites, whose keys are
+the discrete-logarithm problem (factoring, for the RSA suites), and for the
+hybrid suites also the Module-LWE problem. The records are useless at other sites, whose keys are
 independent. An attacker who can \emph{write} the database can replace a key
 and take over that account, as with any credential store.
 
@@ -969,9 +986,10 @@ link them.
 an unknown $\mathit{kid}$ costs a dummy verification after the same
 pre-checks (Section~\ref{sec:fresh}). In our benchmark, which compares the
 two paths directly, rejecting a bad proof under a registered key and a proof
-for an unregistered key took the same time to within 1\% for every suite,
-with pure-Rust verification. We did not test the AWS-LC path, or whether a
-difference that small can be seen over a network; exploiting one would
+for an unregistered key differed by at most 3\% in median for every suite,
+in either direction, and a proof that fails an encoding
+check is rejected in microseconds on both. We did not test whether
+differences that small can be seen over a network; exploiting one would
 require already knowing $X$, from which $\mathit{kid}$ is computed.
 
 \paragraph{Elliptic curves falling.} A quantum computer running Shor's
@@ -1050,7 +1068,10 @@ no I/O, and separates building the transcript from signing it, so a key can
 stay in a keystore. It builds on \texttt{ed25519-dalek} and RustCrypto's
 \texttt{p384}, which are widely used, and on RustCrypto's \texttt{ml-dsa},
 which is young (version 0.1), as is \texttt{ml-kem} (version 0.3), used only
-by the identity lock; P-384 verification on servers can use AWS-LC instead.
+by the identity lock; the experimental RSA suites use RustCrypto's
+\texttt{rsa} 0.10, whose arithmetic is constant-time, pinned to one version
+because derived RSA keys depend on its prime search. P-384 verification on
+servers can use AWS-LC instead.
 A server crate adds the verifier with suite and origin policy, in-memory and
 Redis replay caches, stateless challenges, rotation, recovery and axum
 extractors; a test-vector file fixes every byte of the encoding.
@@ -1133,24 +1154,25 @@ Registration request (bytes) & 633 & 889 & 4621 \\
 Stored per account (bytes) & 301 & 429 & 1741 \\
 Sign, native, pure Rust (ms) & 1.8 & 4.8 & 5.0 \\
 Verify, native, pure Rust (ms) & 0.047 & 0.10 & 0.16 \\
-Verifications per second per core & 20\,000 & 9\,500 & 6\,100 \\
-Derive the key from a seed, native (ms) & 26 & 96 & 223 \\
+Verifications per second per core & 20\,000 & 9\,400 & 6\,100 \\
+Derive the key from a seed, native, median of 30 (ms) & 40 & 166 & 166 \\
 \addlinespace
 \multicolumn{4}{@{}l}{\emph{Sign and self-check in the browser, median / p99 (ms)}} \\
 Chrome 158 & 0.8 / 1.1 & 2.3 / 2.6 & 3.1 / 3.5 \\
 Firefox 159 & 4 / 6 & 11 / 14 & 12 / 16 \\
 WebKit 27.2 (Playwright) & 2 / 4 & 4 / 6 & 5 / 9 \\
 \addlinespace
-\multicolumn{4}{@{}l}{\emph{Create the key in the browser, one run (ms)}} \\
-Chrome 158 & 72 & 482 & 522 \\
-Firefox 159 & 155 & 2637 & 1294 \\
-WebKit 27.2 (Playwright) & 85 & 808 & 330 \\
+\multicolumn{4}{@{}l}{\emph{Create the RSA key in the browser, median of 9 (ms)}} \\
+Chrome 158 & 45 & 145 & 145 \\
+Firefox 159 & 119 & 474 & 474 \\
+WebKit 27.2 (Playwright) & 70 & 166 & 166 \\
 \bottomrule
 \end{tabular}
 \caption{The experimental RSA-PSS suites, measured as in
 Table~\ref{tab:eval}; the RSA hybrid is RSA-3072 with ML-DSA-44, and its ML-DSA half is in WebCrypto in Chrome
 and in WebAssembly elsewhere. RSA key generation is a random prime search,
-so its time varies widely between runs.}
+so its time varies widely: the RSA-3072 maxima were 0.76\,s native and
+0.3 to 0.7\,s in the browsers. The hybrid runs the same RSA-3072 search.}
 \label{tab:rsa}
 \end{table}
 
@@ -1160,8 +1182,8 @@ verifications per second per core, RSA-3072 nearly does, and the RSA hybrid
 verifies faster than the P-384 hybrid (0.16 against 0.22\,ms). Signing is
 fast in Chrome, which signs RSA-3072 faster than P-384, but slow in pure
 Rust and in Firefox. The costs are size and key generation: an RSA-3072
-login is 2.4 times a P-384 one, and creating an RSA-3072 key takes from a
-third of a second to several seconds in a browser, once per account.
+login is 2.4 times a P-384 one, and creating an RSA-3072 key takes a median
+of 0.15 to 0.5\,s in a browser, and up to 0.7\,s, once per account.
 Checking RSA signatures adds about 25\,kB to the compressed WebAssembly
 module; the prime search, which only a root-secret client needs, would add
 another 70\,kB, so the browser build leaves it out.
@@ -1360,6 +1382,7 @@ the protocol, an external audit, and measurements on phones.
 \bibitem{dilithium} L. Ducas, E. Kiltz, T. Lepoint, V. Lyubashevsky, P. Schwabe, G. Seiler and D. Stehlé. CRYSTALS-Dilithium: a lattice-based digital signature scheme. \emph{IACR Transactions on Cryptographic Hardware and Embedded Systems} 2018(1).
 \bibitem{lyubashevsky} V. Lyubashevsky. Fiat-Shamir with aborts: applications to lattice and factoring-based signatures. \emph{ASIACRYPT}, 2009.
 \bibitem{rfc8017} K. Moriarty, B. Kaliski, J. Jonsson and A. Rusch. \emph{PKCS \#1: RSA Cryptography Specifications Version 2.2}. RFC 8017, 2016.
+\bibitem{sp80057} NIST. \emph{Recommendation for Key Management: Part 1 -- General}. SP 800-57 Part 1 Rev. 5, 2020.
 \bibitem{fips203} NIST. \emph{Module-Lattice-Based Key-Encapsulation Mechanism Standard}. FIPS 203, 2024.
 \bibitem{ghp} F. Giacon, F. Heuer and B. Poettering. KEM combiners. \emph{PKC}, 2018.
 \bibitem{xwing} M. Barbosa, D. Connolly, J. D. Duarte, A. Kaiser, P. Schwabe, K. Varner and B. Westerbaan. X-Wing: the hybrid KEM you've been looking for. \emph{IACR Communications in Cryptology} 1(1), 2024.
@@ -1367,6 +1390,7 @@ the protocol, an external audit, and measurements on phones.
 \bibitem{brown} D. R. L. Brown. Generic groups, collision resistance, and ECDSA. \emph{Designs, Codes and Cryptography} 35(1), 2005.
 \bibitem{fersch} M. Fersch, E. Kiltz and B. Poettering. On the provable security of (EC)DSA signatures. \emph{ACM CCS}, 2016.
 \bibitem{kls} E. Kiltz, V. Lyubashevsky and C. Schaffner. A concrete treatment of Fiat-Shamir signatures in the quantum random-oracle model. \emph{EUROCRYPT}, 2018.
+\bibitem{bellarerogaway} M. Bellare and P. Rogaway. The exact security of digital signatures: how to sign with RSA and Rabin. \emph{EUROCRYPT}, 1996.
 \bibitem{bindel} N. Bindel, U. Herath, M. McKague and D. Stebila. Transitioning to a quantum-resistant public key infrastructure. \emph{PQCrypto}, 2017.
 \bibitem{maram} V. Maram and K. Xagawa. Post-quantum anonymity of Kyber. \emph{PKC}, 2023.
 \bibitem{shor} P. W. Shor. Polynomial-time algorithms for prime factorization and discrete logarithms on a quantum computer. \emph{SIAM Journal on Computing} 26(5), 1997.

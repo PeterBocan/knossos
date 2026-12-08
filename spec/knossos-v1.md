@@ -6,7 +6,10 @@ only what an implementation must do.
 
 The key words MUST, MUST NOT, SHOULD and MAY are used as in RFC 2119.
 The reference implementation is `crates/knossos-core`, and every
-implementation MUST pass [`vectors/v1.json`](vectors/v1.json).
+implementation MUST pass [`vectors/v1.json`](vectors/v1.json), except that
+the derived keys of the experimental suites `0x04` to `0x06` depend on the
+reference implementation's prime search (section 3): for those, an
+implementation need only verify the proofs.
 
 ## 1. Notation
 
@@ -34,8 +37,8 @@ proof is valid only under the suite it was made for.
 
 Suite `0x03` is a hybrid: both signatures are over the same transcript and
 both MUST verify. It stays secure if either P-384 or ML-DSA-44 is broken,
-and is the only suite expected to resist a quantum computer. Suites `0x01`
-and `0x02` rest on elliptic curves alone.
+and, with the experimental `0x06`, the only suite expected to resist a
+quantum computer. Suites `0x01` and `0x02` rest on elliptic curves alone.
 
 Suites `0x04` to `0x06` are an experiment. They use RSA-PSS (RFC 8017,
 section 8.1) with `e = 65537`, MGF1 over the suite's hash and a salt as long
@@ -43,7 +46,9 @@ as the hash (32 bytes with SHA-256 for RSA-2048, 48 bytes with SHA-384 for
 RSA-3072). They rest on factoring rather than on elliptic curves, so suite
 `0x06` is a hybrid with no curve at all, which stays secure if either
 factoring or ML-DSA-44 holds. A quantum computer breaks RSA as it breaks
-the curves.
+the curves. RSA-2048 gives about 112 bits of classical security and
+RSA-3072 about 128 (NIST SP 800-57). A verifier SHOULD NOT accept these
+suites unless configured to, and the reference verifier does not.
 
 A verifier MUST be configurable with the set of suites it accepts, and MUST
 reject any proof or registration of another suite (section 6.3, step 2).
@@ -98,9 +103,11 @@ For suites `0x04` to `0x06` a key is not a simple function of the seed: the
 reference implementation runs the `rsa` crate's prime search (two primes,
 `e = 65537`) on a random stream of `HMAC-SHA-512(K, u64(i))` blocks, `i = 0,
 1, ...`, where `K = HMAC-SHA-512(site_seed, "knossos/v1/rsa-key" || 0x00 ||
-suite)`. Another implementation would have to reproduce that search exactly
-to derive the same key, so derived RSA keys are portable only within one
-implementation. The ML-DSA-44 half of suite `0x06` is derived as for suite
+s)` and `s` is `0x04` for a 2048-bit modulus and `0x05` for a 3072-bit one
+(so suite `0x06` uses `0x05`). The search is that of the `rsa` crate 0.10.0
+with `crypto-primes` 0.7.2 and `crypto-bigint` 0.7.12, and another version
+or implementation would have to reproduce it exactly to derive the same key,
+so derived RSA keys are portable only within one implementation. The ML-DSA-44 half of suite `0x06` is derived as for suite
 `0x03`. Browser clients generate RSA keys with WebCrypto instead.
 
 ### 3.1 Accounts
@@ -391,7 +398,11 @@ Signers SHOULD hedge. In the reference implementation: for Ed25519 the
 RFC 8032 nonce prefix is replaced by
 `SHA-512("knossos/v1/hedge" || 0x00 || prefix || entropy)[0..32]`; for ECDSA
 `entropy` is the additional input of RFC 6979 section 3.6; for ML-DSA it is
-`rnd`. `entropy` is 32 fresh random bytes. The results are ordinary
+`rnd`; for RSA-PSS the salt and the blinding come from the stream of
+section 3 keyed by `HMAC-SHA-512(key seed, "knossos/v1/rsa-pss" || 0x00 ||
+f || entropy || M)`, where `f` is `0x01` when hedging and `0x00`, with no
+`entropy`, when signing deterministically. `entropy` is 32 fresh random
+bytes. The results are ordinary
 signatures, so verifiers cannot tell hedged and deterministic signatures
 apart.
 

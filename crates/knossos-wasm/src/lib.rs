@@ -8,8 +8,10 @@
 //! but Chromium).
 //!
 //! Suites are named as in [`Suite::name`]: `ed25519`, `p384` and
-//! `p384-mldsa44`. A hybrid proof is the P-384 signature followed by the
-//! ML-DSA-44 signature, each over the same transcript.
+//! `p384-mldsa44`, and the experimental `rsa2048`, `rsa3072` and
+//! `rsa3072-mldsa44`, whose keys are always `WebCrypto` keys. A hybrid
+//! proof is the classical signature followed by the ML-DSA-44 signature,
+//! each over the same transcript.
 //!
 //! Randomness comes from the caller (`crypto.getRandomValues`), so the
 //! module has no imports beyond what wasm-bindgen generates.
@@ -508,7 +510,14 @@ impl WasmKey {
     pub fn recovery(code: Vec<u8>, suite_name: &str, rp_id: &str) -> Result<WasmKey, JsError> {
         let raw = Zeroizing::new(code);
         let rp_id = RpId::new(rp_id).map_err(js_err)?;
-        let key = rescue_code(&raw)?.recovery_key(suite(suite_name)?, &rp_id);
+        let suite = suite(suite_name)?;
+        // This build cannot derive RSA keys (no prime search).
+        if suite.is_experimental() {
+            return Err(JsError::new(
+                "recovery keys of the RSA suites are not supported here",
+            ));
+        }
+        let key = rescue_code(&raw)?.recovery_key(suite, &rp_id);
         Ok(Self {
             inner: Key::Site(Box::new(key)),
         })

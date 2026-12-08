@@ -196,8 +196,9 @@ pub struct Verifier<C> {
 
 impl<C: ReplayCache> Verifier<C> {
     /// A verifier with the default 30-second window and 60-second
-    /// challenges, accepting every suite, and accepting proofs only from the
-    /// origin `https://<rp_id>`.
+    /// challenges, accepting the suites of [`Suite::STABLE`] (the
+    /// experimental RSA suites only through [`Verifier::with_suites`]), and
+    /// accepting proofs only from the origin `https://<rp_id>`.
     pub fn new(rp_id: RpId, cache: C, challenge_key: ChallengeKey) -> Self {
         let origin = format!("https://{rp_id}");
         Self {
@@ -206,7 +207,7 @@ impl<C: ReplayCache> Verifier<C> {
             challenge_key,
             max_skew_ms: knossos_core::DEFAULT_MAX_SKEW_MS,
             challenge_ttl_ms: DEFAULT_CHALLENGE_TTL_MS,
-            suites: Suite::ALL.to_vec(),
+            suites: Suite::STABLE.to_vec(),
             origins: vec![origin],
         }
     }

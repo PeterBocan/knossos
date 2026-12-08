@@ -33,6 +33,8 @@ pub trait Signer {
     ///   with `s <= n/2`.
     /// - P-384 + ML-DSA-44: the ECDSA proof, then the ML-DSA-44 signature
     ///   of `message` with an empty context string (FIPS 204, algorithm 2).
+    /// - RSA (experimental): RSASSA-PSS of `message` with the suite's hash
+    ///   and salt length; the RSA hybrid then adds the ML-DSA-44 signature.
     ///
     /// # Errors
     ///
@@ -59,6 +61,7 @@ impl SiteKey {
     ///   bytes, where `prefix` is the secret half of the expanded key.
     /// - ECDSA: `entropy` is the additional input of RFC 6979 section 3.6.
     /// - ML-DSA: `entropy` is `rnd` in FIPS 204 algorithm 7.
+    /// - RSA-PSS: `entropy` keys the stream the salt and blinding come from.
     ///
     /// The results are ordinary signatures. If `entropy` is predictable or
     /// repeated, every nonce is still secret and unique per message, as in
@@ -159,6 +162,24 @@ fn ml_dsa_sign(
     let sig = key.sign_internal(&[&[0u8, 0u8], message], &rnd);
     rnd.zeroize();
     sig.encode().to_vec()
+}
+
+impl SiteKey {
+    /// RSA-PSS with a salt of `salt_len` bytes instead of the suite's, for
+    /// testing that verifiers refuse it. `None` for other suites.
+    #[cfg(feature = "rsa-keygen")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn rsa_sign_with_salt_len_for_tests(
+        &self,
+        message: &[u8],
+        salt_len: usize,
+    ) -> Option<Vec<u8>> {
+        match &self.secret {
+            Secret::Rsa(key) => Some(crate::rsa_suite::sign_with_salt_len(key, message, salt_len)),
+            _ => None,
+        }
+    }
 }
 
 impl Signer for SiteKey {
