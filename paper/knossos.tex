@@ -1177,8 +1177,8 @@ In the browser the core runs as WebAssembly (144\,kB compressed for all three
 suites), and the browser SDK holds each part of the site key as a
 non-extractable WebCrypto key in IndexedDB where the browser supports the
 algorithm. As of December 2026, Chrome, Firefox and WebKit all support Ed25519
-and P-384; Chrome supports ML-DSA-44, as does Firefox from version 162,
-later than the Firefox 159 we tested. Elsewhere the ML-DSA half lives in
+and P-384; only Chrome supports ML-DSA-44. Firefox~162 offers ML-KEM in
+WebCrypto behind a preference, but not ML-DSA. Elsewhere the ML-DSA half lives in
 the WebAssembly module inside a dedicated worker, sealed under a
 non-extractable AES-GCM key. A demonstration site exercises registration,
 login, challenge mode, request proofs, replay and tampering, and rotation with
@@ -1193,7 +1193,8 @@ Native figures are medians on one core of an Apple M1 Pro laptop, release
 builds; verification includes decoding the envelope, and throughput is the
 mean over a separate loop of the same work. Browser figures are the median
 and 99th percentile of 300 proofs, and include the SDK's own verification of
-each signature before it is sent. Request sizes include the SDK's metadata
+each signature before it is sent; Chrome and Firefox are the installed
+releases, WebKit is Playwright's build. Request sizes include the SDK's metadata
 for the origin \texttt{http://localhost:8080}. Table~\ref{tab:eval} gives the
 results.
 
@@ -1214,7 +1215,7 @@ Verifications per second per core & 28\,000 & 5\,900 & 4\,200 \\
 \addlinespace
 \multicolumn{4}{@{}l}{\emph{Sign and self-check in the browser, median / p99 (ms)}} \\
 Chrome 158 & 0.2 / 0.4 & 2.8 / 3.2 & 3.5 / 4.4 \\
-Firefox 159 & $<$1 / 1 & 3 / 4 & 4 / 9 \\
+Firefox 162 & $<$1 / 1 & 3 / 4 & 4 / 9 \\
 WebKit 27.2 (Playwright) & $<$1 / 1 & 3 / 4 & 4 / 8 \\
 \bottomrule
 \end{tabular}
@@ -1222,7 +1223,7 @@ WebKit 27.2 (Playwright) & $<$1 / 1 & 3 / 4 & 4 / 8 \\
 Pure-Rust P-384 verification takes 0.68\,ms. Stored sizes include the
 demonstration's 16-byte user identifier and 8-byte creation time.
 Browser timers resolve to 0.1\,ms (Chrome) and 1\,ms (Firefox, WebKit); in
-Firefox 159 and WebKit the hybrid's ML-DSA half is signed in WebAssembly. A
+Firefox and WebKit the hybrid's ML-DSA half is signed in WebAssembly. A
 rotation request from Ed25519 to the hybrid is 4.2\,kB. A recovery request
 moving an account to the hybrid, with a hybrid recovery key, is 8.0\,kB raw
 and 10.7\,kB as base64url; with an identity lock the recovery block is
@@ -1338,8 +1339,8 @@ passkeys for portability, and the trade has a price.
 \end{itemize}
 
 \paragraph{Path.} Browsers already ship most of the parts: credential
-storage and synchronisation, user-verification prompts, and, in Chrome and
-Firefox, ML-DSA in WebCrypto. What \knossos{} adds to WebAuthn
+storage and synchronisation, user-verification prompts, and, in Chrome,
+ML-DSA in WebCrypto. What \knossos{} adds to WebAuthn
 (Section~\ref{sec:related}) could become a WebAuthn extension or a new
 credential type, specified in the W3C's Web Authentication and Web
 Application Security working groups; either way the protocol would need

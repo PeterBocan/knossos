@@ -6,7 +6,8 @@
 //
 // BROWSER selects chromium (default; uses the installed Chrome, or CHROME),
 // firefox or webkit (Playwright's builds: npx playwright-core install
-// firefox webkit). BASE is the demo URL.
+// firefox webkit), or moz-firefox (the installed Firefox, or FIREFOX, driven
+// over WebDriver BiDi). BASE is the demo URL.
 import { chromium, firefox, webkit } from "playwright-core";
 import assert from "node:assert/strict";
 
@@ -19,8 +20,17 @@ const browser =
           process.env.CHROME ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
         headless: true,
       })
-    : await { firefox, webkit }[BROWSER].launch({ headless: true });
+    : BROWSER === "moz-firefox"
+      ? await firefox.launch({
+          channel: "moz-firefox",
+          ...(process.env.FIREFOX ? { executablePath: process.env.FIREFOX } : {}),
+          headless: true,
+        })
+      : await { firefox, webkit }[BROWSER].launch({ headless: true });
 console.log(`${BROWSER} ${browser.version()}`);
+// Playwright cannot yet fetch an intercepted request over WebDriver BiDi
+// (route.fetch), so the two lost-answer checks are skipped there.
+const CAN_FETCH_ROUTE = BROWSER !== "moz-firefox";
 const results = [];
 const errors = [];
 
@@ -319,7 +329,9 @@ async function registered(ctx, query, name) {
 // A registration whose answer is lost: the site enrolled the rescue code,
 // the page never heard. Retrying must keep the same code, and signing in
 // must confirm that it is the account's.
-{
+if (!CAN_FETCH_ROUTE) {
+  results.push({ label: "lost registration answer", status: "skipped: route.fetch unsupported over BiDi" });
+} else {
   const ctx = await browser.newContext({ viewport: { width: 1280, height: 1600 } });
   const p = await page(ctx, "?suite=p384");
   await p.click("#create-key");
@@ -398,6 +410,9 @@ async function registered(ctx, query, name) {
   await ctx.unroute("**/api/rotate");
 
   // 2. The server schedules it, but the answer is lost behind a 502.
+  if (!CAN_FETCH_ROUTE) {
+    results.push({ label: "interrupted rotation", status: "lost request: kept old key; lost answer: skipped over BiDi" });
+  } else {
   await ctx.route("**/api/rotate", async (route) => {
     await route.fetch();
     await route.fulfill({ status: 502, body: "bad gateway" });
@@ -416,6 +431,7 @@ async function registered(ctx, query, name) {
   assert.equal(await p.evaluate(() => window.knossos.key.suite), "p384-mldsa44");
   assert.equal(await signIn(p), true, "the adopted key signs in");
   results.push({ label: "interrupted rotation", status: "lost request: kept old key; lost answer: adopted new key" });
+  }
   await ctx.close();
 }
 
