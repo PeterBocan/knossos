@@ -1,7 +1,7 @@
 /**
  * Dedicated worker holding WebAssembly fallback keys, for algorithms the
- * browser's WebCrypto lacks: ML-DSA-44 everywhere but Chromium, and Ed25519
- * in older browsers.
+ * browser's WebCrypto lacks: ML-DSA-44 outside Chromium and Firefox 162 or
+ * later, and Ed25519 in older browsers.
  *
  * Each 32-byte seed is stored encrypted under its own non-extractable
  * AES-GCM key, and the SDK decrypts it only here, so in normal operation it

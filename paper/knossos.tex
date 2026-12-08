@@ -1221,7 +1221,8 @@ In the browser the core runs as WebAssembly (144\,kB compressed for the
 three main suites, 169\,kB with the experimental RSA suites), and the browser SDK holds each part of the site key as a
 non-extractable WebCrypto key in IndexedDB where the browser supports the
 algorithm. As of December 2026, Chrome, Firefox and WebKit all support Ed25519
-and P-384; only Chrome supports ML-DSA-44. Elsewhere the ML-DSA half lives in
+and P-384; Chrome supports ML-DSA-44, as does Firefox from version 162,
+later than the Firefox 159 we tested. Elsewhere the ML-DSA half lives in
 the WebAssembly module inside a dedicated worker, sealed under a
 non-extractable AES-GCM key. A demonstration site exercises registration,
 login, challenge mode, request proofs, replay and tampering, and rotation with
@@ -1265,7 +1266,7 @@ WebKit 27.2 (Playwright) & $<$1 / 1 & 3 / 4 & 4 / 8 \\
 Pure-Rust P-384 verification takes 0.68\,ms. Stored sizes include the
 demonstration's 16-byte user identifier and 8-byte creation time.
 Browser timers resolve to 0.1\,ms (Chrome) and 1\,ms (Firefox, WebKit); in
-Firefox and WebKit the hybrid's ML-DSA half is signed in WebAssembly. A
+Firefox 159 and WebKit the hybrid's ML-DSA half is signed in WebAssembly. A
 rotation request from Ed25519 to the hybrid is 4.2\,kB. A recovery request
 moving an account to the hybrid, with a hybrid recovery key, is 8.0\,kB raw
 and 10.7\,kB as base64url; with an identity lock the recovery block is
@@ -1315,7 +1316,7 @@ WebKit 27.2 (Playwright) & 70 & 166 & 166 \\
 \end{tabular}
 \caption{The experimental RSA-PSS suites, measured as in
 Table~\ref{tab:eval}; the RSA hybrid is RSA-3072 with ML-DSA-44, and its ML-DSA half is in WebCrypto in Chrome
-and in WebAssembly elsewhere. RSA key generation is a random prime search,
+and in WebAssembly in Firefox 159 and WebKit. RSA key generation is a random prime search,
 so its time varies widely: the RSA-3072 maxima were 0.76\,s native and
 0.3 to 0.7\,s in the browsers. The hybrid runs the same RSA-3072 search.}
 \label{tab:rsa}
@@ -1426,8 +1427,8 @@ passkeys for portability, and the trade has a price.
 \end{itemize}
 
 \paragraph{Path.} Browsers already ship most of the parts: credential
-storage and synchronisation, user-verification prompts, and, in Chrome,
-ML-DSA in WebCrypto. What \knossos{} adds to WebAuthn
+storage and synchronisation, user-verification prompts, and, in Chrome and
+Firefox, ML-DSA in WebCrypto. What \knossos{} adds to WebAuthn
 (Section~\ref{sec:related}) could become a WebAuthn extension or a new
 credential type, specified in the W3C's Web Authentication and Web
 Application Security working groups; either way the protocol would need
