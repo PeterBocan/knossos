@@ -813,8 +813,8 @@ to make a per-site unlock key without holding the unlock secret, with a
 hybrid KEM in place of the elliptic-curve exchange. The literature knows
 the idea as asynchronous remote key generation (ARKG)~\cite{arkg}, proposed
 for WebAuthn account recovery, with KEM-based post-quantum
-versions~\cite{pqarkg}; we have not proved ARKG's security properties, among them that derived
-public keys are unlinkable, for this construction.
+versions~\cite{pqarkg}; we have not proved ARKG's security properties, PK-unlinkability of derived
+public keys and SK-security of derived private keys, for this construction.
 The combiner hashes both
 shared secrets with both ciphertexts and both public keys; modelling the
 hash as a random oracle, such a combiner is secure against chosen-ciphertext
